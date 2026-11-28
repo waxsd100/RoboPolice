@@ -13,8 +13,7 @@ const urlFetcher = require('../../src/bot/utils/urlFetcher')
 
 const ENV_KEYS = [
   'CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID', 'GEMINI_API_KEY',
-  'ALT_DETECTION', 'ALT_OFFENDER_ROLE_IDS', 'ALT_JOIN_AI_THRESHOLD', 'ALT_MESSAGE_AI_THRESHOLD',
-  'ALT_ALERT_CONFIDENCE', 'ALT_ALERT_COOLDOWN_HOURS', 'ALT_MESSAGE_WATCH_DAYS'
+  'ALT_DETECTION', 'ALT_OFFENDER_ROLE_IDS'
 ]
 
 function snapshotEnv () {
@@ -1234,17 +1233,10 @@ describe('altDetector Stage 2 Gemini analysis, event hooks, and /altcheck comman
     assert.equal(requests.length, 0, 'ordinary user join must make 0 AI calls')
 
     // 4. Daily auto-AI budget cap protects against join raids
-    const prevCap = process.env.ALT_MAX_DAILY_AUTO_AI
-    process.env.ALT_MAX_DAILY_AUTO_AI = '1'
-    try {
-      altDetector.resetRuntimeState()
-      assert.equal(altDetector.consumeAutoAiBudget('g_raid', now), true)
-      assert.equal(altDetector.consumeAutoAiBudget('g_raid', now), false, 'second auto AI call in same day is capped')
-      const nextDay = new Date(now.getTime() + 86400 * 1000)
-      assert.equal(altDetector.consumeAutoAiBudget('g_raid', nextDay), true, 'budget resets on next UTC day')
-    } finally {
-      if (prevCap === undefined) delete process.env.ALT_MAX_DAILY_AUTO_AI
-      else process.env.ALT_MAX_DAILY_AUTO_AI = prevCap
-    }
+    altDetector.resetRuntimeState()
+    assert.equal(altDetector.consumeAutoAiBudget('g_raid', now, 1), true)
+    assert.equal(altDetector.consumeAutoAiBudget('g_raid', now, 1), false, 'second auto AI call in same day is capped')
+    const nextDay = new Date(now.getTime() + 86400 * 1000)
+    assert.equal(altDetector.consumeAutoAiBudget('g_raid', nextDay, 1), true, 'budget resets on next UTC day')
   })
 })

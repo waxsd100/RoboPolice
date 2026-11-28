@@ -148,19 +148,20 @@ function rememberDeletedMessage (guildID, entry, now = new Date()) {
   return record
 }
 
-function envNumber (name, fallback, min = 0, max = Infinity) {
-  const raw = process.env[name]
-  if (raw == null || raw === '') return fallback
-  const n = Number(raw)
-  return Number.isFinite(n) && n >= min && n <= max ? n : fallback
-}
+const JOIN_AI_THRESHOLD = 45
+const CROSS_GUILD_JOIN_AI_THRESHOLD = 30
+const MESSAGE_AI_THRESHOLD = 40
+const MAX_DAILY_AUTO_AI = 30
+const ALERT_CONFIDENCE = 65
+const ALERT_COOLDOWN_HOURS = 24
+const MESSAGE_WATCH_DAYS = 14
 
 function isGlobalEnabled () {
   return process.env.ALT_DETECTION !== 'false'
 }
 
 function isCrossGuildAltEnabled () {
-  return process.env.CROSS_GUILD_ALT_DETECTION !== 'false' && process.env.CROSS_GUILD_BAN_ALERT !== 'false'
+  return process.env.CROSS_GUILD_BAN_ALERT !== 'false'
 }
 
 // Role IDs treated as offenders (same evasion/priority rules as banned/kicked accounts).
@@ -180,27 +181,25 @@ function hasOffenderRole (member) {
 }
 
 function joinAiThreshold (isModCandidate = true) {
-  const base = envNumber('ALT_JOIN_AI_THRESHOLD', 45, 0, 100)
-  return isModCandidate ? base : Math.min(100, base + 15)
+  return isModCandidate ? JOIN_AI_THRESHOLD : Math.min(100, JOIN_AI_THRESHOLD + 15)
 }
 
 // Threshold for cross-server banned accounts on join (safely above the 25-pt zero-evidence cap,
 // while catching exact custom avatar matches (35) and identical/near-identical names (30) even on
 // older accounts against historical bans whose BAN timestamp is unknown).
 function crossGuildJoinAiThreshold () {
-  return envNumber('ALT_CROSS_GUILD_JOIN_THRESHOLD', 30, 0, 100)
+  return CROSS_GUILD_JOIN_AI_THRESHOLD
 }
 
 function messageAiThreshold () {
-  return envNumber('ALT_MESSAGE_AI_THRESHOLD', 40, 0, 100)
+  return MESSAGE_AI_THRESHOLD
 }
 
 function maxDailyAutoAi () {
-  return envNumber('ALT_MAX_DAILY_AUTO_AI', 30, 0, 10000)
+  return MAX_DAILY_AUTO_AI
 }
 
-function consumeAutoAiBudget (guildID, now = new Date()) {
-  const limit = maxDailyAutoAi()
+function consumeAutoAiBudget (guildID, now = new Date(), limit = MAX_DAILY_AUTO_AI) {
   if (limit === 0) return true // 0 disables the cap
   if (!guildID) return false
   const dayKey = (now instanceof Date ? now : new Date(now)).toISOString().slice(0, 10)
@@ -215,15 +214,15 @@ function consumeAutoAiBudget (guildID, now = new Date()) {
 }
 
 function alertConfidence () {
-  return envNumber('ALT_ALERT_CONFIDENCE', 65, 0, 100)
+  return ALERT_CONFIDENCE
 }
 
 function alertCooldownHours () {
-  return envNumber('ALT_ALERT_COOLDOWN_HOURS', 24, 0, 24 * 365)
+  return ALERT_COOLDOWN_HOURS
 }
 
 function messageWatchDays () {
-  return envNumber('ALT_MESSAGE_WATCH_DAYS', 14, 1, 365)
+  return MESSAGE_WATCH_DAYS
 }
 
 function snowflakeToDate (id) {

@@ -59,18 +59,15 @@ function isEnabled () {
 }
 
 function cooldownHours () {
-  const n = Number(process.env.CROSS_GUILD_BAN_COOLDOWN_HOURS)
-  return process.env.CROSS_GUILD_BAN_COOLDOWN_HOURS && Number.isFinite(n) && n >= 0 ? n : DEFAULT_COOLDOWN_HOURS
+  return DEFAULT_COOLDOWN_HOURS
 }
 
 function maxLiveGuildChecks () {
-  const n = Number(process.env.CROSS_GUILD_BAN_MAX_GUILDS)
-  return process.env.CROSS_GUILD_BAN_MAX_GUILDS && Number.isInteger(n) && n >= 0 ? n : DEFAULT_MAX_LIVE_GUILDS
+  return DEFAULT_MAX_LIVE_GUILDS
 }
 
 function maxBanListPages () {
-  const n = Number(process.env.CROSS_GUILD_BAN_LIST_MAX_PAGES)
-  return process.env.CROSS_GUILD_BAN_LIST_MAX_PAGES && Number.isInteger(n) && n >= 1 && n <= 20 ? n : DEFAULT_BAN_LIST_MAX_PAGES
+  return DEFAULT_BAN_LIST_MAX_PAGES
 }
 
 function setBounded (map, key, val, max = MAX_CACHE_ENTRIES) {

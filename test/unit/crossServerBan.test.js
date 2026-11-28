@@ -9,7 +9,6 @@ const { installAltDetectionStore, configureGateway, installGemini } = require('.
 
 const SAVED_ENV_KEYS = [
   'CROSS_GUILD_BAN_ALERT',
-  'CROSS_GUILD_ALT_DETECTION',
   'CLOUDFLARE_ACCOUNT_ID',
   'CLOUDFLARE_AI_GATEWAY_ID',
   'GEMINI_API_KEY'
@@ -59,7 +58,6 @@ describe('crossServerBan', () => {
     prevFetch = global.fetch
     prevEnv = Object.fromEntries(SAVED_ENV_KEYS.map(k => [k, process.env[k]]))
     delete process.env.CROSS_GUILD_BAN_ALERT
-    delete process.env.CROSS_GUILD_ALT_DETECTION
     crossServerBan.resetRuntimeState()
     altDetector.resetRuntimeState()
     wickModeration.resetRuntimeState()
