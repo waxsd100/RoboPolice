@@ -225,11 +225,11 @@ YouTube動画（タイトル・概要欄・要約）、各種知識データ（W
 
 BAN・キック・違反者ロール付与の回避を目的とした再参加、および既存メンバー間の同一人物アカウントを検知する**2段階ハイブリッド方式**の補助機能です（サーバーごとにオプトイン、既定オフ。`/altcheck config enabled:True` で有効化）。特定の違反者ロール（既定 `882586674717138954`、`ALT_OFFENDER_ROLE_IDS` でカンマ区切り変更可・空文字で無効化）が付与されたメンバーも BAN／キック済みアカウントと同じ違反者扱い（`restricted`）として照合されます。誤検知による誤処罰を避けるため**自動BAN・キック・タイムアウトは一切行わず**、自動検知時は **Discord サーバー設定のモデレーター専用チャンネル（コミュニティ更新チャンネル `public_updates_channel_id` → セーフティ通知チャンネル `safety_alerts_channel_id` → 未設定時のみ BOT ログチャンネルへフォールバック）** へ注意アラートを通知します（メンション通知オフ）。
 
-- **第1段階（AIコストゼロ・計量文体学＋行動フィンガープリント）**: アバター・ユーザー名・ID・参加時期・話題を意図的に変えた偽装サブ垢（スリーパー垢含む）を検知するため、著者検証（Authorship Verification）および時間的同一性照合の学術的手法を組み合わせて0〜100点でスコアリングします。参加するたびに毎回 AI が動くわけではなく、第1段階で疑わしいスコアを超えた場合のみ第2段階へ進み、さらに1サーバーあたり1日の自動AI上限（`ALT_MAX_DAILY_AUTO_AI`、既定30回）で大量参加（レイド）時のコスト暴走も防ぎます。
+- **第1段階（AIコストゼロ・計量文体学＋行動フィンガープリント）**: アバター・ユーザー名・ID・参加時期・話題を意図的に変えた偽装サブ垢（スリーパー垢含む）を検知するため、著者検証（Authorship Verification）および時間的同一性照合の学術的手法を組み合わせて0〜100点でスコアリングします。参加するたびに毎回 AI が動くわけではなく、第1段階で疑わしいスコアを超えた場合のみ第2段階へ進み、さらに1サーバーあたり1日30回の自動AI上限で大量参加（レイド）時のコスト暴走も防ぎます。
   - **話題非依存の文体照合**: 日本語版 **TextDistortion**（漢字熟語・カタカナ語・英数字の内容語をマスクして助詞・語尾・句読点の文法骨格のみ抽出）＋ **Ružička（MinMax）類似度**、日本語の助詞・接続語・機能語分布、長さ均等化 **COAV 圧縮ベース文体類似度（NCD）**、およびサーバー内の他の発言者を比較対象とする **General Impostors（GI）統計検定**（コミュニティ共通スラングによる誤検知を抑えつつ固有文体一致を検出）。
   - **行動・時間・意味アンカー**: 固有語彙・絵文字パレット・共有外部URL/ドメイン・同じメンバーへのメンション重複・発言チャンネル重複・**活動期間の入れ替わり（A停止→B開始の重複なし遷移）**・活動時間帯分布（JST 24時間の **Jensen-Shannon 類似度**）・投稿間隔リズム（**Inter-Event Time の2標本 Kolmogorov-Smirnov 検定**）・pgvector 意味ベクトル重心検索。直近にBAN・キック・違反者ロール付与があったサーバーでは参加から時間が経ったスリーパー垢も自動チェック対象になります。同時刻（15秒以内）に複数回やり取りしているペアには誤検知抑止ペナルティ（反証シグナル）を自動適用します。
 - **削除済みメッセージ保持・消して再投稿対策**: モデレーターが削除した危険語句メッセージや一括削除、本人の自己削除・編集前の原文を `alt_message_snapshots` に保持し、文体・言い回し・AI 判定に自動で含めます。Discord の監査ログ（`MESSAGE_DELETE` / `MESSAGE_BULK_DELETE`）を参照して**モデレーター削除（`[モデレーター削除済み]`）と本人削除（`[本人削除済み]`）を区別**するため、モデレーターに消された発言を「本人による証拠隠滅」と誤認せず、モデレーター削除直後の別垢再投稿も正確に検知します。一方のアカウントが削除した発言と同一・酷似した内容を別アカウントが短時間内に再投稿した場合は強い一致シグナルとして即座に検知します。
-- **第2段階（Gemini 精密検証・LIP＋保守バイアス抑止＋クロスモーダル希少性判断）**: 第1段階スコアがしきい値（`ALT_JOIN_AI_THRESHOLD` / `ALT_MESSAGE_AI_THRESHOLD`）を超えた候補または手動 `/altcheck` 実行時のみ、プロンプトインジェクション防御（`<untrusted>`）を施した上で **Linguistically Informed Prompting（LIP）** と「話題・アバター・名前・作成時期の違いを別人反証にしない」スタイル／コンテンツ分離方針に基づく JSON 判定を行います。片方のみカスタムアバターの場合でも `MEDIA_RESOLUTION_MEDIUM` で画像を添付し、**「一方の発言内容（特定の外部配信者・界隈・ニッチなネタ等）⇄ もう一方のアバター画像」のクロスモーダル照合**を行う一方、犬・猫・風景・サーバー定番ネタなどありふれたモチーフの一致は加点しないベースレート補正を組み込んでいます。
+- **第2段階（Gemini 精密検証・LIP＋保守バイアス抑止＋クロスモーダル希少性判断）**: 第1段階スコアがしきい値（参加時45／他鯖BAN30・発言時40）を超えた候補または手動 `/altcheck` 実行時のみ、プロンプトインジェクション防御（`<untrusted>`）を施した上で **Linguistically Informed Prompting（LIP）** と「話題・アバター・名前・作成時期の違いを別人反証にしない」スタイル／コンテンツ分離方針に基づく JSON 判定を行います。片方のみカスタムアバターの場合でも `MEDIA_RESOLUTION_MEDIUM` で画像を添付し、**「一方の発言内容（特定の外部配信者・界隈・ニッチなネタ等）⇄ もう一方のアバター画像」のクロスモーダル照合**を行う一方、犬・猫・風景・サーバー定番ネタなどありふれたモチーフの一致は加点しないベースレート補正を組み込んでいます。
 - **手動探索・比較コマンド（全チャンネル横断）**: `/altcheck find`（特定ユーザーのサブ垢候補探索）、`/altcheck scan`（サーバー内横断スキャン）、`/altcheck compare`（2アカウントの直接比較）、`/altcheck alerts`（アラート履歴）をモデレーター（`メンバーをBAN`権限）がいつでも利用できます。コマンド実行時は DB 保存履歴に加えて、BOT が閲覧可能なサーバー内の全チャンネル・アクティブスレッド（ログ対象外チャンネル含む）の直近メッセージも横断取得して照合し、モデレーターチャンネル内で他のスタッフにも見える形で出力します（メンション通知は無効）。
 
 ### Wick Bot 連携・AI モデレーション相談（`src/bot/modules/wickModeration.js`）
@@ -243,7 +243,7 @@ BAN・キック・違反者ロール付与の回避を目的とした再参加�
 - **コピペ用 Wick Bot V5 スラッシュコマンド出力**: `/ban add`・`/timeout add`・`/kick`・`/warn`・`/quarantine add`・`/cases view`・`/notes add` 等、公式 V5 スラッシュコマンド構文に実際の対象ユーザー ID と違反ルール入りの `reason:` を埋めた形で提示します（高リスクなサブ垢検知アラートにもコピペ用 Wick コマンド候補を自動添付します）。※Discord の仕様上 BOT から他 BOT のスラッシュコマンドを直接実行できないため、履歴・ルール連携＋コピペ用コマンド生成で安全に運用できます。
 - **他サーバーBAN自動警告＆他サーバーBAN者との類似アカウント検知（`src/bot/modules/crossServerBan.js`・`src/bot/modules/altDetector.js`）**:
   - **本人IDの他サーバーBAN警告（AIコストゼロ）**: BOT が導入されている複数サーバー間で BAN 状態を照合（DB `member_activity_profiles` への起動時＋6時間ごとの全シャード自動同期 ＋ BAN権限があるサーバーのページング付き `/bans` 取得 ＋ **BAN権限が無くても「監査ログを表示」権限のみで動く監査ログ `action_type=22/23` 照合**、BAN解除時は自動同期で除外）し、①**他サーバーでBAN済みのユーザーが新規参加したとき**、②**在籍中のメンバーが他サーバーでBANされたとき**に、Discord サーバー設定のモデレーター専用チャンネルへ即座に警告とコピペ用 Wick スラッシュコマンドを通知します（自動処罰なし。`CROSS_GUILD_BAN_ALERT=false` で無効化可）。
-  - **他サーバーBAN者との類似・別垢（サブ垢）検知**: 他サーバーでBANされているユーザー（DB履歴＋ページング付きBANリスト＋監査ログBAN＋Wick BANログ）のユーザー名・表示名（`global_name` REST補完・カタカナ⇄ひらがな/装飾記号/日本語サブ垢接尾辞正規化）・アバター・**他サーバーでの過去発言（モデレーター削除済み含む）**・pgvector 意味ベクトルを照合対象に含め、別アカウントで参加・発言した類似人物を自動検知します（別サーバー間でタイミングだけが偶然近い一般新規ユーザーを誤検知しないよう、名前・アバター・文体・行動・意味のいずれかの一致根拠を必須化。サーバー側で AI サブ垢検知がオフの場合でも、カスタムアバター完全一致や高類似名（85%以上）の明確な他鯖BAN類似アカウント参加・他鯖BAN発生時は AI コストゼロでモデレーターチャンネルへ注意喚起します。`CROSS_GUILD_ALT_DETECTION=false` で無効化可）。AI モデレーション相談（`get_moderation_dossier`）および `/altcheck find`・`/altcheck scan`（全在籍メンバー対象の高速転置インデックス走査）・`/altcheck compare` でも他サーバーBAN本人と類似候補の両方を自動表示します。
+  - **他サーバーBAN者との類似・別垢（サブ垢）検知**: 他サーバーでBANされているユーザー（DB履歴＋ページング付きBANリスト＋監査ログBAN＋Wick BANログ）のユーザー名・表示名（`global_name` REST補完・カタカナ⇄ひらがな/装飾記号/日本語サブ垢接尾辞正規化）・アバター・**他サーバーでの過去発言（モデレーター削除済み含む）**・pgvector 意味ベクトルを照合対象に含め、別アカウントで参加・発言した類似人物を自動検知します（別サーバー間でタイミングだけが偶然近い一般新規ユーザーを誤検知しないよう、名前・アバター・文体・行動・意味のいずれかの一致根拠を必須化。サーバー側で AI サブ垢検知がオフの場合でも、カスタムアバター完全一致や高類似名（85%以上）の明確な他鯖BAN類似アカウント参加・他鯖BAN発生時は AI コストゼロでモデレーターチャンネルへ注意喚起します。`CROSS_GUILD_BAN_ALERT=false` で無効化可）。AI モデレーション相談（`get_moderation_dossier`）および `/altcheck find`・`/altcheck scan`（全在籍メンバー対象の高速転置インデックス走査）・`/altcheck compare` でも他サーバーBAN本人と類似候補の両方を自動表示します。
 
 ## 動作要件
 
@@ -307,48 +307,21 @@ rm robopolice-key.json
 
 ## 主な環境変数一覧
 
+日常運用で設定する項目だけを [`.env.example`](.env.example) にまとめています（モデル既定値・同期周期・コミュニティ知識ソース等の細かい設定はコード内に既定値があります）。
+
 | 変数名 | 説明 |
 |---|---|
-| `MESSAGE_HISTORY_DAYS` | メッセージの保存日数。未設定または`0`の場合は無期限保存となり、`/help`や`/clearmydata`の表示もそれに合わせて変わります。本番環境で変更する場合はプライバシーポリシーの保存期間と一致させてください。 |
-| `CREATOR_IDS` | 任意。BOT開発者のDiscordユーザーID（カンマ区切り）。開発用コマンド（`%eval`, `%setcmd`, `%replymodel`, `%tokenlimit`, `%embeddings`など）の実行および全サーバーでの権限チェック免除が適用されます。 |
-| `STAFF_ROLE_ID` | 任意。このロール（またはロール階層でそれより上のロール）を持つメンバーは、サーバーオーナーと同様にスラッシュコマンドやイベント作成時の権限チェックが免除されます（開発者専用コマンドを除く）。 |
-| `PRUNE_EXTERNAL` | `prune.js`を外部のcronジョブとして実行する場合のみ`true`に設定し、BOTプロセス内の定期削除を止めます。 |
-| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_AI_GATEWAY_ID` | Cloudflare AI GatewayのアカウントIDとゲートウェイID（Flex推論の直接エンドポイント呼び出し時にも使用）。 |
-| `CLOUDFLARE_AI_GATEWAY_URL` | 任意。AI Gatewayのカスタムドメイン（例: `https://ai-gateway.example.com`）。 |
-| `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` | 任意。Cloudflare Access保護下のカスタムドメインにアクセスするためのサービストークン。 |
-| `CLOUDFLARE_AI_GATEWAY_TOKEN` | 任意。認証付きAI Gateway用の`cf-aig-authorization`トークン。 |
-| `CLOUDFLARE_AI_GATEWAY_BYOK_ALIAS` | 任意。AI Gateway側に保存したGemini APIキー（BYOK）のエイリアス名（未設定時は`default`）。 |
-| `GEMINI_API_KEY` | AI GatewayのBYOKを使わない場合に必須となるGoogle Gemini APIキー。 |
-| `BOT_MODEL_NAME` | 任意（既定: `nobaman llm 3.9 Flash`）。モデル名を質問された際にBOTが名乗る表示名（`%debugfooter`には実際のモデル名が表示されます）。 |
-| `GEMINI_MODEL` | 任意（既定: `gemini-3.8-flash`）。メンション返信や動画要約に使用するメインモデル（明示キャッシュ対応・2026年末まで半額の`gemini-3.8-flash`が既定。`gemini-4-hydrogen` / `neon` / `carbon`等も`%replymodel`や`--model`で選択可能）。 |
-| `GEMINI_THINKING_LEVEL` | 任意（既定: `high`、`minimal`/`low`/`medium`/`high`）。メンション返信時の思考レベル（Gemini 4選択時の`minimal`は自動で`low`に補正されます）。 |
-| `GEMINI_DEEP_MODEL` | 任意（既定: `gemini-4-hydrogen`）。複雑な推論や長文作成が必要な際に`think_deeper`ツールで引き継ぐ上位モデル（コスパ重視の`gemini-4-hydrogen`が既定。`gemini-4-neon`・`gemini-4-carbon`・`gemini-4-argon`も指定可、空文字で無効化）。 |
-| `GEMINI_DEEP_FLEX`, `GEMINI_DEEP_FLEX_FALLBACK`, `GEMINI_DEEP_THINKING_LEVEL` | 任意。`GEMINI_DEEP_MODEL`でFlex推論を使うか（既定オン）、Flex容量不足時に標準ティアへフォールバックするか（既定オフ）、および思考レベル（既定`high`）。 |
-| `GEMINI_LIGHT_MODEL`, `GEMINI_LIGHT_THINKING_LEVEL` | 任意（既定: `gemini-3.5-flash-lite` / `low`）。絵文字説明、ゲームリンク特定（`find_game`）、返信の自然な日本語整形（`REPLY_POLISH`）などの軽量処理に使うモデル。 |
-| `GEMINI_EXTRACT_MODEL`, `GEMINI_EXTRACT_THINKING_LEVEL` | 任意（既定: `gemini-3.1-flash-lite` / `minimal`）。Wiki・X・Discord・Webからの知識JSON抽出、サーバー知識（`SERVER_LORE`）抽出、直近の話題（`recentTopics`）選択に使う高速・低コストモデル。 |
-| `GEMINI_FLEX` | 任意（既定: オン）。`false`にするとすべてのFlex推論を無効化し標準ティアでリクエストします。 |
-| `GEMINI_STREAM` | 任意（既定: オン）。Cloudflareの100秒タイムアウト（HTTP 524）を回避するため、メンション応答を`streamGenerateContent`でストリーミング受信します。 |
-| `GEMINI_EXPLICIT_CACHE` | 任意（既定: オン）。`false`にするとシステム指示とツールの明示的キャッシュ（`cachedContents`）を無効化します（Gemini 4系は仕様上自動で暗黙キャッシュのみを使用します）。 |
-| `UNCENSORED_API_URL`, `UNCENSORED_GATEWAY_PROVIDER`, `UNCENSORED_API_KEY`, `UNCENSORED_MODEL` | 任意。R18の話題やGeminiが安全性フィルタで拒否した際に引き継ぐOpenAI互換エンドポイント設定（既定モデル: `xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic`）。 |
-| `GEMINI_DECISION_API`, `GEMINI_DECISION_MODEL`, `GEMINI_DECISION_TIMEOUT_MS`, `GEMINI_DECISION_BOOL_THRESHOLD` | 任意（既定: オフ）。`GEMINI_DECISION_API=true`にするとGoogle **Decisions API**（既定`gemini-decision-1`、入力\$0.10/1M・出力\$0）を直接呼び出し、①メンション事前ルーティング（挨拶・明示モデル指定・編集を除く）、②R18ソフト拒否/朝チュン検知強化、③`REPLY_POLISH`判定を行います。 |
-| `REPLY_POLISH` | 任意（既定: オフ）。`REPLY_POLISH=true`にすると、AI特有の表現・記号を含む返信や250文字以上の返信を`GEMINI_LIGHT_MODEL`と`yomiyasu-pocket`で自然な日本語に整えます。 |
-| `MENTION_RECENT_TOPICS`, `MENTION_RECENT_MESSAGES`, `MENTION_RECENT_HOURS` | 任意。メンション時に同じチャンネルの直近の関連発言（既定: 過去12時間の最新50件から最大8件）を文脈として渡します。 |
-| `YOUTUBE_API_KEY`, `YOUTUBE_CHANNELS`, `YOUTUBE_AUTO_SYNC_MINUTES`, `YOUTUBE_LIVE_POLL_SECONDS`, `YOUTUBE_WEBSUB_URL`, `YOUTUBE_WEBSUB_SECRET`, `YOUTUBE_GATEWAY_PROVIDER`, `LIVE_ARCHIVE_SUMMARY` | 任意。YouTubeチャンネルの同期、動画要約、配信・新着動画イベント自動登録、WebSubプッシュ通知に関する設定。`LIVE_ARCHIVE_SUMMARY=true`で配信終了30分後のアーカイブ自動要約を有効化します（既定オフ）。 |
-| `VIDEO_SUMMARY_BATCH`, `VIDEO_SUMMARY_FLEX_SECONDS`, `VIDEO_SUMMARY_FLEX_FALLBACK`, `VIDEO_SUMMARY_CONCURRENCY`, `VIDEO_SUMMARY_TIMEOUT_MINUTES`, `VIDEO_SUMMARY_THINKING_LEVEL`, `VIDEO_SUMMARY_FPS` | 任意。動画要約のBatch API利用、Flex推論の対象秒数（既定300秒以下と最新動画）、Flex混雑・制限時の標準ティアへのフォールバック（既定オン）、同時実行数、タイムアウト、思考レベル、フレームレート（既定`0.2` fps）。 |
-| `TWITCH_CHANNELS`, `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, `TWITCH_SYNC_MINUTES` | 任意。フォローするTwitchチャンネル（カンマ区切り）とAPI認証情報、同期周期（既定60分）。 |
-| `STEAM_ACCOUNTS`, `STEAM_API_KEY`, `STEAM_SYNC_MINUTES` | 任意。同期するSteamアカウント（既定: `nobaman`）、任意のSteam Web APIキー、同期周期（既定360分）。 |
-| `WIKI_URLS`, `WIKI_REFRESH_HOURS`, `WIKI_DELAY_MS` | 任意。コミュニティWikiのURL（既定: `https://novamanhikoushiki.memo.wiki/`）、再取得周期（既定168時間）、ページ間ウェイト（既定1000ms）。 |
-| `TWITTER_ACCOUNTS`, `TWITTER_REFRESH_HOURS`, `TWITTER_MAX_PAGES` | 任意。FxTwitter経由で取得するXアカウント（既定: `nobamangames`）、更新周期（既定6時間）、初回取得ページ数（既定100）。 |
-| `DISCORD_KNOWLEDGE_USERS`, `DISCORD_HISTORY_DELAY_MS` | 任意。発言を知識として記録するDiscordユーザーID（既定: `615170548187791365`、のばまん）。BOTが閲覧できる全チャンネルを`discord_posts`に保存し、`@everyone`が閲覧可能なチャンネルの発言のみを知識ページに学習します。 |
-| `KNOWLEDGE_TOPICS`, `KNOWLEDGE_URLS`, `WEB_REFRESH_HOURS` | 任意。Google検索やURL直接取得で知識化するトピック・Webページと更新周期（既定168時間）。 |
-| `OWNER_GUILD_IDS` | 任意（既定: `615170683068219393`）。オーナーサーバーのID（カンマ区切り）。1日あたりのサーバー回数制限がなく、バックグラウンドAI処理で最優先され、既定でベクトル化が有効になります。 |
-| `MENTION_TOKEN_LIMIT_5H`, `MENTION_TOKEN_LIMIT_WEEK`, `MENTION_FLEX_AT_PERCENT`, `MENTION_GUILD_DAILY_LIMIT_OTHER`, `MENTION_TOKEN_PRICES`, `GEMINI_HOURLY_BUDGET` | 任意。メンションのトークン制限（既定: 5時間15万・週間75万）、Flex切り替え閾値（既定95%）、他サーバーの1日回数上限（既定30回）、全体の時間あたり予算と負荷制御の設定。 |
-| `HISTORY_BACKFILL`, `HISTORY_BACKFILL_DAYS`, `HISTORY_BACKFILL_SINCE`, `HISTORY_BACKFILL_MAX_MESSAGES`, `HISTORY_BACKFILL_DELAY_MS` | 任意。チャンネルの過去メッセージ履歴バックフィルの有効/無効と取得範囲・間隔の設定。 |
-| `SERVER_LORE`, `SERVER_LORE_WEEKS` | 任意。サーバーごとの定番ネタ・用語・話し方の学習（既定オフ、直近8週間分）。 |
-| `MESSAGE_EMBEDDINGS`, `EMOJI_DESCRIPTIONS`, `MESSAGE_EMBEDDING_MIN_CHARS`, `EMBEDDING_BATCH_AFTER_HOURS`, `EMBEDDING_INTERVAL_MINUTES`, `GEMINI_EMBEDDING_MODEL` | 任意。メッセージおよびカスタム絵文字のベクトル化設定、最小文字数（既定5文字）、Batch APIへの切り替え時間（既定24時間より前のメッセージ）、実行間隔（既定5分）、Embeddingモデル（`embedding_model` ENUM、既定`gemini-embedding-001` / `gemini-embedding-2-preview` / `gemini-embedding-2` / `text-embedding-004`）。 |
-| `GEMINI_IMAGE_MODEL` | 任意（既定: `gemini-nano-banana-2.1`）。イベントやフォーラム投稿のカバー画像生成・編集に使用する画像モデル（画像出力が旧既定`gemini-3.1-flash-image`の半額・高品質。`gemini-3.1-flash-lite-image`も選択可）。 |
-| `CHAT_PERSONA` | 任意。チャット返信に追加するキャラクター設定・口調メモ。 |
-| `GCP_SECRETS`, `GCP_SERVICE_ACCOUNT_KEY`, `GCP_PROJECT_ID` | 任意。起動時にGoogle Cloud Secret Managerからシークレットを読み込む設定。 |
+| `BOT_TOKEN`, `DISCORD_WEBHOOK_URL`, `GLOBAL_BOT_PREFIX` | 必須。Discord BOT トークン、エラー通知用 Webhook URL、テキストコマンドのプレフィックス（既定 `%`）。 |
+| `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD` | 必須。PostgreSQL 接続情報。 |
+| `REDIS_HOST`, `REDIS_PORT`, `REDIS_USER`, `REDIS_PASSWORD` | 必須。Redis 接続情報。 |
+| `AES_KEY` | 必須。招待キャッシュ等の暗号化キー。 |
+| `MESSAGE_HISTORY_DAYS` | メッセージの保存日数（既定 `30`）。未設定または `0` で無期限保存となり、`/help` や `/clearmydata` の表示も自動連動します。本番環境ではプライバシーポリシーと一致させてください。 |
+| `CREATOR_IDS`, `STAFF_ROLE_ID`, `OWNER_GUILD_IDS` | 任意。開発者ID（カンマ区切り）、スタッフ権限免除ロールID、オーナーサーバーID（既定 `615170683068219393`）。 |
+| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_AI_GATEWAY_ID`, `CLOUDFLARE_AI_GATEWAY_TOKEN`, `CLOUDFLARE_AI_GATEWAY_BYOK_ALIAS`, `GEMINI_API_KEY` | 任意。AI 機能を使う際の Cloudflare AI Gateway 接続情報および Gemini API キー（BYOK 未使用時）。 |
+| `GEMINI_MODEL` | 任意。メインで使用する Gemini モデル（既定 `gemini-3.8-flash`。サーバー単位では `%replymodel` で変更可）。 |
+| `YOUTUBE_API_KEY` | 任意。YouTube チャンネル同期・配信イベント自動登録・動画要約に使う YouTube Data API v3 キー。 |
+| `MESSAGE_EMBEDDINGS`, `SERVER_LORE` | 任意（既定オフ）。`true` でメッセージの意味ベクトル化・サーバー固有知識の自動学習を有効化します。 |
+| `ALT_DETECTION`, `CROSS_GUILD_BAN_ALERT` | 任意（既定有効）。`false` にするとサブ垢自動検知・他サーバーBAN警告／類似検知をグローバルに無効化します。 |
 
 ## データ保持期間と自動削除
 

@@ -77,8 +77,7 @@ function priceOf (model, now = new Date()) {
   }
   const known = PRICES.filter(p => p.model === model)
   if (!known.length && model !== FALLBACK_MODEL) {
-    const customFast = String(process.env.UNCENSORED_FAST_MODEL || '').trim()
-    if ((customFast && model === customFast) || /26B-A4B|30B-A3B|35B-A3B/i.test(String(model || ''))) {
+    if (/26B-A4B|30B-A3B|35B-A3B/i.test(String(model || ''))) {
       return { ...DEFAULT_UNCENSORED_FAST_PRICE }
     }
     const customUncensored = String(process.env.UNCENSORED_MODEL || '').trim()
