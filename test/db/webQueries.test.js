@@ -1,7 +1,10 @@
 const { test, describe, before, after } = require('node:test')
 const assert = require('node:assert/strict')
 const database = require('./database')
-require('../helpers/fakes')
+
+const noop = () => {}
+global.logger = global.logger || { info: noop, warn: noop, error: noop, startup: noop, debug: noop }
+global.webhook = global.webhook || { warn: noop, error: noop, generic: noop, fatal: noop }
 
 describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' }, () => {
   let pool
