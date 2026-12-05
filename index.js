@@ -14,8 +14,8 @@ if (global.cluster.isMaster) {
     if (applied.length) global.logger.startup(`[DB]: Applied ${applied.length} migration(s)`)
     global.logger.startup('Master node init')
     require('./primary')
-    // YouTube pushes arrive here and are passed to the workers.
-    require('./src/miscellaneous/websub').start()
+    // Web dashboard + YouTube WebSub share the master HTTP server (Cloudflare Access guards `/` and `/api/*`).
+    require('./src/web/server').start()
   }).catch(e => {
     console.error(`[STARTUP]: ${e.message}`)
     process.exit(1)

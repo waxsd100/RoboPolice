@@ -269,6 +269,18 @@ BAN・キック・違反者ロール付与の回避を目的とした再参加�
 
 新しくスキーマを変更する場合は、既存のマイグレーションファイルは編集せず、新しい連番ファイル（`NNN_name.sql`または`async client => {}`をエクスポートする`NNN_name.js`）を追加してください。`npm run test:db`でテスト用データベースに対するマイグレーションとストアのテストを実行できます。
 
+## Web 管理コンソール（Operations Console）
+
+BOT 本体のマスタープロセスが `PORT`（または `WEB_PORT`、既定 `8080`）で Web 管理コンソールと REST API（`/api/*`）を配信します（既定で有効、`WEB_DASHBOARD=false` で無効化可能）。
+
+- **別垢・BAN 検知アラート**: アラート一覧・絞り込み、被疑者 vs 候補者プロフィール比較、検知シグナル、削除済み/編集前メッセージスナップショット、確認ステータス（未確認／別垢確定／誤検知／対応済み）＆メモの更新、コピペ用 Wick Bot V5 処罰コマンド表示
+- **他鯖 BAN・要注意ユーザー**: サーバー横断 BAN リスト・要注意プロフィール検索（他鯖で BAN 済みかつ別鯖に在籍中のユーザーを強調表示）、保存メッセージ／削除・編集スナップショットの全文検索
+- **AI メンションログ・コスト**: 日別推移グラフ、モデル別・ユーザー別トークン＆推定 USD コスト集計、メンションごとの送信プロンプト・思考/ツール呼び出し履歴・イベントタイムライン・スレッド表示
+- **知識ベース**: Wiki / X / Discord / Web 知識ファクト、サーバー内輪ネタ・文体要約、YouTube 動画要約、カスタム絵文字の閲覧・検索
+- **サーバー・AI 設定変更**: タスク別 AI モデル・思考レベル・推論ティア、応答/モデレーション/安全/トークン上限設定、監査ログ出力先チャンネル、除外チャンネルの変更（保存時に稼働中ワーカーへ IPC で即時反映）
+
+> **Cloudflare Access による保護について**: アプリ側に独自の認証画面は設けていないため、前段を **Cloudflare Access (Zero Trust)** で保護して運用してください。YouTube WebSub（`YOUTUBE_WEBSUB_URL`）を併用する場合は、同じドメインで `/youtube/websub` のみ Cloudflare Access の **Bypass** ポリシーに設定すると、Google のプッシュ通知を受け取りながら `/` と `/api/*` を安全にガードできます。
+
 ## Cloudflare: AI Gateway と Access
 
 `infra/cloudflare`内のTerraformで、Cloudflare AI Gatewayおよびカスタムドメイン前段のCloudflare Accessアプリケーション・ポリシー（BOTのサービストークンと許可された担当者のみ通過可能）を管理しています。詳細は[`infra/cloudflare/README.md`](infra/cloudflare/README.md)を参照してください。
@@ -318,10 +330,11 @@ rm robopolice-key.json
 | `MESSAGE_HISTORY_DAYS` | メッセージの保存日数（既定 `30`）。未設定または `0` で無期限保存となり、`/help` や `/clearmydata` の表示も自動連動します。本番環境ではプライバシーポリシーと一致させてください。 |
 | `CREATOR_IDS`, `STAFF_ROLE_ID`, `OWNER_GUILD_IDS` | 任意。開発者ID（カンマ区切り）、スタッフ権限免除ロールID、オーナーサーバーID（既定 `615170683068219393`）。 |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_AI_GATEWAY_ID`, `CLOUDFLARE_AI_GATEWAY_TOKEN`, `CLOUDFLARE_AI_GATEWAY_BYOK_ALIAS`, `GEMINI_API_KEY` | 任意。AI 機能を使う際の Cloudflare AI Gateway 接続情報および Gemini API キー（BYOK 未使用時）。 |
-| `GEMINI_MODEL` | 任意。メインで使用する Gemini モデル（既定 `gemini-3.8-flash`。サーバー単位では `%replymodel` で変更可）。 |
+| `GEMINI_MODEL` | 任意。メインで使用する Gemini モデル（既定 `gemini-3.8-flash`。サーバー単位では `%replymodel` または Web コンソールで変更可）。 |
 | `YOUTUBE_API_KEY` | 任意。YouTube チャンネル同期・配信イベント自動登録・動画要約に使う YouTube Data API v3 キー。 |
 | `MESSAGE_EMBEDDINGS`, `SERVER_LORE` | 任意（既定オフ）。`true` でメッセージの意味ベクトル化・サーバー固有知識の自動学習を有効化します。 |
 | `ALT_DETECTION`, `CROSS_GUILD_BAN_ALERT` | 任意（既定有効）。`false` にするとサブ垢自動検知・他サーバーBAN警告／類似検知をグローバルに無効化します。 |
+| `WEB_DASHBOARD`, `PORT` / `WEB_PORT` | 任意（既定有効・ポート `8080`）。`WEB_DASHBOARD=false` で内蔵 Web 管理コンソールを無効化します。前段は Cloudflare Access で保護してください。 |
 
 ## データ保持期間と自動削除
 

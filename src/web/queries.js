@@ -1,0 +1,1269 @@
+// PostgreSQL queries and mutations backing the RoboPolice Web console.
+// Every query uses bound parameters ($1, $2, ...) and human-readable views / tables.
+const pool = require('../db/clients/postgres')
+const replySettings = require('../db/interfaces/postgres/replySettings')
+const altDB = require('../db/interfaces/postgres/altDetection')
+const dbUpdate = require('../db/interfaces/postgres/update')
+const youtubeDB = require('../db/interfaces/postgres/youtube')
+const mentionLogsDB = require('../db/interfaces/postgres/mentionLogs')
+const { defaultTaskConfig, supportsMinimalThinking } = require('../bot/modules/eventDrafter')
+const { formatWickSlashCommand } = require('../bot/modules/wickModeration')
+const { usdOf } = require('../bot/utils/geminiPrices')
+const {
+  REPLY_MODELS,
+  THINKING_LEVELS,
+  SERVICE_TIERS,
+  AI_TASKS,
+  AI_TASK_LABELS,
+  REPLY_LENGTH_CHOICES
+} = require('../bot/utils/replyOptions')
+const { ALL_EVENTS, EVENT_HELP, PRESET_EVENT_MAP } = require('../bot/utils/constants')
+
+const REVIEW_STATUSES = Object.freeze(['open', 'confirmed', 'false_positive', 'resolved'])
+const PROFILE_STATUSES = Object.freeze(['active', 'restricted', 'left', 'kicked', 'banned'])
+const ALERT_VERDICTS = Object.freeze(['likely_alt', 'possible_alt', 'unlikely', 'insufficient'])
+const ALERT_TRIGGERS = Object.freeze(['join', 'messages', 'manual'])
+const DISCORD_ID_RE = /^\d{15,22}$/
+
+function clampLimit (raw, fallback = 50, max = 200) {
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) return fallback
+  return Math.min(Math.floor(n), max)
+}
+
+function clampOffset (raw) {
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 0) return 0
+  return Math.floor(n)
+}
+
+function cleanQueryText (raw, maxLen = 120) {
+  const s = String(raw || '').trim()
+  return s ? s.slice(0, maxLen) : ''
+}
+
+function escapeLike (text) {
+  return String(text || '').replace(/[\\%_]/g, m => `\\${m}`)
+}
+
+// Parses a logged model display string such as "gemini-3.8-flash (flex)" or
+// "gemini-3.8-flash → gemini-4-hydrogen" into { model, flex } for cost calculation.
+function parseLoggedModel (rawModel) {
+  const str = String(rawModel || '').trim()
+  if (!str) return { model: '', flex: false }
+  const segments = str.split(/\s*(?:→|->)\s*/).filter(Boolean)
+  const last = segments[segments.length - 1] || str
+  const flex = /\(flex\)/i.test(last)
+  const model = last.replace(/\s*\([^)]*\)\s*/g, '').trim()
+  return { model, flex }
+}
+
+function estimateMentionCostUsd (row) {
+  if (!row) return 0
+  const { model, flex } = parseLoggedModel(row.model)
+  const promptTokenCount = Number(row.prompt_tokens) || 0
+  const cachedContentTokenCount = Number(row.cached_tokens) || 0
+  const candidatesTokenCount = Number(row.output_tokens) || 0
+  const thoughtsTokenCount = Number(row.thinking_tokens) || 0
+  if (!promptTokenCount && !candidatesTokenCount && !thoughtsTokenCount) return 0
+  const now = row.created_at ? new Date(row.created_at) : new Date()
+  return usdOf({
+    promptTokenCount,
+    cachedContentTokenCount,
+    candidatesTokenCount,
+    thoughtsTokenCount
+  }, model, { flex, now })
+}
+
+function buildWickCommands (userID, { reason = '別垢・BAN回避の疑い' } = {}) {
+  if (!userID) return []
+  const safeReason = String(reason || 'ルール違反').slice(0, 140)
+  return [
+    { label: 'BAN', action: 'ban', command: formatWickSlashCommand('ban', { user: userID, reason: safeReason, purge_days: 1 }) },
+    { label: '隔離 (Quarantine)', action: 'quarantine', command: formatWickSlashCommand('quarantine', { user: userID, reason: safeReason }) },
+    { label: 'タイムアウト (24h)', action: 'timeout', command: formatWickSlashCommand('timeout', { user: userID, duration: '1d', reason: safeReason }) },
+    { label: '警告 (Warn)', action: 'warn', command: formatWickSlashCommand('warn', { user: userID, reason: safeReason }) },
+    { label: '処罰履歴を確認', action: 'cases', command: formatWickSlashCommand('cases', { user: userID }) }
+  ]
+}
+
+function getMeta () {
+  const defaultTasks = {}
+  for (const task of AI_TASKS) {
+    const def = defaultTaskConfig(task)
+    defaultTasks[task] = {
+      model: def.model,
+      thinking: def.thinking,
+      tier: def.tier,
+      label: AI_TASK_LABELS[task]
+    }
+  }
+  return {
+    replyModels: REPLY_MODELS.map(id => ({
+      id,
+      supportsMinimal: supportsMinimalThinking(id),
+      isGemini4: /^gemini-4(?:-|$)/i.test(id)
+    })),
+    thinkingLevels: [...THINKING_LEVELS],
+    serviceTiers: [...SERVICE_TIERS],
+    aiTasks: AI_TASKS.map(id => ({ id, label: AI_TASK_LABELS[id], defaults: defaultTasks[id] })),
+    replyLengths: [...REPLY_LENGTH_CHOICES],
+    reviewStatuses: [...REVIEW_STATUSES],
+    profileStatuses: [...PROFILE_STATUSES],
+    alertVerdicts: [...ALERT_VERDICTS],
+    alertTriggers: [...ALERT_TRIGGERS],
+    allEvents: [...ALL_EVENTS],
+    eventHelp: { ...EVENT_HELP },
+    presetEventMap: { ...PRESET_EVENT_MAP },
+    botName: process.env.BOT_CREATOR_NAME || 'RoboPolice'
+  }
+}
+
+async function listGuilds () {
+  const { rows } = await pool.query(`
+    SELECT
+      v.*,
+      g.icon_url,
+      (SELECT count(*)::int FROM alt_alerts a WHERE a.guild_id = v.id AND a.review_status = 'open') AS open_alert_count,
+      (SELECT count(*)::int FROM member_activity_profiles m WHERE m.guild_id = v.id AND m.status = 'banned') AS banned_count,
+      (SELECT count(*)::int FROM mention_logs ml WHERE ml.guild_id = v.id AND ml.created_at >= now() - INTERVAL '7 days') AS mentions_7d
+    FROM v_guilds v
+    JOIN guilds g ON g.id = v.id
+    ORDER BY COALESCE(v.member_count, 0) DESC, v.name ASC NULLS LAST, v.id ASC
+  `)
+  return rows
+}
+
+async function getOverview ({ guildID = null } = {}) {
+  const guildFilter = guildID ? 'WHERE guild_id = $1' : ''
+  const guildAnd = guildID ? 'AND guild_id = $1' : ''
+  const params = guildID ? [guildID] : []
+
+  const [
+    guildSummary,
+    alertSummary,
+    banSummary,
+    mentionSummary,
+    dailyMentions,
+    recentAlerts,
+    recentIssues,
+    knowledgeSummary
+  ] = await Promise.all([
+    pool.query(
+      guildID
+        ? 'SELECT count(*)::int AS guild_count, COALESCE(sum(member_count), 0)::int AS total_members FROM guilds WHERE id = $1'
+        : 'SELECT count(*)::int AS guild_count, COALESCE(sum(member_count), 0)::int AS total_members FROM guilds',
+      params
+    ),
+    pool.query(
+      `SELECT
+         count(*)::int AS total,
+         count(*) FILTER (WHERE review_status = 'open')::int AS open_count,
+         count(*) FILTER (WHERE review_status = 'confirmed')::int AS confirmed_count,
+         count(*) FILTER (WHERE verdict = 'likely_alt' AND review_status = 'open')::int AS high_risk_open
+       FROM alt_alerts ${guildFilter}`,
+      params
+    ),
+    pool.query(
+      `SELECT
+         count(*) FILTER (WHERE status = 'banned')::int AS banned_count,
+         count(*) FILTER (WHERE status IN ('banned', 'kicked', 'restricted'))::int AS flagged_count,
+         count(DISTINCT user_id) FILTER (WHERE status = 'banned')::int AS unique_banned_users
+       FROM member_activity_profiles ${guildFilter}`,
+      params
+    ),
+    pool.query(
+      `SELECT
+         model,
+         created_at,
+         status,
+         kind,
+         prompt_tokens,
+         cached_tokens,
+         output_tokens,
+         thinking_tokens
+       FROM v_mention_logs
+       WHERE created_at >= now() - INTERVAL '14 days' ${guildAnd}`,
+      params
+    ),
+    pool.query(
+      `SELECT
+         to_char(date_trunc('day', created_at AT TIME ZONE 'Asia/Tokyo'), 'YYYY-MM-DD') AS day,
+         count(*)::int AS mentions,
+         count(*) FILTER (WHERE status = 'failed' OR kind = 'error')::int AS failed,
+         COALESCE(sum(prompt_tokens + output_tokens + thinking_tokens), 0)::bigint AS tokens
+       FROM mention_logs
+       WHERE created_at >= now() - INTERVAL '14 days' ${guildAnd}
+       GROUP BY 1
+       ORDER BY 1 ASC`,
+      params
+    ),
+    pool.query(
+      `SELECT
+         a.id, a.guild_id, g.name AS guild_name,
+         a.suspect_user_id, sp.username AS suspect_username, sp.global_name AS suspect_global_name, sp.avatar_url AS suspect_avatar_url,
+         a.candidate_user_id, cp.username AS candidate_username, cp.global_name AS candidate_global_name, cp.status AS candidate_status,
+         a.trigger, a.heuristic_score, a.ai_confidence, a.verdict, a.review_status, a.summary, a.created_at
+       FROM alt_alerts a
+       JOIN guilds g ON g.id = a.guild_id
+       LEFT JOIN member_activity_profiles sp ON sp.guild_id = a.guild_id AND sp.user_id = a.suspect_user_id
+       LEFT JOIN member_activity_profiles cp ON cp.guild_id = a.guild_id AND cp.user_id = a.candidate_user_id
+       ${guildID ? 'WHERE a.guild_id = $1' : ''}
+       ORDER BY CASE a.review_status WHEN 'open' THEN 0 ELSE 1 END, a.created_at DESC
+       LIMIT 8`,
+      params
+    ),
+    pool.query(
+      `SELECT id, guild_id, guild_name, user_id, user_name, status, kind, model, block_reason, request, created_at
+       FROM v_mention_logs
+       WHERE (status IN ('failed', 'interrupted') OR kind IN ('error', 'refused')) ${guildAnd}
+       ORDER BY created_at DESC
+       LIMIT 6`,
+      params
+    ),
+    pool.query(
+      `SELECT
+         (SELECT count(*)::int FROM knowledge_facts) AS fact_count,
+         (SELECT count(*)::int FROM guild_lore_facts ${guildFilter}) AS lore_count,
+         (SELECT count(*)::int FROM youtube_videos WHERE summary IS NOT NULL) AS video_summary_count,
+         (SELECT count(*)::int FROM guild_emojis ${guildFilter}) AS emoji_count`,
+      params
+    )
+  ])
+
+  const nowMs = Date.now()
+  const dayAgoMs = nowMs - 24 * 3600 * 1000
+  let mentions14d = 0
+  let mentions24h = 0
+  let failed14d = 0
+  let refused14d = 0
+  let promptTokens = 0
+  let cachedTokens = 0
+  let outputTokens = 0
+  let thinkingTokens = 0
+  let usd14d = 0
+  let usd24h = 0
+  const modelMap = new Map()
+
+  for (const r of mentionSummary.rows) {
+    mentions14d++
+    const createdMs = r.created_at ? new Date(r.created_at).getTime() : 0
+    const cost = estimateMentionCostUsd(r)
+    usd14d += cost
+    if (createdMs >= dayAgoMs) {
+      mentions24h++
+      usd24h += cost
+    }
+    if (r.status === 'failed' || r.kind === 'error') failed14d++
+    if (r.kind === 'refused') refused14d++
+    promptTokens += Number(r.prompt_tokens) || 0
+    cachedTokens += Number(r.cached_tokens) || 0
+    outputTokens += Number(r.output_tokens) || 0
+    thinkingTokens += Number(r.thinking_tokens) || 0
+    const parsed = parseLoggedModel(r.model)
+    const key = parsed.model || '不明'
+    const entry = modelMap.get(key) || { model: key, count: 0, tokens: 0, usd: 0 }
+    entry.count++
+    entry.tokens += (Number(r.prompt_tokens) || 0) + (Number(r.output_tokens) || 0) + (Number(r.thinking_tokens) || 0)
+    entry.usd += cost
+    modelMap.set(key, entry)
+  }
+
+  const cacheHitRate = promptTokens > 0 ? Math.round((cachedTokens / promptTokens) * 1000) / 10 : 0
+  const modelBreakdown = [...modelMap.values()]
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 8)
+    .map(m => ({ ...m, usd: Number(m.usd.toFixed(4)) }))
+
+  return {
+    guilds: guildSummary.rows[0] || { guild_count: 0, total_members: 0 },
+    alerts: alertSummary.rows[0] || { total: 0, open_count: 0, confirmed_count: 0, high_risk_open: 0 },
+    bans: banSummary.rows[0] || { banned_count: 0, flagged_count: 0, unique_banned_users: 0 },
+    mentions: {
+      mentions24h,
+      mentions14d,
+      failed14d,
+      refused14d,
+      promptTokens,
+      cachedTokens,
+      outputTokens,
+      thinkingTokens,
+      totalTokens: promptTokens + outputTokens + thinkingTokens,
+      cacheHitRate,
+      usd24h: Number(usd24h.toFixed(4)),
+      usd14d: Number(usd14d.toFixed(4))
+    },
+    knowledge: knowledgeSummary.rows[0] || { fact_count: 0, lore_count: 0, video_summary_count: 0, emoji_count: 0 },
+    dailyMentions: dailyMentions.rows.map(r => ({
+      day: r.day,
+      mentions: Number(r.mentions) || 0,
+      failed: Number(r.failed) || 0,
+      tokens: Number(r.tokens) || 0
+    })),
+    modelBreakdown,
+    recentAlerts: recentAlerts.rows,
+    recentIssues: recentIssues.rows
+  }
+}
+
+async function listAlerts ({ guildID = null, verdict = null, reviewStatus = null, trigger = null, q = '', limit = 50, offset = 0 } = {}) {
+  const conds = []
+  const params = []
+  const add = (sql, val) => {
+    params.push(val)
+    conds.push(sql.replace('?', `$${params.length}`))
+  }
+  if (guildID) add('a.guild_id = ?', guildID)
+  if (verdict && ALERT_VERDICTS.includes(verdict)) add('a.verdict = ?', verdict)
+  if (reviewStatus && REVIEW_STATUSES.includes(reviewStatus)) add('a.review_status = ?', reviewStatus)
+  if (trigger && ALERT_TRIGGERS.includes(trigger)) add('a.trigger = ?', trigger)
+  const search = cleanQueryText(q)
+  if (search) {
+    params.push(`%${escapeLike(search)}%`)
+    const p = `$${params.length}`
+    conds.push(`(
+      a.suspect_user_id ILIKE ${p} ESCAPE '\\' OR
+      a.candidate_user_id ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(sp.username, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(sp.global_name, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(sp.nick, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(cp.username, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(cp.global_name, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(a.summary, '') ILIKE ${p} ESCAPE '\\'
+    )`)
+  }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+  const lim = clampLimit(limit, 50, 200)
+  const off = clampOffset(offset)
+
+  const [countRes, rowsRes] = await Promise.all([
+    pool.query(
+      `SELECT count(*)::int AS total
+       FROM alt_alerts a
+       LEFT JOIN member_activity_profiles sp ON sp.guild_id = a.guild_id AND sp.user_id = a.suspect_user_id
+       LEFT JOIN member_activity_profiles cp ON cp.guild_id = a.guild_id AND cp.user_id = a.candidate_user_id
+       ${where}`,
+      params
+    ),
+    pool.query(
+      `SELECT
+         a.id, a.guild_id, g.name AS guild_name,
+         a.suspect_user_id, sp.username AS suspect_username, sp.global_name AS suspect_global_name, sp.nick AS suspect_nick, sp.avatar_url AS suspect_avatar_url, sp.status AS suspect_status,
+         a.candidate_user_id, cp.username AS candidate_username, cp.global_name AS candidate_global_name, cp.nick AS candidate_nick, cp.avatar_url AS candidate_avatar_url, cp.status AS candidate_status, cp.moderation_reason AS candidate_reason,
+         (SELECT count(*)::int FROM member_activity_profiles xb WHERE xb.user_id = a.suspect_user_id AND xb.status = 'banned' AND xb.guild_id <> a.guild_id) AS suspect_other_bans,
+         (SELECT count(*)::int FROM member_activity_profiles xb WHERE xb.user_id = a.candidate_user_id AND xb.status = 'banned' AND xb.guild_id <> a.guild_id) AS candidate_other_bans,
+         a.trigger, a.heuristic_score, a.ai_confidence, a.verdict, a.summary, a.signals,
+         a.review_status, a.review_note, a.reviewed_at, a.created_at
+       FROM alt_alerts a
+       JOIN guilds g ON g.id = a.guild_id
+       LEFT JOIN member_activity_profiles sp ON sp.guild_id = a.guild_id AND sp.user_id = a.suspect_user_id
+       LEFT JOIN member_activity_profiles cp ON cp.guild_id = a.guild_id AND cp.user_id = a.candidate_user_id
+       ${where}
+       ORDER BY a.created_at DESC, a.id DESC
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, lim, off]
+    )
+  ])
+
+  return {
+    total: countRes.rows[0]?.total || 0,
+    limit: lim,
+    offset: off,
+    items: rowsRes.rows
+  }
+}
+
+async function getAlertDetail (id) {
+  const alertID = Number(id)
+  if (!Number.isInteger(alertID) || alertID <= 0) return null
+  const { rows } = await pool.query(
+    `SELECT a.*, g.name AS guild_name
+     FROM alt_alerts a
+     JOIN guilds g ON g.id = a.guild_id
+     WHERE a.id = $1`,
+    [alertID]
+  )
+  const alert = rows[0]
+  if (!alert) return null
+
+  const [
+    suspectProfile,
+    candidateProfile,
+    suspectCrossBans,
+    candidateCrossBans,
+    suspectMessages,
+    candidateMessages,
+    suspectSnapshots,
+    candidateSnapshots,
+    relatedAlerts
+  ] = await Promise.all([
+    pool.query('SELECT * FROM member_activity_profiles WHERE guild_id = $1 AND user_id = $2', [alert.guild_id, alert.suspect_user_id]),
+    pool.query(
+      `SELECT m.*, g.name AS guild_name FROM member_activity_profiles m
+       LEFT JOIN guilds g ON g.id = m.guild_id
+       WHERE m.user_id = $2
+       ORDER BY (m.guild_id = $1) DESC, CASE m.status WHEN 'banned' THEN 0 WHEN 'kicked' THEN 1 WHEN 'restricted' THEN 2 ELSE 3 END, COALESCE(m.status_at, m.updated_at) DESC
+       LIMIT 1`,
+      [alert.guild_id, alert.candidate_user_id]
+    ),
+    pool.query(
+      `SELECT m.guild_id, g.name AS guild_name, m.status, m.status_at, m.moderation_reason, m.username, m.global_name
+       FROM member_activity_profiles m LEFT JOIN guilds g ON g.id = m.guild_id
+       WHERE m.user_id = $1 AND m.status IN ('banned', 'kicked', 'restricted')
+       ORDER BY COALESCE(m.status_at, m.updated_at) DESC`,
+      [alert.suspect_user_id]
+    ),
+    pool.query(
+      `SELECT m.guild_id, g.name AS guild_name, m.status, m.status_at, m.moderation_reason, m.username, m.global_name
+       FROM member_activity_profiles m LEFT JOIN guilds g ON g.id = m.guild_id
+       WHERE m.user_id = $1 AND m.status IN ('banned', 'kicked', 'restricted')
+       ORDER BY COALESCE(m.status_at, m.updated_at) DESC`,
+      [alert.candidate_user_id]
+    ),
+    pool.query(
+      `SELECT id, channel_id, channel_name, content, attachment_urls, ts
+       FROM v_messages WHERE guild_id = $1 AND author_id = $2
+       ORDER BY ts DESC LIMIT 25`,
+      [alert.guild_id, alert.suspect_user_id]
+    ),
+    pool.query(
+      `SELECT id, guild_id, guild_name, channel_id, channel_name, content, attachment_urls, ts
+       FROM v_messages WHERE author_id = $1
+       ORDER BY (guild_id = $2) DESC, ts DESC LIMIT 25`,
+      [alert.candidate_user_id, alert.guild_id]
+    ),
+    pool.query(
+      `SELECT s.*, c.name AS channel_name
+       FROM alt_message_snapshots s LEFT JOIN discord_channels c ON c.id = s.channel_id
+       WHERE s.guild_id = $1 AND s.author_id = $2
+       ORDER BY s.event_ts DESC LIMIT 20`,
+      [alert.guild_id, alert.suspect_user_id]
+    ),
+    pool.query(
+      `SELECT s.*, c.name AS channel_name, g.name AS guild_name
+       FROM alt_message_snapshots s
+       LEFT JOIN discord_channels c ON c.id = s.channel_id
+       LEFT JOIN guilds g ON g.id = s.guild_id
+       WHERE s.author_id = $1
+       ORDER BY (s.guild_id = $2) DESC, s.event_ts DESC LIMIT 20`,
+      [alert.candidate_user_id, alert.guild_id]
+    ),
+    pool.query(
+      `SELECT id, suspect_user_id, candidate_user_id, verdict, review_status, heuristic_score, ai_confidence, created_at
+       FROM alt_alerts
+       WHERE guild_id = $1 AND id <> $2 AND (suspect_user_id = $3 OR candidate_user_id = $4)
+       ORDER BY created_at DESC LIMIT 10`,
+      [alert.guild_id, alert.id, alert.suspect_user_id, alert.candidate_user_id]
+    )
+  ])
+
+  const candName = candidateProfile.rows[0]?.username || alert.candidate_user_id
+  const reason = `別垢/BAN回避の疑い (候補: ${candName} / Alert #${alert.id})`
+
+  return {
+    alert,
+    suspect: {
+      userId: alert.suspect_user_id,
+      profile: suspectProfile.rows[0] || null,
+      moderationHistory: suspectCrossBans.rows,
+      messages: suspectMessages.rows,
+      snapshots: suspectSnapshots.rows
+    },
+    candidate: {
+      userId: alert.candidate_user_id,
+      profile: candidateProfile.rows[0] || null,
+      moderationHistory: candidateCrossBans.rows,
+      messages: candidateMessages.rows,
+      snapshots: candidateSnapshots.rows
+    },
+    relatedAlerts: relatedAlerts.rows,
+    wickCommands: buildWickCommands(alert.suspect_user_id, { reason })
+  }
+}
+
+async function updateAlertReview (id, { reviewStatus, reviewNote = undefined } = {}) {
+  const alertID = Number(id)
+  if (!Number.isInteger(alertID) || alertID <= 0) return { error: 'Invalid alert ID', status: 400 }
+  if (reviewStatus !== undefined && !REVIEW_STATUSES.includes(reviewStatus)) {
+    return { error: `reviewStatus must be one of ${REVIEW_STATUSES.join(', ')}`, status: 400 }
+  }
+  const sets = []
+  const params = [alertID]
+  if (reviewStatus !== undefined) {
+    params.push(reviewStatus)
+    sets.push(`review_status = $${params.length}`)
+    sets.push(reviewStatus === 'open' ? 'reviewed_at = NULL' : 'reviewed_at = now()')
+  }
+  if (reviewNote !== undefined) {
+    const cleaned = reviewNote === null ? null : String(reviewNote).trim().slice(0, 1000)
+    params.push(cleaned || null)
+    sets.push(`review_note = $${params.length}`)
+    if (reviewStatus === undefined) sets.push('reviewed_at = now()')
+  }
+  if (!sets.length) return { error: 'No review fields provided', status: 400 }
+
+  const { rows } = await pool.query(
+    `UPDATE alt_alerts SET ${sets.join(', ')} WHERE id = $1 RETURNING *`,
+    params
+  )
+  if (!rows.length) return { error: 'Alert not found', status: 404 }
+  return { alert: rows[0] }
+}
+
+async function listProfiles ({ guildID = null, status = null, onlyFlagged = false, q = '', limit = 50, offset = 0 } = {}) {
+  const conds = []
+  const params = []
+  if (guildID) {
+    params.push(guildID)
+    conds.push(`m.guild_id = $${params.length}`)
+  }
+  if (status && PROFILE_STATUSES.includes(status)) {
+    params.push(status)
+    conds.push(`m.status = $${params.length}`)
+  } else if (onlyFlagged) {
+    conds.push("m.status IN ('banned', 'kicked', 'restricted')")
+  }
+  const search = cleanQueryText(q)
+  if (search) {
+    params.push(`%${escapeLike(search)}%`)
+    const p = `$${params.length}`
+    conds.push(`(
+      m.user_id ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(m.username, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(m.global_name, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(m.nick, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(m.invite_code, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(m.moderation_reason, '') ILIKE ${p} ESCAPE '\\'
+    )`)
+  }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+  const lim = clampLimit(limit, 50, 200)
+  const off = clampOffset(offset)
+
+  const [countRes, rowsRes] = await Promise.all([
+    pool.query(`SELECT count(*)::int AS total FROM member_activity_profiles m ${where}`, params),
+    pool.query(
+      `SELECT
+         m.*,
+         g.name AS guild_name,
+         (SELECT count(*)::int FROM member_activity_profiles o WHERE o.user_id = m.user_id AND o.guild_id <> m.guild_id AND o.status = 'banned') AS other_banned_guilds,
+         (SELECT count(*)::int FROM member_activity_profiles o WHERE o.user_id = m.user_id AND o.guild_id <> m.guild_id AND o.status = 'active') AS other_active_guilds,
+         (SELECT count(*)::int FROM alt_alerts a WHERE a.guild_id = m.guild_id AND (a.suspect_user_id = m.user_id OR a.candidate_user_id = m.user_id)) AS alert_count
+       FROM member_activity_profiles m
+       LEFT JOIN guilds g ON g.id = m.guild_id
+       ${where}
+       ORDER BY
+         CASE m.status WHEN 'banned' THEN 0 WHEN 'kicked' THEN 1 WHEN 'restricted' THEN 2 WHEN 'left' THEN 3 ELSE 4 END,
+         COALESCE(m.status_at, m.joined_at, m.updated_at) DESC
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, lim, off]
+    )
+  ])
+
+  return {
+    total: countRes.rows[0]?.total || 0,
+    limit: lim,
+    offset: off,
+    items: rowsRes.rows
+  }
+}
+
+async function getProfileDetail (guildID, userID) {
+  if (!guildID || !userID) return null
+  const [currentRes, allGuildsRes, messagesRes, snapshotsRes, alertsRes] = await Promise.all([
+    pool.query(
+      `SELECT m.*, g.name AS guild_name
+       FROM member_activity_profiles m
+       LEFT JOIN guilds g ON g.id = m.guild_id
+       WHERE m.guild_id = $1 AND m.user_id = $2`,
+      [guildID, userID]
+    ),
+    pool.query(
+      `SELECT m.*, g.name AS guild_name
+       FROM member_activity_profiles m
+       LEFT JOIN guilds g ON g.id = m.guild_id
+       WHERE m.user_id = $1
+       ORDER BY (m.guild_id = $2) DESC, CASE m.status WHEN 'banned' THEN 0 WHEN 'kicked' THEN 1 WHEN 'restricted' THEN 2 ELSE 3 END, COALESCE(m.status_at, m.updated_at) DESC`,
+      [userID, guildID]
+    ),
+    pool.query(
+      `SELECT id, guild_id, guild_name, channel_id, channel_name, content, attachment_urls, ts
+       FROM v_messages
+       WHERE guild_id = $1 AND author_id = $2
+       ORDER BY ts DESC LIMIT 40`,
+      [guildID, userID]
+    ),
+    pool.query(
+      `SELECT s.*, c.name AS channel_name
+       FROM alt_message_snapshots s
+       LEFT JOIN discord_channels c ON c.id = s.channel_id
+       WHERE s.guild_id = $1 AND s.author_id = $2
+       ORDER BY s.event_ts DESC LIMIT 30`,
+      [guildID, userID]
+    ),
+    pool.query(
+      `SELECT a.id, a.guild_id, g.name AS guild_name, a.suspect_user_id, a.candidate_user_id,
+              a.verdict, a.review_status, a.heuristic_score, a.ai_confidence, a.summary, a.created_at
+       FROM alt_alerts a
+       JOIN guilds g ON g.id = a.guild_id
+       WHERE a.suspect_user_id = $1 OR a.candidate_user_id = $1
+       ORDER BY a.created_at DESC LIMIT 20`,
+      [userID]
+    )
+  ])
+
+  const profile = currentRes.rows[0] || allGuildsRes.rows[0]
+  if (!profile && !messagesRes.rows.length && !snapshotsRes.rows.length) return null
+
+  const otherBans = allGuildsRes.rows.filter(r => r.guild_id !== guildID && r.status === 'banned')
+  const reason = otherBans.length
+    ? `他サーバー(${otherBans[0].guild_name || otherBans[0].guild_id})でBAN履歴あり`
+    : (profile?.moderation_reason || 'ルール違反・要注意対応')
+
+  return {
+    guildId: guildID,
+    userId: userID,
+    profile: currentRes.rows[0] || null,
+    guildMemberships: allGuildsRes.rows,
+    messages: messagesRes.rows,
+    snapshots: snapshotsRes.rows,
+    alerts: alertsRes.rows,
+    wickCommands: buildWickCommands(userID, { reason })
+  }
+}
+
+async function searchMessages ({ guildID = null, authorID = null, channelID = null, q = '', source = 'all', limit = 50, offset = 0 } = {}) {
+  const lim = clampLimit(limit, 50, 200)
+  const off = clampOffset(offset)
+  const search = cleanQueryText(q)
+  const likeParam = search ? `%${escapeLike(search)}%` : null
+
+  if (source === 'snapshots') {
+    const conds = []
+    const params = []
+    if (guildID) { params.push(guildID); conds.push(`s.guild_id = $${params.length}`) }
+    if (authorID) { params.push(authorID); conds.push(`s.author_id = $${params.length}`) }
+    if (channelID) { params.push(channelID); conds.push(`s.channel_id = $${params.length}`) }
+    if (likeParam) { params.push(likeParam); conds.push(`s.content ILIKE $${params.length} ESCAPE '\\'`) }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+    const [countRes, rowsRes] = await Promise.all([
+      pool.query(`SELECT count(*)::int AS total FROM alt_message_snapshots s ${where}`, params),
+      pool.query(
+        `SELECT s.id, s.guild_id, g.name AS guild_name, s.message_id, s.author_id,
+                p.username AS author_username, p.global_name AS author_global_name,
+                s.channel_id, c.name AS channel_name, s.event_type, s.deleted_by, s.moderator_id,
+                s.content, s.original_ts, s.event_ts
+         FROM alt_message_snapshots s
+         LEFT JOIN guilds g ON g.id = s.guild_id
+         LEFT JOIN discord_channels c ON c.id = s.channel_id
+         LEFT JOIN member_activity_profiles p ON p.guild_id = s.guild_id AND p.user_id = s.author_id
+         ${where}
+         ORDER BY s.event_ts DESC, s.id DESC
+         LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+        [...params, lim, off]
+      )
+    ])
+    return { total: countRes.rows[0]?.total || 0, limit: lim, offset: off, source: 'snapshots', items: rowsRes.rows }
+  }
+
+  const conds = []
+  const params = []
+  if (guildID) { params.push(guildID); conds.push(`m.guild_id = $${params.length}`) }
+  if (authorID) { params.push(authorID); conds.push(`m.author_id = $${params.length}`) }
+  if (channelID) { params.push(channelID); conds.push(`m.channel_id = $${params.length}`) }
+  if (likeParam) { params.push(likeParam); conds.push(`m.content ILIKE $${params.length} ESCAPE '\\'`) }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+
+  const [countRes, rowsRes] = await Promise.all([
+    pool.query(`SELECT count(*)::int AS total FROM messages m ${where}`, params),
+    pool.query(
+      `SELECT m.id, m.guild_id, g.name AS guild_name, m.channel_id, c.name AS channel_name,
+              m.author_id, p.username AS author_username, p.global_name AS author_global_name,
+              m.content, m.ts,
+              COALESCE((SELECT array_agg(a.url ORDER BY a.position) FROM message_attachments a WHERE a.message_id = m.id), '{}') AS attachment_urls
+       FROM messages m
+       LEFT JOIN guilds g ON g.id = m.guild_id
+       LEFT JOIN discord_channels c ON c.id = m.channel_id
+       LEFT JOIN member_activity_profiles p ON p.guild_id = m.guild_id AND p.user_id = m.author_id
+       ${where}
+       ORDER BY m.ts DESC
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, lim, off]
+    )
+  ])
+  return { total: countRes.rows[0]?.total || 0, limit: lim, offset: off, source: 'messages', items: rowsRes.rows }
+}
+
+async function listMentions ({ guildID = null, status = null, kind = null, model = null, userID = null, q = '', limit = 50, offset = 0 } = {}) {
+  const conds = []
+  const params = []
+  if (guildID) { params.push(guildID); conds.push(`guild_id = $${params.length}`) }
+  if (status) { params.push(status); conds.push(`status = $${params.length}`) }
+  if (kind) { params.push(kind); conds.push(`kind = $${params.length}`) }
+  if (model) { params.push(`%${escapeLike(model)}%`); conds.push(`COALESCE(model, '') ILIKE $${params.length} ESCAPE '\\'`) }
+  if (userID) { params.push(userID); conds.push(`user_id = $${params.length}`) }
+  const search = cleanQueryText(q)
+  if (search) {
+    params.push(`%${escapeLike(search)}%`)
+    const p = `$${params.length}`
+    conds.push(`(
+      COALESCE(user_name, '') ILIKE ${p} ESCAPE '\\' OR
+      user_id ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(request, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(response, '') ILIKE ${p} ESCAPE '\\'
+    )`)
+  }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+  const lim = clampLimit(limit, 50, 200)
+  const off = clampOffset(offset)
+
+  const [countRes, rowsRes] = await Promise.all([
+    pool.query(`SELECT count(*)::int AS total FROM v_mention_logs ${where}`, params),
+    pool.query(
+      `SELECT id, guild_id, guild_name, channel_id, channel_name, message_id, reply_message_id,
+              parent_id, user_id, user_name, status, kind, model,
+              left(COALESCE(request, ''), 240) AS request_preview,
+              left(COALESCE(response, ''), 240) AS response_preview,
+              block_reason, fallbacks, prompt_tokens, cached_tokens, output_tokens, thinking_tokens,
+              total_tokens, gemini_calls, ai_calls, seconds, created_at, finished_at
+       FROM v_mention_logs
+       ${where}
+       ORDER BY created_at DESC, id DESC
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, lim, off]
+    )
+  ])
+
+  const items = rowsRes.rows.map(r => ({
+    ...r,
+    estimated_usd: Number(estimateMentionCostUsd(r).toFixed(5))
+  }))
+  return { total: countRes.rows[0]?.total || 0, limit: lim, offset: off, items }
+}
+
+async function getMentionStats ({ guildID = null, days = 14 } = {}) {
+  const safeDays = Math.max(1, Math.min(90, Math.floor(Number(days) || 14)))
+  const params = [safeDays]
+  let guildClause = ''
+  if (guildID) {
+    params.push(guildID)
+    guildClause = `AND guild_id = $${params.length}`
+  }
+
+  const { rows } = await pool.query(
+    `SELECT id, user_id, user_name, status, kind, model,
+            prompt_tokens, cached_tokens, output_tokens, thinking_tokens,
+            gemini_calls, seconds, created_at
+     FROM v_mention_logs
+     WHERE created_at >= now() - ($1::int || ' days')::interval ${guildClause}
+     ORDER BY created_at ASC`,
+    params
+  )
+
+  const byDay = new Map()
+  const byModel = new Map()
+  const byKind = new Map()
+  const byUser = new Map()
+  let promptTokens = 0
+  let cachedTokens = 0
+  let outputTokens = 0
+  let thinkingTokens = 0
+  let totalUsd = 0
+  let failed = 0
+  let refused = 0
+
+  for (const r of rows) {
+    const cost = estimateMentionCostUsd(r)
+    const pt = Number(r.prompt_tokens) || 0
+    const ct = Number(r.cached_tokens) || 0
+    const ot = Number(r.output_tokens) || 0
+    const tt = Number(r.thinking_tokens) || 0
+    const tot = pt + ot + tt
+
+    promptTokens += pt
+    cachedTokens += ct
+    outputTokens += ot
+    thinkingTokens += tt
+    totalUsd += cost
+    if (r.status === 'failed' || r.kind === 'error') failed++
+    if (r.kind === 'refused') refused++
+
+    const jstDate = new Date(new Date(r.created_at).getTime() + 9 * 3600 * 1000).toISOString().slice(0, 10)
+    const dEntry = byDay.get(jstDate) || { day: jstDate, count: 0, failed: 0, tokens: 0, usd: 0 }
+    dEntry.count++
+    if (r.status === 'failed' || r.kind === 'error') dEntry.failed++
+    dEntry.tokens += tot
+    dEntry.usd += cost
+    byDay.set(jstDate, dEntry)
+
+    const { model } = parseLoggedModel(r.model)
+    const mKey = model || '不明'
+    const mEntry = byModel.get(mKey) || { model: mKey, count: 0, promptTokens: 0, cachedTokens: 0, outputTokens: 0, thinkingTokens: 0, usd: 0 }
+    mEntry.count++
+    mEntry.promptTokens += pt
+    mEntry.cachedTokens += ct
+    mEntry.outputTokens += ot
+    mEntry.thinkingTokens += tt
+    mEntry.usd += cost
+    byModel.set(mKey, mEntry)
+
+    const kKey = r.kind || r.status || 'unknown'
+    byKind.set(kKey, (byKind.get(kKey) || 0) + 1)
+
+    const uKey = r.user_id || 'unknown'
+    const uEntry = byUser.get(uKey) || { userId: uKey, userName: r.user_name || uKey, count: 0, tokens: 0, usd: 0 }
+    if (r.user_name) uEntry.userName = r.user_name
+    uEntry.count++
+    uEntry.tokens += tot
+    uEntry.usd += cost
+    byUser.set(uKey, uEntry)
+  }
+
+  return {
+    days: safeDays,
+    totals: {
+      mentions: rows.length,
+      failed,
+      refused,
+      promptTokens,
+      cachedTokens,
+      outputTokens,
+      thinkingTokens,
+      totalTokens: promptTokens + outputTokens + thinkingTokens,
+      cacheHitRate: promptTokens > 0 ? Math.round((cachedTokens / promptTokens) * 1000) / 10 : 0,
+      usd: Number(totalUsd.toFixed(4))
+    },
+    daily: [...byDay.values()].map(d => ({ ...d, usd: Number(d.usd.toFixed(4)) })),
+    models: [...byModel.values()].sort((a, b) => b.usd - a.usd).map(m => ({ ...m, usd: Number(m.usd.toFixed(4)) })),
+    kinds: [...byKind.entries()].map(([kind, count]) => ({ kind, count })).sort((a, b) => b.count - a.count),
+    topUsers: [...byUser.values()].sort((a, b) => b.tokens - a.tokens).slice(0, 10).map(u => ({ ...u, usd: Number(u.usd.toFixed(4)) }))
+  }
+}
+
+async function getMentionDetail (id) {
+  const mentionID = Number(id)
+  if (!Number.isInteger(mentionID) || mentionID <= 0) return null
+  const [logRes, eventsRes, calls, thread] = await Promise.all([
+    pool.query('SELECT * FROM v_mention_logs WHERE id = $1', [mentionID]),
+    pool.query('SELECT event_id, at, event, detail, seconds FROM v_mention_log_events WHERE mention_log_id = $1 ORDER BY event_id ASC', [mentionID]),
+    mentionLogsDB.getAiCalls(mentionID).catch(() => []),
+    mentionLogsDB.getThread(mentionID).catch(() => [])
+  ])
+  const log = logRes.rows[0]
+  if (!log) return null
+  return {
+    log: {
+      ...log,
+      estimated_usd: Number(estimateMentionCostUsd(log).toFixed(5))
+    },
+    events: eventsRes.rows,
+    aiCalls: calls,
+    thread
+  }
+}
+
+async function listKnowledgeFacts ({ source = null, kind = null, q = '', limit = 50, offset = 0 } = {}) {
+  const conds = []
+  const params = []
+  if (source) { params.push(source); conds.push(`source = $${params.length}`) }
+  if (kind) { params.push(kind); conds.push(`kind = $${params.length}`) }
+  const search = cleanQueryText(q)
+  if (search) {
+    params.push(`%${escapeLike(search)}%`)
+    const p = `$${params.length}`
+    conds.push(`(
+      COALESCE(name, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(content, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(page_title, '') ILIKE ${p} ESCAPE '\\' OR
+      array_to_string(aliases, ' ') ILIKE ${p} ESCAPE '\\'
+    )`)
+  }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+  const lim = clampLimit(limit, 50, 200)
+  const off = clampOffset(offset)
+  const [countRes, rowsRes] = await Promise.all([
+    pool.query(`SELECT count(*)::int AS total FROM v_knowledge_facts ${where}`, params),
+    pool.query(
+      `SELECT id, source, kind, name, aliases, content, url, page_title, heading, has_embedding
+       FROM v_knowledge_facts ${where}
+       ORDER BY id DESC
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, lim, off]
+    )
+  ])
+  return { total: countRes.rows[0]?.total || 0, limit: lim, offset: off, items: rowsRes.rows }
+}
+
+async function listGuildLore ({ guildID = null, kind = null, q = '', limit = 50, offset = 0 } = {}) {
+  const conds = []
+  const params = []
+  if (guildID) { params.push(guildID); conds.push(`guild_id = $${params.length}`) }
+  if (kind) { params.push(kind); conds.push(`kind = $${params.length}`) }
+  const search = cleanQueryText(q)
+  if (search) {
+    params.push(`%${escapeLike(search)}%`)
+    const p = `$${params.length}`
+    conds.push(`(COALESCE(name, '') ILIKE ${p} ESCAPE '\\' OR COALESCE(content, '') ILIKE ${p} ESCAPE '\\')`)
+  }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+  const lim = clampLimit(limit, 50, 200)
+  const off = clampOffset(offset)
+
+  const [countRes, rowsRes, stylesRes] = await Promise.all([
+    pool.query(`SELECT count(*)::int AS total FROM v_guild_lore ${where}`, params),
+    pool.query(
+      `SELECT id, guild_id, guild_name, channel_id, channel_name, week, kind, name, content, has_embedding, extracted_at
+       FROM v_guild_lore ${where}
+       ORDER BY week DESC, id DESC
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, lim, off]
+    ),
+    guildID
+      ? pool.query('SELECT id, name, lore_style, lore_updated_at FROM guilds WHERE id = $1 AND lore_style IS NOT NULL', [guildID])
+      : pool.query('SELECT id, name, lore_style, lore_updated_at FROM guilds WHERE lore_style IS NOT NULL ORDER BY lore_updated_at DESC NULLS LAST LIMIT 10')
+  ])
+  return {
+    total: countRes.rows[0]?.total || 0,
+    limit: lim,
+    offset: off,
+    styles: stylesRes.rows,
+    items: rowsRes.rows
+  }
+}
+
+async function listYoutubeVideos ({ hasSummary = null, q = '', limit = 50, offset = 0 } = {}) {
+  const conds = []
+  const params = []
+  if (hasSummary === true || hasSummary === 'true') conds.push('has_summary = true')
+  if (hasSummary === false || hasSummary === 'false') conds.push('has_summary = false')
+  const search = cleanQueryText(q)
+  if (search) {
+    params.push(`%${escapeLike(search)}%`)
+    const p = `$${params.length}`
+    conds.push(`(
+      video_id ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(title, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(channel_title, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(summary, '') ILIKE ${p} ESCAPE '\\'
+    )`)
+  }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+  const lim = clampLimit(limit, 50, 200)
+  const off = clampOffset(offset)
+  const [countRes, rowsRes] = await Promise.all([
+    pool.query(`SELECT count(*)::int AS total FROM v_youtube_videos ${where}`, params),
+    pool.query(
+      `SELECT video_id, url, channel_id, channel_title, channel_handle, is_external, title, live_status,
+              published_at, scheduled_start, duration, view_count, like_count, comment_count,
+              has_summary, summary, summary_created_at, has_embedding
+       FROM v_youtube_videos ${where}
+       ORDER BY COALESCE(published_at, scheduled_start, summary_created_at) DESC NULLS LAST
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, lim, off]
+    )
+  ])
+  return { total: countRes.rows[0]?.total || 0, limit: lim, offset: off, items: rowsRes.rows }
+}
+
+async function listGuildEmojis ({ guildID = null, q = '', limit = 100, offset = 0 } = {}) {
+  const conds = []
+  const params = []
+  if (guildID) { params.push(guildID); conds.push(`guild_id = $${params.length}`) }
+  const search = cleanQueryText(q)
+  if (search) {
+    params.push(`%${escapeLike(search)}%`)
+    const p = `$${params.length}`
+    conds.push(`(COALESCE(name, '') ILIKE ${p} ESCAPE '\\' OR COALESCE(description, '') ILIKE ${p} ESCAPE '\\')`)
+  }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+  const lim = clampLimit(limit, 100, 200)
+  const off = clampOffset(offset)
+  const [countRes, rowsRes] = await Promise.all([
+    pool.query(`SELECT count(*)::int AS total FROM v_guild_emojis ${where}`, params),
+    pool.query(
+      `SELECT emoji_id, guild_id, guild_name, name, animated, description, has_embedding, updated_at
+       FROM v_guild_emojis ${where}
+       ORDER BY updated_at DESC NULLS LAST, name ASC
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, lim, off]
+    )
+  ])
+  return { total: countRes.rows[0]?.total || 0, limit: lim, offset: off, items: rowsRes.rows }
+}
+
+async function getGuildSettingsDetail (guildID) {
+  if (!guildID) return null
+  const [guildRes, channelsRes, eventLogsRes, replyCfg] = await Promise.all([
+    pool.query('SELECT v.*, g.icon_url FROM v_guilds v JOIN guilds g ON g.id = v.id WHERE v.id = $1', [guildID]),
+    pool.query(
+      `SELECT id, name, ignored, msg_done, msg_read_count, msg_backfill_at
+       FROM discord_channels
+       WHERE guild_id = $1
+       ORDER BY ignored DESC, name ASC NULLS LAST, id ASC`,
+      [guildID]
+    ),
+    pool.query('SELECT event, channel_id FROM guild_event_logs WHERE guild_id = $1 ORDER BY event ASC', [guildID]),
+    replySettings.getReplySettings(guildID)
+  ])
+  const guild = guildRes.rows[0]
+  if (!guild) return null
+
+  const eventLogs = Object.fromEntries(ALL_EVENTS.map(e => [e, '']))
+  for (const r of eventLogsRes.rows) {
+    if (ALL_EVENTS.includes(r.event)) eventLogs[r.event] = r.channel_id
+  }
+
+  const aiTasks = {}
+  for (const task of AI_TASKS) {
+    const def = defaultTaskConfig(task)
+    const override = replyCfg.aiModels?.[task] || { model: null, thinking: null, tier: null }
+    const effectiveModel = override.model || def.model
+    aiTasks[task] = {
+      task,
+      label: AI_TASK_LABELS[task],
+      override: {
+        model: override.model || null,
+        thinking: override.thinking || null,
+        tier: override.tier || null
+      },
+      defaults: {
+        model: def.model,
+        thinking: def.thinking,
+        tier: def.tier
+      },
+      effective: {
+        model: effectiveModel,
+        thinking: override.thinking || def.thinking,
+        tier: override.tier || def.tier,
+        supportsMinimal: supportsMinimalThinking(effectiveModel)
+      }
+    }
+  }
+
+  return {
+    guild,
+    settings: {
+      replyLength: replyCfg.replyLength,
+      streamerPersona: replyCfg.streamerPersona,
+      debugFooter: replyCfg.debugFooter,
+      safety: replyCfg.safety,
+      safetyFilterEffective: replyCfg.safetyFilter,
+      uncensoredR18Effective: replyCfg.uncensoredR18,
+      embeddings: replyCfg.embeddings,
+      embedMessagesEffective: replyCfg.embedMessages,
+      embedEmojisEffective: replyCfg.embedEmojis,
+      tokenLimits: replyCfg.tokenLimits,
+      logBots: !!guild.log_bots,
+      youtubeLiveEvents: !!guild.youtube_live_events,
+      altDetection: !!guild.alt_detection
+    },
+    aiTasks,
+    channels: channelsRes.rows,
+    eventLogs
+  }
+}
+
+async function ensureGuildExists (guildID) {
+  const { rows } = await pool.query('SELECT id FROM guilds WHERE id = $1', [guildID])
+  return rows.length > 0
+}
+
+async function updateGuildSettings (guildID, patch = {}) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  if (!patch || typeof patch !== 'object') {
+    return { error: 'Invalid settings payload', status: 400 }
+  }
+
+  if ('replyLength' in patch) {
+    if (patch.replyLength !== null && !REPLY_LENGTH_CHOICES.includes(patch.replyLength)) {
+      return { error: `replyLength must be null or one of ${REPLY_LENGTH_CHOICES.join(', ')}`, status: 400 }
+    }
+    await replySettings.setReplyLength(guildID, patch.replyLength)
+  }
+  if ('streamerPersona' in patch) {
+    if (typeof patch.streamerPersona !== 'boolean') return { error: 'streamerPersona must be boolean', status: 400 }
+    await replySettings.setStreamerPersona(guildID, patch.streamerPersona)
+  }
+  if ('debugFooter' in patch) {
+    if (typeof patch.debugFooter !== 'boolean') return { error: 'debugFooter must be boolean', status: 400 }
+    await replySettings.setDebugFooter(guildID, patch.debugFooter)
+  }
+  if ('safetyFilter' in patch) {
+    if (patch.safetyFilter !== null && typeof patch.safetyFilter !== 'boolean') {
+      return { error: 'safetyFilter must be boolean or null', status: 400 }
+    }
+    await replySettings.setSafety(guildID, 'filter', patch.safetyFilter)
+  }
+  if ('uncensoredR18' in patch) {
+    if (patch.uncensoredR18 !== null && typeof patch.uncensoredR18 !== 'boolean') {
+      return { error: 'uncensoredR18 must be boolean or null', status: 400 }
+    }
+    await replySettings.setSafety(guildID, 'uncensored', patch.uncensoredR18)
+  }
+  if ('embedMessages' in patch) {
+    if (patch.embedMessages !== null && typeof patch.embedMessages !== 'boolean') {
+      return { error: 'embedMessages must be boolean or null', status: 400 }
+    }
+    await replySettings.setEmbedding(guildID, 'messages', patch.embedMessages)
+  }
+  if ('embedEmojis' in patch) {
+    if (patch.embedEmojis !== null && typeof patch.embedEmojis !== 'boolean') {
+      return { error: 'embedEmojis must be boolean or null', status: 400 }
+    }
+    await replySettings.setEmbedding(guildID, 'emojis', patch.embedEmojis)
+  }
+  if ('logBots' in patch) {
+    if (typeof patch.logBots !== 'boolean') return { error: 'logBots must be boolean', status: 400 }
+    await pool.query('UPDATE guilds SET log_bots = $2 WHERE id = $1', [guildID, patch.logBots])
+  }
+  if ('youtubeLiveEvents' in patch) {
+    if (typeof patch.youtubeLiveEvents !== 'boolean') return { error: 'youtubeLiveEvents must be boolean', status: 400 }
+    await youtubeDB.setLiveEvents(guildID, patch.youtubeLiveEvents)
+  }
+  if ('altDetection' in patch) {
+    if (typeof patch.altDetection !== 'boolean') return { error: 'altDetection must be boolean', status: 400 }
+    await altDB.setAltDetection(guildID, patch.altDetection)
+  }
+  if (patch.tokenLimits && typeof patch.tokenLimits === 'object') {
+    const tl = patch.tokenLimits
+    if ('unlimited' in tl) {
+      if (typeof tl.unlimited !== 'boolean') return { error: 'tokenLimits.unlimited must be boolean', status: 400 }
+      await replySettings.setTokenLimit(guildID, 'unlimited', tl.unlimited)
+    }
+    for (const [key, min, max] of [['5h', 0, 1e9], ['week', 0, 1e9], ['flexAt', 0, 100]]) {
+      if (!(key in tl)) continue
+      const val = tl[key]
+      if (val === null || val === '') {
+        await replySettings.setTokenLimit(guildID, key, null)
+      } else {
+        const n = Number(val)
+        if (!Number.isInteger(n) || n < min || n > max) {
+          return { error: `tokenLimits.${key} must be an integer between ${min} and ${max} (or null)`, status: 400 }
+        }
+        await replySettings.setTokenLimit(guildID, key, n)
+      }
+    }
+  }
+
+  return { data: await getGuildSettingsDetail(guildID) }
+}
+
+async function updateGuildAiModel (guildID, task, patch = {}) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  if (!AI_TASKS.includes(task)) {
+    return { error: `task must be one of ${AI_TASKS.join(', ')}`, status: 400 }
+  }
+  if (patch.reset === true) {
+    await replySettings.setTaskModel(guildID, task, 'all', null)
+    return { data: await getGuildSettingsDetail(guildID) }
+  }
+  if ('model' in patch) {
+    const val = patch.model || null
+    if (val !== null && !REPLY_MODELS.includes(val)) {
+      return { error: `model must be null or one of ${REPLY_MODELS.join(', ')}`, status: 400 }
+    }
+    await replySettings.setTaskModel(guildID, task, 'model', val)
+  }
+  if ('thinking' in patch) {
+    const val = patch.thinking || null
+    if (val !== null && !THINKING_LEVELS.includes(val)) {
+      return { error: `thinking must be null or one of ${THINKING_LEVELS.join(', ')}`, status: 400 }
+    }
+    await replySettings.setTaskModel(guildID, task, 'thinking', val)
+  }
+  if ('tier' in patch) {
+    const val = patch.tier || null
+    if (val !== null && !SERVICE_TIERS.includes(val)) {
+      return { error: `tier must be null or one of ${SERVICE_TIERS.join(', ')}`, status: 400 }
+    }
+    await replySettings.setTaskModel(guildID, task, 'tier', val)
+  }
+  return { data: await getGuildSettingsDetail(guildID) }
+}
+
+async function updateGuildEventLogs (guildID, payload = {}) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  if (payload.clearAll === true) {
+    await dbUpdate.clearEventLog(guildID)
+    return { data: await getGuildSettingsDetail(guildID) }
+  }
+  const channelID = String(payload.channelId ?? '').trim()
+  if (channelID !== '' && !DISCORD_ID_RE.test(channelID)) {
+    return { error: 'channelId must be empty or a valid Discord channel ID (15-22 digits)', status: 400 }
+  }
+  let events = []
+  if (payload.preset) {
+    const presetEvents = PRESET_EVENT_MAP[payload.preset]
+    if (!presetEvents) return { error: `Unknown preset: ${payload.preset}`, status: 400 }
+    events = [...presetEvents]
+  } else if (Array.isArray(payload.events)) {
+    const invalid = payload.events.filter(e => !ALL_EVENTS.includes(e))
+    if (invalid.length) return { error: `Unknown events: ${invalid.join(', ')}`, status: 400 }
+    events = payload.events
+  } else {
+    return { error: 'Provide preset, events array, or clearAll: true', status: 400 }
+  }
+  await dbUpdate.setEventsLogId(guildID, channelID, events)
+  return { data: await getGuildSettingsDetail(guildID) }
+}
+
+async function updateGuildIgnoredChannel (guildID, payload = {}) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  if (payload.clearAll === true) {
+    await dbUpdate.clearIgnoredChannels(guildID)
+    return { data: await getGuildSettingsDetail(guildID) }
+  }
+  const channelID = String(payload.channelId || '').trim()
+  if (!DISCORD_ID_RE.test(channelID)) {
+    return { error: 'channelId must be a valid Discord channel ID (15-22 digits)', status: 400 }
+  }
+  const current = await pool.query('SELECT guild_id, ignored FROM discord_channels WHERE id = $1', [channelID])
+  if (current.rows.length && current.rows[0].guild_id !== guildID) {
+    return { error: 'Channel belongs to another server', status: 409 }
+  }
+  const currentlyIgnored = !!current.rows[0]?.ignored
+  const desired = typeof payload.ignored === 'boolean' ? payload.ignored : !currentlyIgnored
+  if (desired !== currentlyIgnored) {
+    await dbUpdate.ignoreChannel(guildID, channelID)
+  }
+  return { data: await getGuildSettingsDetail(guildID) }
+}
+
+module.exports = {
+  REVIEW_STATUSES,
+  PROFILE_STATUSES,
+  ALERT_VERDICTS,
+  ALERT_TRIGGERS,
+  parseLoggedModel,
+  estimateMentionCostUsd,
+  buildWickCommands,
+  getMeta,
+  listGuilds,
+  getOverview,
+  listAlerts,
+  getAlertDetail,
+  updateAlertReview,
+  listProfiles,
+  getProfileDetail,
+  searchMessages,
+  listMentions,
+  getMentionStats,
+  getMentionDetail,
+  listKnowledgeFacts,
+  listGuildLore,
+  listYoutubeVideos,
+  listGuildEmojis,
+  getGuildSettingsDetail,
+  updateGuildSettings,
+  updateGuildAiModel,
+  updateGuildEventLogs,
+  updateGuildIgnoredChannel
+}

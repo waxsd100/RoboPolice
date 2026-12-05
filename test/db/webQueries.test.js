@@ -1,0 +1,186 @@
+const { test, describe, before, after } = require('node:test')
+const assert = require('node:assert/strict')
+const database = require('./database')
+require('../helpers/fakes')
+
+describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' }, () => {
+  let pool
+  let queries
+
+  before(async () => {
+    await database.create()
+    pool = require('../../src/db/clients/postgres')
+    await require('../../src/db/migrate').migrate()
+    queries = require('../../src/web/queries')
+
+    // Seed two guilds, channels, profiles, messages, snapshots, alerts, mention logs, and knowledge
+    await pool.query(`
+      INSERT INTO guilds (id, name, owner_id, member_count, log_bots, alt_detection, lore_style, lore_updated_at)
+      VALUES
+        ('100000000000000001', 'メインサーバー', '900000000000000001', 120, false, true, '穏やかでゲーム好きの雰囲気', now()),
+        ('100000000000000002', '他サーバー', '900000000000000002', 80, false, false, NULL, NULL)
+    `)
+    await pool.query(`
+      INSERT INTO discord_channels (id, guild_id, name, ignored, msg_read_count, msg_done)
+      VALUES ('200000000000000001', '100000000000000001', 'general', false, 10, true)
+    `)
+    await pool.query(`
+      INSERT INTO member_activity_profiles (guild_id, user_id, username, global_name, status, status_at, moderation_reason, joined_at)
+      VALUES
+        ('100000000000000001', '300000000000000001', 'suspect_user', '被疑者', 'active', now(), NULL, now()),
+        ('100000000000000001', '300000000000000002', 'banned_user', '元荒らし', 'banned', now() - INTERVAL '1 day', 'スパム行為', now() - INTERVAL '10 days'),
+        ('100000000000000002', '300000000000000001', 'suspect_user', '被疑者', 'banned', now() - INTERVAL '2 days', '他鯖での荒らし', now() - INTERVAL '20 days')
+    `)
+    await pool.query(`
+      INSERT INTO messages (id, author_id, content, ts, channel_id, guild_id)
+      VALUES ('400000000000000001', '300000000000000001', 'テスト発言です', now(), '200000000000000001', '100000000000000001')
+    `)
+    await pool.query(`
+      INSERT INTO alt_message_snapshots (guild_id, message_id, author_id, channel_id, event_type, deleted_by, content, original_ts)
+      VALUES ('100000000000000001', '400000000000000002', '300000000000000001', '200000000000000001', 'deleted', 'moderator', '削除された問題発言', now())
+    `)
+    await pool.query(`
+      INSERT INTO alt_alerts (guild_id, suspect_user_id, candidate_user_id, trigger, heuristic_score, ai_confidence, verdict, summary, signals)
+      VALUES ('100000000000000001', '300000000000000001', '300000000000000002', 'join', 78, 86, 'likely_alt', '文体とアイコンが酷似', '[{"label":"name","score":30}]'::jsonb)
+    `)
+
+    const mentionLogs = require('../../src/db/interfaces/postgres/mentionLogs')
+    await mentionLogs.saveMentionLog({
+      guildID: '100000000000000001',
+      channelID: '200000000000000001',
+      messageID: '500000000000000001',
+      userID: '300000000000000001',
+      userName: '被疑者',
+      request: 'こんにちは',
+      kind: 'chat',
+      response: 'やあ！',
+      model: 'gemini-3.8-flash',
+      promptTokens: 2000,
+      cachedTokens: 1000,
+      outputTokens: 120,
+      thinkingTokens: 80,
+      geminiCalls: 1
+    })
+
+    await pool.query(`
+      INSERT INTO knowledge_pages (source, url, title) VALUES ('wiki', 'https://example.com/wiki/1', '用語集')
+    `)
+    await pool.query(`
+      INSERT INTO knowledge_sections (source, url, position, heading, text, text_hash) VALUES ('wiki', 'https://example.com/wiki/1', 0, '基本', '本文', 'h1')
+    `)
+    await pool.query(`
+      INSERT INTO knowledge_facts (source, url, position, kind, name, content) VALUES ('wiki', 'https://example.com/wiki/1', 0, 'term', '名言', '有名なセリフ')
+    `)
+    await pool.query(`
+      INSERT INTO guild_lore_chunks (guild_id, channel_id, week, message_count, extracted_at) VALUES ('100000000000000001', '200000000000000001', '2026-11-30', 5, now())
+    `)
+    await pool.query(`
+      INSERT INTO guild_lore_facts (guild_id, channel_id, week, kind, name, content) VALUES ('100000000000000001', '200000000000000001', '2026-11-30', 'joke', '草エピソード', '盛り上がった話題')
+    `)
+    await pool.query(`
+      INSERT INTO youtube_channels (channel_id, channel_ref, title, position) VALUES ('UCaaaaaaaaaaaaaaaaaaaaaa', '@test', 'テストCh', 0)
+    `)
+    await pool.query(`
+      INSERT INTO youtube_videos (video_id, channel_id, title, live_status, published_at, summary, summary_created_at)
+      VALUES ('vid12345678', 'UCaaaaaaaaaaaaaaaaaaaaaa', 'テスト配信', 'none', now(), '- [0:00] 開始', now())
+    `)
+    await pool.query(`
+      INSERT INTO guild_emojis (emoji_id, guild_id, name, animated, description)
+      VALUES ('600000000000000001', '100000000000000001', 'wave', false, '手を振る絵文字')
+    `)
+  })
+
+  after(() => database.drop())
+
+  test('all read queries run cleanly against real PostgreSQL views and tables', async () => {
+    const guilds = await queries.listGuilds()
+    assert.equal(guilds.length, 2)
+    assert.equal(guilds[0].open_alert_count, 1)
+
+    const overview = await queries.getOverview({ guildID: '100000000000000001' })
+    assert.equal(overview.alerts.open_count, 1)
+    assert.equal(overview.mentions.mentions14d, 1)
+    assert.equal(overview.knowledge.video_summary_count, 1)
+
+    const alerts = await queries.listAlerts({ guildID: '100000000000000001', reviewStatus: 'open', q: '酷似' })
+    assert.equal(alerts.total, 1)
+    assert.equal(alerts.items[0].suspect_other_bans, 1)
+
+    const alertDetail = await queries.getAlertDetail(alerts.items[0].id)
+    assert.equal(alertDetail.suspect.snapshots.length, 1)
+    assert.equal(alertDetail.suspect.messages.length, 1)
+    assert.ok(alertDetail.wickCommands[0].command.includes('/ban add'))
+
+    const bans = await queries.listProfiles({ status: 'banned', q: '荒らし' })
+    assert.equal(bans.total, 2)
+
+    const profileDetail = await queries.getProfileDetail('100000000000000001', '300000000000000001')
+    assert.equal(profileDetail.guildMemberships.length, 2)
+    assert.equal(profileDetail.snapshots.length, 1)
+
+    const msgSearch = await queries.searchMessages({ guildID: '100000000000000001', q: 'テスト' })
+    assert.equal(msgSearch.total, 1)
+    const snapSearch = await queries.searchMessages({ guildID: '100000000000000001', source: 'snapshots', q: '削除' })
+    assert.equal(snapSearch.total, 1)
+
+    const mentions = await queries.listMentions({ guildID: '100000000000000001', q: 'こんにちは' })
+    assert.equal(mentions.total, 1)
+    const mStats = await queries.getMentionStats({ guildID: '100000000000000001', days: 14 })
+    assert.equal(mStats.totals.mentions, 1)
+    const mDetail = await queries.getMentionDetail(mentions.items[0].id)
+    assert.equal(mDetail.log.response, 'やあ！')
+
+    assert.equal((await queries.listKnowledgeFacts({ source: 'wiki', q: '名言' })).total, 1)
+    assert.equal((await queries.listGuildLore({ guildID: '100000000000000001', q: '草' })).total, 1)
+    assert.equal((await queries.listYoutubeVideos({ hasSummary: 'true', q: '配信' })).total, 1)
+    assert.equal((await queries.listGuildEmojis({ guildID: '100000000000000001', q: 'wave' })).total, 1)
+  })
+
+  test('write mutations persist alert reviews, guild settings, AI models, event logs, and ignored channels', async () => {
+    const gId = '100000000000000001'
+    const chId = '200000000000000001'
+    const alerts = await queries.listAlerts({ guildID: gId })
+    const alertId = alerts.items[0].id
+
+    const reviewed = await queries.updateAlertReview(alertId, { reviewStatus: 'confirmed', reviewNote: 'BAN済みの別垢で確定' })
+    assert.equal(reviewed.alert.review_status, 'confirmed')
+    assert.equal(reviewed.alert.review_note, 'BAN済みの別垢で確定')
+    assert.ok(reviewed.alert.reviewed_at)
+
+    const updatedSettings = await queries.updateGuildSettings(gId, {
+      replyLength: 'short',
+      streamerPersona: false,
+      debugFooter: true,
+      safetyFilter: true,
+      uncensoredR18: false,
+      embedMessages: true,
+      embedEmojis: false,
+      logBots: true,
+      youtubeLiveEvents: true,
+      altDetection: false,
+      tokenLimits: { unlimited: true, '5h': 50000, week: 200000, flexAt: 75 }
+    })
+    assert.equal(updatedSettings.data.settings.replyLength, 'short')
+    assert.equal(updatedSettings.data.settings.streamerPersona, false)
+    assert.equal(updatedSettings.data.settings.logBots, true)
+    assert.equal(updatedSettings.data.settings.altDetection, false)
+    assert.equal(updatedSettings.data.settings.tokenLimits.unlimited, true)
+    assert.equal(updatedSettings.data.settings.tokenLimits['5h'], 50000)
+
+    const updatedModel = await queries.updateGuildAiModel(gId, 'reply', { model: 'gemini-4-hydrogen', thinking: 'low', tier: 'flex' })
+    assert.equal(updatedModel.data.aiTasks.reply.override.model, 'gemini-4-hydrogen')
+    assert.equal(updatedModel.data.aiTasks.reply.override.tier, 'flex')
+
+    const resetModel = await queries.updateGuildAiModel(gId, 'reply', { reset: true })
+    assert.equal(resetModel.data.aiTasks.reply.override.model, null)
+
+    const updatedEvents = await queries.updateGuildEventLogs(gId, { preset: 'moderation', channelId: chId })
+    assert.equal(updatedEvents.data.eventLogs.guildBanAdd, chId)
+
+    const ignored = await queries.updateGuildIgnoredChannel(gId, { channelId: chId, ignored: true })
+    assert.equal(ignored.data.channels.find(c => c.id === chId).ignored, true)
+
+    const unignored = await queries.updateGuildIgnoredChannel(gId, { channelId: chId, ignored: false })
+    assert.equal(unignored.data.channels.find(c => c.id === chId).ignored, false)
+  })
+})

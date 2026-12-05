@@ -22,8 +22,9 @@ async function getAllGuilds () {
 async function getGuild (guildID) {
   const doc = await pool.query(`${GUILD_SETTINGS} WHERE g.id = $1`, [guildID])
   if (doc.rows.length === 0) {
-    if (global.bot.guilds.get(guildID)) {
-      await createGuild(global.bot.guilds.get(guildID))
+    const discordGuild = global.bot?.guilds?.get?.(guildID)
+    if (discordGuild) {
+      await createGuild(discordGuild)
       const created = await pool.query(`${GUILD_SETTINGS} WHERE g.id = $1`, [guildID])
       return created.rows[0] ? toSettings(created.rows[0]) : undefined
     }
