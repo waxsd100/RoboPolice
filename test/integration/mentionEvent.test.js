@@ -1070,13 +1070,24 @@ describe('mention → event / forum post (integration)', () => {
     } finally {
       installReplyLengthStore()
     }
-    // Without it, adaptive thinking scales from minimal (greetings) to high (complex requests).
+    // Without it, adaptive thinking scales from low (clamped from minimal on gemini-3.8-flash) to high.
     let requests = installGemini([[call('submit_chat_reply', { text: 'やあ' })]])
     await mentionEvent.handle(mention(channel, '<@BOT> やあ'))
     let reply = requests.find(r => /:streamGenerateContent/.test(r.url))
     assert.match(reply.url, /gemini-3\.8-flash:streamGenerateContent/)
-    assert.equal(reply.body.generationConfig.thinkingConfig.thinkingLevel, 'minimal')
+    assert.equal(reply.body.generationConfig.thinkingConfig.thinkingLevel, 'low')
     assert.doesNotMatch(reply.body.contents[0].parts[0].text, /### YouTube/, 'slim server profile on bare greeting')
+
+    // On a model that supports minimal (e.g. gemini-3.5-flash-lite), bare greetings still use minimal.
+    installReplyLengthStore({}, {}, {}, {}, { [channel.guild.id]: { model: 'gemini-3.5-flash-lite' } })
+    try {
+      requests = installGemini([[call('submit_chat_reply', { text: 'やあ' })]])
+      await mentionEvent.handle(mention(channel, '<@BOT> やあ'))
+      reply = requests.find(r => /gemini-3\.5-flash-lite:streamGenerateContent/.test(r.url))
+      assert.equal(reply.body.generationConfig.thinkingConfig.thinkingLevel, 'minimal')
+    } finally {
+      installReplyLengthStore()
+    }
 
     requests = installGemini([[call('submit_chat_reply', { text: '企画案です' })]])
     await mentionEvent.handle(mention(channel, '<@BOT> 来週のイベントの企画案を比較して詳しく解説して'))

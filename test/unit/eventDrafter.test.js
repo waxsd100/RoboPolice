@@ -1131,7 +1131,11 @@ describe('explicit cache and thinking', () => {
     assert.deepEqual(thinkingConfig('gemini-3.8-flash', { setting: 'VIDEO_SUMMARY_THINKING_LEVEL', fallback: 'low' }), { thinkingConfig: { thinkingLevel: 'low' } })
     assert.deepEqual(thinkingConfig(extractModel(), { setting: 'GEMINI_EXTRACT_THINKING_LEVEL', fallback: 'minimal' }), { thinkingConfig: { thinkingLevel: 'minimal' } })
     process.env.GEMINI_THINKING_LEVEL = 'minimal'
-    assert.deepEqual(thinkingConfig('gemini-3.8-flash'), { thinkingConfig: { thinkingLevel: 'minimal' } })
+    assert.deepEqual(thinkingConfig('gemini-3.8-flash'), { thinkingConfig: { thinkingLevel: 'low' } }, 'gemini-3.8-flash rejects minimal and clamps to low')
+    assert.deepEqual(thinkingConfig('gemini-3.1-pro-preview'), { thinkingConfig: { thinkingLevel: 'low' } }, 'pro models reject minimal and clamp to low')
+    assert.deepEqual(thinkingConfig('gemini-3.5-flash-lite'), { thinkingConfig: { thinkingLevel: 'minimal' } })
+    assert.deepEqual(thinkingConfig('gemini-3.6-flash'), { thinkingConfig: { thinkingLevel: 'minimal' } })
+    assert.deepEqual(thinkingConfig('gemini-3-flash-preview'), { thinkingConfig: { thinkingLevel: 'minimal' } })
     process.env.GEMINI_THINKING_LEVEL = 'huge'
     assert.deepEqual(thinkingConfig('gemini-3.8-flash'), {})
     delete process.env.GEMINI_THINKING_LEVEL
@@ -2069,5 +2073,143 @@ describe('uncensored thinking models and SSE streaming', () => {
     await callGemini('gemini-nano-banana-2.1', { contents: [] }, { purpose: 'image', flex: true })
     assert.equal(reqs[3].body.generationConfig, undefined)
     assert.equal(reqs[3].body.safetySettings, undefined)
+  })
+
+  test('gemini-3.8-flash, Pro, Gemini 4, and unknown models clamp minimal thinking to low everywhere (draft, callGemini, batch); flash-lite/3.6 keep minimal', async () => {
+    const {
+      supportsMinimalThinking,
+      normalizeThinkingLevel,
+      resolveTaskConfig,
+      callGemini,
+      geminiRequest
+    } = require('../../src/bot/modules/eventDrafter')
+
+    for (const m of ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3-flash-preview']) {
+      assert.equal(supportsMinimalThinking(m), true, `${m} supports minimal`)
+      assert.equal(normalizeThinkingLevel(m, 'minimal'), 'minimal')
+    }
+    for (const m of ['gemini-3.8-flash', 'gemini-3.1-pro-preview', 'gemini-3-pro-preview', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-5-future']) {
+      assert.equal(supportsMinimalThinking(m), false, `${m} does not support minimal`)
+      assert.equal(normalizeThinkingLevel(m, 'minimal'), 'low')
+    }
+    assert.equal(normalizeThinkingLevel('gemini-3-pro-preview', 'medium'), 'high')
+
+    // Fresh default mention with a short greeting on default gemini-3.8-flash must never send minimal.
+    const reqs = installGemini([
+      [call('submit_chat_reply', { text: 'テストOK' })],
+      [{ text: 'direct-ok' }],
+      [{ text: 'batch-ok' }]
+    ])
+    await draft({ request: 'テスト', channelName: 'general', guild, tools: quietTools, now: NOW })
+    assert.match(reqs[0].url, /models\/gemini-3\.8-flash:streamGenerateContent/)
+    assert.equal(reqs[0].body.generationConfig.thinkingConfig.thinkingLevel, 'low')
+
+    // Even direct callGemini with minimal passed explicitly is normalized at the wire boundary.
+    await callGemini('gemini-3.8-flash', {
+      contents: [],
+      generationConfig: { thinkingConfig: { thinkingLevel: 'minimal' } }
+    })
+    assert.equal(reqs[1].body.generationConfig.thinkingConfig.thinkingLevel, 'low')
+
+    // Batch requests also normalize minimal on unsupported models.
+    await geminiRequest('gemini-3.8-flash', 'batchGenerateContent', {
+      batch: {
+        display_name: 'test-batch',
+        input_config: {
+          requests: {
+            requests: [
+              { request: { contents: [], generationConfig: { thinkingConfig: { thinkingLevel: 'minimal' } } }, metadata: { key: 'v1' } }
+            ]
+          }
+        }
+      }
+    })
+    assert.equal(
+      reqs[2].body.batch.input_config.requests.requests[0].request.generationConfig.thinkingConfig.thinkingLevel,
+      'low'
+    )
+
+    // resolveTaskConfig for extract overridden to gemini-3.8-flash clamps extract's minimal default to low.
+    const { installReplyLengthStore } = require('../helpers/fakes')
+    installReplyLengthStore({}, {}, {}, {}, {}, { [guild.id]: { extract: { model: 'gemini-3.8-flash' } } })
+    try {
+      const cfg = await resolveTaskConfig('extract', guild.id)
+      assert.equal(cfg.model, 'gemini-3.8-flash')
+      assert.deepEqual(cfg.thinking, { thinkingConfig: { thinkingLevel: 'low' } })
+    } finally {
+      installReplyLengthStore()
+    }
+  })
+
+  test('HTTP 400 rejecting MINIMAL retries once with low and remembers the model for future calls', async (t) => {
+    const { callGemini, minimalUnsupportedModels, supportsMinimalThinking } = require('../../src/bot/modules/eventDrafter')
+    t.mock.method(global.logger, 'warn', () => {})
+    t.after(() => minimalUnsupportedModels.clear())
+
+    const sent = []
+    global.fetch = async (url, init) => {
+      const body = JSON.parse(init.body)
+      sent.push({ url, body })
+      if (body.generationConfig?.thinkingConfig?.thinkingLevel === 'minimal') {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => JSON.stringify({
+            error: {
+              code: 400,
+              message: 'Thinking level MINIMAL is not supported for this model. Please retry with other thinking level.',
+              status: 'INVALID_ARGUMENT'
+            }
+          })
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ candidates: [{ content: { role: 'model', parts: [{ text: 'recovered' }] } }] })
+      }
+    }
+
+    const first = await callGemini('gemini-3.6-flash', {
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      generationConfig: { thinkingConfig: { thinkingLevel: 'minimal' } }
+    })
+    assert.equal(first.parts[0].text, 'recovered')
+    assert.equal(sent.length, 2)
+    assert.equal(sent[0].body.generationConfig.thinkingConfig.thinkingLevel, 'minimal')
+    assert.equal(sent[1].body.generationConfig.thinkingConfig.thinkingLevel, 'low')
+    assert.equal(supportsMinimalThinking('gemini-3.6-flash'), false, 'model remembered as rejecting minimal')
+
+    // Subsequent call skips minimal immediately (only 1 request).
+    await callGemini('gemini-3.6-flash', {
+      contents: [{ role: 'user', parts: [{ text: 'hi again' }] }],
+      generationConfig: { thinkingConfig: { thinkingLevel: 'minimal' } }
+    })
+    assert.equal(sent.length, 3)
+    assert.equal(sent[2].body.generationConfig.thinkingConfig.thinkingLevel, 'low')
+  })
+
+  test('functionCall.id is echoed back on functionResponse in both multi-step draft and revise', async () => {
+    const { revise } = require('../../src/bot/modules/eventDrafter')
+    const reqs = installGemini([
+      [{ functionCall: { id: 'fc_lookup_1', name: 'list_channels', args: {} } }],
+      [{ functionCall: { id: 'fc_submit_1', name: 'submit_chat_reply', args: { text: '最初の返事' } } }],
+      [{ functionCall: { id: 'fc_submit_2', name: 'submit_chat_reply', args: { text: '修正後の返事' } } }]
+    ])
+    const tools = {
+      declarations: [{ name: 'list_channels', description: 'list', parameters: { type: 'OBJECT', properties: {} } }],
+      call: async () => ({ result: '#general' })
+    }
+    const drafted = await draft({ request: 'チャンネル一覧を調べて教えて', channelName: 'general', guild, tools, now: NOW })
+    assert.equal(drafted.kind, 'chat')
+    const toolResponseTurn = reqs[1].body.contents.find(c => c.role === 'user' && c.parts.some(p => p.functionResponse))
+    assert.equal(toolResponseTurn.parts[0].functionResponse.id, 'fc_lookup_1')
+    assert.equal(toolResponseTurn.parts[0].functionResponse.name, 'list_channels')
+
+    const revised = await revise(drafted.conversation, '短くして')
+    assert.equal(revised.kind, 'chat')
+    const reviseTurn = reqs[2].body.contents.at(-1)
+    assert.equal(reviseTurn.parts[0].functionResponse.id, 'fc_submit_1')
+    assert.equal(reviseTurn.parts[0].functionResponse.name, 'submit_chat_reply')
   })
 })
