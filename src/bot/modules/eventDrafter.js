@@ -240,6 +240,68 @@ function rateLimitHint (body) {
     : 'Gemini の利用上限に達しました（HTTP 429）'
 }
 
+// Models confirmed by the Gemini API docs to accept `thinkingLevel: "minimal"`.
+// Newer Flash, Pro, and Gemini 4 models (e.g. gemini-3.8-flash, gemini-3.1-pro-preview,
+// gemini-4-*) reject `minimal` with HTTP 400 INVALID_ARGUMENT and use `low` as their floor.
+const MINIMAL_THINKING_MODEL_RE = /^gemini-(?:3(?:\.0)?-flash(?:-preview)?|3\.[15]-flash-lite(?:-[\w.-]+)?|3\.[56]-flash(?:-[\w.-]+)?)$/i
+const GEMINI_3_PRO_PREVIEW_RE = /^gemini-3(?:\.0)?-pro(?:-preview)?$/i
+const MINIMAL_UNSUPPORTED_RE = /thinking level\s+minimal\s+is not supported/i
+const minimalUnsupportedModels = new Set()
+
+function supportsMinimalThinking (model) {
+  const id = String(model || '').trim().toLowerCase()
+  if (!id || minimalUnsupportedModels.has(id)) return false
+  return MINIMAL_THINKING_MODEL_RE.test(id)
+}
+
+function normalizeThinkingLevel (model, level) {
+  if (!level) return level
+  const lower = String(level).toLowerCase()
+  if (lower === 'minimal' && !supportsMinimalThinking(model)) return 'low'
+  if (lower === 'medium' && GEMINI_3_PRO_PREVIEW_RE.test(String(model || '').trim())) return 'high'
+  return lower
+}
+
+function normalizeGenerationConfigThinking (model, gc) {
+  const current = gc?.thinkingConfig?.thinkingLevel
+  if (!current) return gc
+  const next = normalizeThinkingLevel(model, current)
+  if (next === current) return gc
+  return { ...gc, thinkingConfig: { ...gc.thinkingConfig, thinkingLevel: next } }
+}
+
+function normalizeRequestThinking (model, body) {
+  if (!body || typeof body !== 'object') return body
+  let nextBody = body
+  const gc = normalizeGenerationConfigThinking(model, body.generationConfig)
+  if (gc !== body.generationConfig) {
+    nextBody = { ...nextBody, generationConfig: gc }
+  }
+  const batchRequests = nextBody.batch?.input_config?.requests?.requests
+  if (Array.isArray(batchRequests)) {
+    let batchChanged = false
+    const normalized = batchRequests.map(item => {
+      const reqGc = normalizeGenerationConfigThinking(model, item?.request?.generationConfig)
+      if (reqGc === item?.request?.generationConfig) return item
+      batchChanged = true
+      return { ...item, request: { ...item.request, generationConfig: reqGc } }
+    })
+    if (batchChanged) {
+      nextBody = {
+        ...nextBody,
+        batch: {
+          ...nextBody.batch,
+          input_config: {
+            ...nextBody.batch.input_config,
+            requests: { ...nextBody.batch.input_config.requests, requests: normalized }
+          }
+        }
+      }
+    }
+  }
+  return nextBody
+}
+
 // One Gemini API call through the gateway (`method` such as "generateContent"), retrying HTTP 429.
 // Returns the response body. purpose: what it is for, to count its tokens by (geminiUsage.js).
 // options.stream: a generateContent call is made as streamGenerateContent (server-sent events) and
@@ -248,6 +310,7 @@ function rateLimitHint (body) {
 // thinks at high, or waits for Flex, can take longer: streamed, with the model's thought summaries
 // on (includeThoughts), bytes keep coming while it thinks. GEMINI_STREAM=false turns it off.
 async function geminiRequest (model, method, body, options = {}) {
+  body = normalizeRequestThinking(model, body)
   const stream = !!options.stream && method === 'generateContent' && process.env.GEMINI_STREAM !== 'false'
   if (stream && body.generationConfig?.thinkingConfig) {
     body = { ...body, generationConfig: { ...body.generationConfig, thinkingConfig: { ...body.generationConfig.thinkingConfig, includeThoughts: true } } }
@@ -433,9 +496,11 @@ async function geminiAttempts (path, body, { timeoutMs = GEMINI_TIMEOUT_MS, purp
     : (Number.isInteger(maxRetries) && maxRetries >= 0 ? maxRetries : MAX_RETRIES)
 
   let res
+  let errorText = null
+  let retriedMinimal = false
   for (let attempt = 0; ; attempt++) {
     if (usage) usage.requests++
-    sent.attempts = attempt + 1
+    sent.attempts = (sent.attempts || 0) + 1
     res = await fetch(url, {
       method: 'POST',
       headers,
@@ -443,6 +508,30 @@ async function geminiAttempts (path, body, { timeoutMs = GEMINI_TIMEOUT_MS, purp
       dispatcher: dispatcherFor(timeoutMs),
       body: JSON.stringify(body)
     })
+    errorText = null
+    if (
+      res.status === 400 &&
+      !retriedMinimal &&
+      String(body.generationConfig?.thinkingConfig?.thinkingLevel || '').toLowerCase() === 'minimal'
+    ) {
+      errorText = (await res.text()).slice(0, 1000)
+      if (MINIMAL_UNSUPPORTED_RE.test(errorText)) {
+        retriedMinimal = true
+        if (model) minimalUnsupportedModels.add(String(model).trim().toLowerCase())
+        global.logger?.warn?.(`[GEMINI]: ${model} rejected thinkingLevel=minimal (HTTP 400); retrying with low`)
+        body = {
+          ...body,
+          generationConfig: {
+            ...body.generationConfig,
+            thinkingConfig: { ...body.generationConfig.thinkingConfig, thinkingLevel: 'low' }
+          }
+        }
+        sent.body = body
+        attempt--
+        continue
+      }
+      break
+    }
     if ((res.status !== 429 && !(flex && res.status === 503)) || attempt === retries) break
     const wait = retryDelayMs(res.headers?.get?.('retry-after'), attempt)
     await res.text().catch(() => {}) // let the connection be reused
@@ -462,7 +551,7 @@ async function geminiAttempts (path, body, { timeoutMs = GEMINI_TIMEOUT_MS, purp
     return new StandardTier(standardBody, `Flex ${why} (HTTP ${res.status}); asked again at the standard tier`)
   }
   if (!res.ok) {
-    const text = (await res.text()).slice(0, 1000)
+    const text = errorText !== null ? errorText : (await res.text()).slice(0, 1000)
     const hint = flex && [429, 503, 524].includes(res.status)
       ? 'AI（Flex）が混み合っていて答えられませんでした。少し時間をおいてお試しください'
       : res.status === 429 ? rateLimitHint(text) : `AI の呼び出しに失敗しました（HTTP ${res.status}）`
@@ -519,7 +608,6 @@ const STRICT_SAFETY_SETTINGS = [
 ]
 const isImageModel = model => /(?:image|nano-banana)/i.test(String(model || ''))
 const isGemini4 = model => /^gemini-4(?:-|$)/i.test(String(model || ''))
-const normalizeThinkingLevel = (model, level) => (level === 'minimal' && isGemini4(model) ? 'low' : level)
 
 function withSafetySettings (model, body, { strict = false } = {}) {
   if (body.safetySettings || isImageModel(model)) return body
@@ -561,8 +649,8 @@ async function callGemini (model, body, options) {
 // tokens: `setting` names the environment variable, `fallback` the level without it. Mention
 // replies and drafts think at high (GEMINI_THINKING_LEVEL), video summaries at low
 // (VIDEO_SUMMARY_THINKING_LEVEL), and everything else at low (GEMINI_LIGHT_THINKING_LEVEL).
-// Only sent to Gemini 3+ models (older ones refuse the setting). Gemini 4 rejects `minimal`,
-// so it is clamped to `low` for Gemini 4 models.
+// Only sent to Gemini 3+ models (older ones refuse the setting). Models that reject `minimal`
+// (such as gemini-3.8-flash, gemini-3.1-pro-preview, and Gemini 4 models) clamp it to `low`.
 const { REPLY_MODELS, THINKING_LEVELS, SERVICE_TIERS } = require('../utils/replyOptions')
 const replySettings = () => require('../../db/interfaces/postgres/replySettings')
 
@@ -1541,7 +1629,7 @@ function toOpenAIMessages (system, contents, { compact = false, r18Mode = false 
     if (turn.role === 'model') {
       const text = parts.filter(p => typeof p.text === 'string' && !p.thought).map(p => p.text).join('\n')
       const calls = parts.filter(p => p.functionCall)
-      pendingCallIds = calls.map((p, i) => `call_${i}_${p.functionCall.name}`)
+      pendingCallIds = calls.map((p, i) => p.functionCall.id || `call_${i}_${p.functionCall.name}`)
       const msg = { role: 'assistant', content: text || null }
       if (calls.length) {
         msg.tool_calls = calls.map((p, i) => ({
@@ -1555,7 +1643,7 @@ function toOpenAIMessages (system, contents, { compact = false, r18Mode = false 
     }
     const responses = parts.filter(p => p.functionResponse)
     responses.forEach((p, i) => {
-      const id = pendingCallIds[i] || `call_${i}_${p.functionResponse.name}`
+      const id = p.functionResponse.id || pendingCallIds[i] || `call_${i}_${p.functionResponse.name}`
       messages.push({
         role: 'tool',
         tool_call_id: id,
@@ -2522,9 +2610,9 @@ async function runAgent (contents, tools, submits = SUBMIT_DECLARATIONS) {
     const asks = calls.some(c => c.name === 'ask_user')
     const responses = []
     if (asks) {
-      for (const c of calls) responses.push({ functionResponse: { name: c.name, response: await tools.call(c.name, c.args) } })
+      for (const c of calls) responses.push({ functionResponse: { ...(c.id ? { id: c.id } : {}), name: c.name, response: await tools.call(c.name, c.args) } })
     } else {
-      responses.push(...await Promise.all(calls.map(async c => ({ functionResponse: { name: c.name, response: await tools.call(c.name, c.args) } }))))
+      responses.push(...await Promise.all(calls.map(async c => ({ functionResponse: { ...(c.id ? { id: c.id } : {}), name: c.name, response: await tools.call(c.name, c.args) } }))))
     }
     contents.push({ role: 'user', parts: responses })
   }
@@ -2739,6 +2827,7 @@ async function revise (conversation, correction) {
     role: 'user',
     parts: conversation.lastCalls.map(call => ({
       functionResponse: {
+        ...(call.id ? { id: call.id } : {}),
         name: call.name,
         response: SUBMIT_DECLARATIONS.some(d => d.name === call.name)
           ? { result: `依頼者が下書きを確認し、次のように修正を求めています。修正した下書きを、もう一度提出してください。\n${correction}` }
@@ -2778,4 +2867,4 @@ async function revise (conversation, correction) {
   return check(conversation, await runAgent(conversation.contents, conversation.tools, conversation.submits))
 }
 
-module.exports = { THINKING_LEVELS, SERVICE_TIERS, defaultTaskConfig, resolveTaskConfig, replyTimeoutMs, flexUsable, SAFETY_SETTINGS, STRICT_SAFETY_SETTINGS, withSafetySettings, THINK_DEEPER_DECLARATION, HAND_OVER_R18_DECLARATION, isR18Text, isExplicitR18Text, r18Route, isRefusalReply, isRefusalReplyAsync, refusalKind, STORY_REQUEST_PATTERN, adaptiveThinkingLevel, compactContentsForWire, deepModel, DEFAULT_UNCENSORED_MODEL, normalizeLocalModelId, uncensoredModel, uncensoredR18Model, parseModelDirective, extractReferencedDirective, resolveReferencedDirective, rememberThreadModel, isUncensoredDirective, applyModelDirective, isLocalUncensoredUrl, uncensoredEndpoint, isUncensoredConfigured, isUncensoredUsable, checkUncensoredConnection, startUncensoredCheck, uncensoredState, ensureUncensoredModelLoaded, cleanUncensoredContent, compactUncensoredText, extractUncensoredAnswer, UNCENSORED_SAMPLING_PARAMS, readUncensoredResponse, callUncensored, REPLY_LENGTHS, DEFAULT_REPLY_LENGTH, PERSONAS, thinkingConfig, cachedPrefix, flushCachePurge, caches, purgedFor, promptVersion, lightModel, extractModel, DEFAULT_EXTRACT_MODEL, draft, revise, MAX_STEPS, isConfigured, toScheduledEvent, callGemini, geminiRequest, geminiSend, geminiStream, retryTimer, DEFAULT_GEMINI_MODEL, ENTITY_TYPES, GeminiError }
+module.exports = { THINKING_LEVELS, SERVICE_TIERS, defaultTaskConfig, resolveTaskConfig, replyTimeoutMs, flexUsable, SAFETY_SETTINGS, STRICT_SAFETY_SETTINGS, withSafetySettings, THINK_DEEPER_DECLARATION, HAND_OVER_R18_DECLARATION, isR18Text, isExplicitR18Text, r18Route, isRefusalReply, isRefusalReplyAsync, refusalKind, STORY_REQUEST_PATTERN, adaptiveThinkingLevel, supportsMinimalThinking, normalizeThinkingLevel, minimalUnsupportedModels, compactContentsForWire, deepModel, DEFAULT_UNCENSORED_MODEL, normalizeLocalModelId, uncensoredModel, uncensoredR18Model, parseModelDirective, extractReferencedDirective, resolveReferencedDirective, rememberThreadModel, isUncensoredDirective, applyModelDirective, isLocalUncensoredUrl, uncensoredEndpoint, isUncensoredConfigured, isUncensoredUsable, checkUncensoredConnection, startUncensoredCheck, uncensoredState, ensureUncensoredModelLoaded, cleanUncensoredContent, compactUncensoredText, extractUncensoredAnswer, UNCENSORED_SAMPLING_PARAMS, readUncensoredResponse, callUncensored, REPLY_LENGTHS, DEFAULT_REPLY_LENGTH, PERSONAS, thinkingConfig, cachedPrefix, flushCachePurge, caches, purgedFor, promptVersion, lightModel, extractModel, DEFAULT_EXTRACT_MODEL, draft, revise, MAX_STEPS, isConfigured, toScheduledEvent, callGemini, geminiRequest, geminiSend, geminiStream, retryTimer, DEFAULT_GEMINI_MODEL, ENTITY_TYPES, GeminiError }

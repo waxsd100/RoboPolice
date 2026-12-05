@@ -670,11 +670,14 @@ test('Decisions API reading of the request comes before the word patterns: a sto
     assert.match(compactUncensoredText(prompt), /※執筆時の注意/, 'without an answer, the words decide (書いて)')
     assert.doesNotMatch(compactUncensoredText(prompt, { story: false, r18Mode: true }), /※執筆時の注意/, 'R18 is not a story for that alone')
 
-    // How much to think: decision's level before the patterns ("書いて" alone would make it high).
-    assert.equal(bodies.at(-1).generationConfig.thinkingConfig.thinkingLevel, 'minimal')
+    // How much to think: decision's level before the patterns ("書いて" alone would make it high);
+    // gemini-3.8-flash does not support minimal so it clamps to low rather than high.
+    assert.equal(bodies.at(-1).generationConfig.thinkingConfig.thinkingLevel, 'low')
     const contents = []
     contents.requestText = '黒板に書いてあったこと教えて'
     assert.equal(adaptiveThinkingLevel(contents), 'high', 'by the pattern when Decisions API gave no answer')
+    contents.sokudanDecision = { thinkingLevel: 'minimal', isStory: false, needsDeep: false }
+    assert.equal(adaptiveThinkingLevel(contents), 'minimal')
     contents.sokudanDecision = { thinkingLevel: 'low', isStory: false, needsDeep: false }
     assert.equal(adaptiveThinkingLevel(contents), 'low')
     contents.sokudanDecision = { thinkingLevel: 'low', isStory: true, needsDeep: false }
