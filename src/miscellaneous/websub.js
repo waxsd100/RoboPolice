@@ -145,6 +145,15 @@ async function renew (store, fetchImpl) {
   }
 }
 
+function startRenewLoop (store = null) {
+  if (!enabled()) return null
+  const dbStore = store || require('../db/interfaces/postgres/youtube')
+  renew(dbStore).catch(e => global.logger.warn(`[WEBSUB]: ${e.message}`))
+  const timer = setInterval(() => renew(dbStore).catch(e => global.logger.warn(`[WEBSUB]: ${e.message}`)), RENEW_EVERY_MS)
+  timer.unref?.()
+  return timer
+}
+
 function start () {
   if (!enabled()) return null
   const store = require('../db/interfaces/postgres/youtube')
@@ -156,9 +165,8 @@ function start () {
   })
   const port = Number(process.env.PORT) || 8080
   server.listen(port, () => global.logger.startup(`[WEBSUB]: Listening for YouTube pushes on port ${port} at ${callbackURL()}`))
-  renew(store).catch(e => global.logger.warn(`[WEBSUB]: ${e.message}`))
-  setInterval(() => renew(store).catch(e => global.logger.warn(`[WEBSUB]: ${e.message}`)), RENEW_EVERY_MS).unref?.()
+  startRenewLoop(store)
   return server
 }
 
-module.exports = { start, enabled, handle, subscribe, renew, broadcast, validSignature, parseNotification, topicOf, PATH }
+module.exports = { start, startRenewLoop, enabled, callbackURL, handle, subscribe, renew, broadcast, validSignature, parseNotification, topicOf, PATH }

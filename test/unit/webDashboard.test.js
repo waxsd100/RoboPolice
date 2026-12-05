@@ -1,0 +1,368 @@
+const { test, describe, beforeEach, afterEach } = require('node:test')
+const assert = require('node:assert/strict')
+const http = require('http')
+const fs = require('fs')
+const path = require('path')
+require('../helpers/fakes')
+
+const webServer = require('../../src/web/server')
+const { createApiHandler } = require('../../src/web/api')
+const queries = require('../../src/web/queries')
+const websub = require('../../src/miscellaneous/websub')
+
+function listen (server) {
+  return new Promise(resolve => {
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address()
+      resolve(`http://127.0.0.1:${port}`)
+    })
+  })
+}
+
+function close (server) {
+  return new Promise(resolve => server.close(resolve))
+}
+
+function rawRequest (baseUrl, reqPath, { method = 'GET', headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(baseUrl)
+    const req = http.request({
+      hostname: target.hostname,
+      port: target.port,
+      path: reqPath,
+      method,
+      headers
+    }, res => {
+      const chunks = []
+      res.on('data', c => chunks.push(c))
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        let json = null
+        try { json = JSON.parse(text) } catch (_) {}
+        resolve({ status: res.statusCode, headers: res.headers, text, json })
+      })
+    })
+    req.on('error', reject)
+    if (body !== null) req.write(body)
+    req.end()
+  })
+}
+
+describe('webDashboard helpers', () => {
+  test('parseLoggedModel, estimateMentionCostUsd, buildWickCommands, and getMeta work cleanly', () => {
+    assert.deepEqual(queries.parseLoggedModel('gemini-3.8-flash (flex)'), { model: 'gemini-3.8-flash', flex: true })
+    assert.deepEqual(queries.parseLoggedModel('gemini-3.8-flash → gemini-4-hydrogen'), { model: 'gemini-4-hydrogen', flex: false })
+    assert.deepEqual(queries.parseLoggedModel(''), { model: '', flex: false })
+
+    const usd = queries.estimateMentionCostUsd({
+      model: 'gemini-3.8-flash',
+      prompt_tokens: 100000,
+      cached_tokens: 50000,
+      output_tokens: 1000,
+      thinking_tokens: 500,
+      created_at: '2026-11-15T00:00:00Z'
+    })
+    assert.ok(usd > 0 && usd < 1)
+    assert.equal(queries.estimateMentionCostUsd({ model: 'gemini-3.8-flash', prompt_tokens: 0, output_tokens: 0 }), 0)
+
+    const cmds = queries.buildWickCommands('123456789012345678', { reason: '別垢の疑い' })
+    assert.equal(cmds.length, 5)
+    assert.match(cmds[0].command, /^\/ban add user:123456789012345678 reason:別垢の疑い/)
+    assert.match(cmds[4].command, /^\/cases view user:123456789012345678/)
+
+    const meta = queries.getMeta()
+    assert.ok(meta.replyModels.some(m => m.id === 'gemini-3.8-flash' && m.supportsMinimal === false))
+    assert.ok(meta.replyModels.some(m => m.id === 'gemini-3.5-flash-lite' && m.supportsMinimal === true))
+    assert.equal(meta.aiTasks.length, 4)
+  })
+})
+
+describe('webDashboard HTTP server & API', () => {
+  let server
+  let baseUrl
+  let broadcasted
+  let calls
+  let fakeQueries
+
+  beforeEach(async () => {
+    delete process.env.WEB_DASHBOARD
+    delete process.env.YOUTUBE_WEBSUB_URL
+    delete process.env.YOUTUBE_WEBSUB_SECRET
+    delete process.env.YOUTUBE_API_KEY
+    broadcasted = []
+    calls = []
+
+    fakeQueries = {
+      getMeta: () => queries.getMeta(),
+      getOverview: async opts => {
+        calls.push(['getOverview', opts])
+        return { guilds: { guild_count: 2, total_members: 150 }, alerts: { open_count: 1 } }
+      },
+      listGuilds: async () => [{ id: '100', name: 'テスト鯖', open_alert_count: 1 }],
+      listAlerts: async opts => {
+        calls.push(['listAlerts', opts])
+        return { total: 1, limit: 50, offset: 0, items: [{ id: 7, guild_id: '100', verdict: 'likely_alt', review_status: 'open' }] }
+      },
+      getAlertDetail: async id => (id === 7
+        ? { alert: { id: 7, guild_id: '100', review_status: 'open' }, suspect: { userId: '200' }, candidate: { userId: '300' }, wickCommands: [] }
+        : null),
+      updateAlertReview: async (id, body) => {
+        calls.push(['updateAlertReview', id, body])
+        if (id !== 7) return { error: 'Alert not found', status: 404 }
+        if (body.reviewStatus && !queries.REVIEW_STATUSES.includes(body.reviewStatus)) return { error: 'Invalid status', status: 400 }
+        return { alert: { id, review_status: body.reviewStatus || 'open', review_note: body.reviewNote ?? null } }
+      },
+      listProfiles: async opts => {
+        calls.push(['listProfiles', opts])
+        return { total: 1, limit: 50, offset: 0, items: [{ guild_id: '100', user_id: '200', status: 'banned' }] }
+      },
+      getProfileDetail: async (gId, uId) => (gId === '100' && uId === '200'
+        ? { guildId: gId, userId: uId, profile: { user_id: uId, status: 'banned' }, guildMemberships: [], messages: [], snapshots: [], alerts: [], wickCommands: [] }
+        : null),
+      searchMessages: async opts => {
+        calls.push(['searchMessages', opts])
+        return { total: 1, limit: 50, offset: 0, source: opts.source, items: [{ id: 'm1', content: 'hello' }] }
+      },
+      listMentions: async opts => {
+        calls.push(['listMentions', opts])
+        return { total: 1, limit: 50, offset: 0, items: [{ id: 42, model: 'gemini-3.8-flash', estimated_usd: 0.001 }] }
+      },
+      getMentionStats: async opts => {
+        calls.push(['getMentionStats', opts])
+        return { days: 14, totals: { mentions: 5, usd: 0.02 }, daily: [], models: [], kinds: [], topUsers: [] }
+      },
+      getMentionDetail: async id => (id === 42
+        ? { log: { id: 42, request: 'やあ', response: 'どうも' }, events: [], aiCalls: [], thread: [] }
+        : null),
+      listKnowledgeFacts: async opts => ({ total: 1, limit: 50, offset: 0, items: [{ id: 1, source: opts.source || 'wiki', name: '用語' }] }),
+      listGuildLore: async opts => ({ total: 1, limit: 50, offset: 0, styles: [], items: [{ id: 1, guild_id: opts.guildID || '100', name: '内輪ネタ' }] }),
+      listYoutubeVideos: async () => ({ total: 1, limit: 50, offset: 0, items: [{ video_id: 'abc12345678', has_summary: true }] }),
+      listGuildEmojis: async () => ({ total: 1, limit: 100, offset: 0, items: [{ emoji_id: 'e1', name: 'wave' }] }),
+      getGuildSettingsDetail: async gId => (gId === '100'
+        ? { guild: { id: '100', name: 'テスト鯖' }, settings: { altDetection: true }, aiTasks: {}, channels: [], eventLogs: {} }
+        : null),
+      updateGuildSettings: async (gId, body) => {
+        calls.push(['updateGuildSettings', gId, body])
+        if (gId !== '100') return { error: 'Guild not found', status: 404 }
+        return { data: { guild: { id: '100' }, settings: { altDetection: !!body.altDetection } } }
+      },
+      updateGuildAiModel: async (gId, task, body) => {
+        calls.push(['updateGuildAiModel', gId, task, body])
+        if (!['reply', 'light', 'extract', 'summary'].includes(task)) return { error: 'Invalid task', status: 400 }
+        return { data: { guild: { id: gId }, aiTasks: { [task]: body } } }
+      },
+      updateGuildEventLogs: async (gId, body) => {
+        calls.push(['updateGuildEventLogs', gId, body])
+        return { data: { guild: { id: gId }, eventLogs: body } }
+      },
+      updateGuildIgnoredChannel: async (gId, body) => {
+        calls.push(['updateGuildIgnoredChannel', gId, body])
+        return { data: { guild: { id: gId }, channels: [] } }
+      }
+    }
+
+    const apiHandler = createApiHandler({
+      queries: fakeQueries,
+      broadcast: msg => broadcasted.push(msg)
+    })
+    server = webServer.createServer({
+      apiHandler,
+      websubStore: {
+        isKnownChannel: async id => id === 'UC' + 'a'.repeat(22),
+        saveWebsub: async () => {}
+      }
+    })
+    baseUrl = await listen(server)
+  })
+
+  afterEach(async () => {
+    await close(server)
+    delete process.env.WEB_DASHBOARD
+    delete process.env.YOUTUBE_WEBSUB_URL
+    delete process.env.YOUTUBE_WEBSUB_SECRET
+    delete process.env.YOUTUBE_API_KEY
+  })
+
+  test('serves healthz, static UI files, SPA fallback routes, and blocks path traversal', async () => {
+    const health = await rawRequest(baseUrl, '/healthz')
+    assert.equal(health.status, 200)
+    assert.equal(health.json.ok, true)
+    assert.equal(health.json.webDashboard, true)
+
+    const root = await rawRequest(baseUrl, '/')
+    assert.equal(root.status, 200)
+    assert.match(root.headers['content-type'], /text\/html/)
+    assert.equal(root.headers['x-frame-options'], 'DENY')
+    assert.equal(root.headers['x-content-type-options'], 'nosniff')
+    assert.match(root.text, /RoboPolice Operations Console/)
+
+    const spa = await rawRequest(baseUrl, '/alerts')
+    assert.equal(spa.status, 200)
+    assert.match(spa.text, /RoboPolice Operations Console/)
+
+    const css = await rawRequest(baseUrl, '/styles.css')
+    assert.equal(css.status, 200)
+    assert.match(css.headers['content-type'], /text\/css/)
+
+    const js = await rawRequest(baseUrl, '/app.js')
+    assert.equal(js.status, 200)
+    assert.match(js.headers['content-type'], /javascript/)
+    assert.match(js.text, /function escapeHtml/)
+
+    const traversal = await rawRequest(baseUrl, '/%2e%2e/%2e%2e/package.json')
+    assert.equal(traversal.status, 404)
+  })
+
+  test('serves all read API endpoints with query filtering and 404 handling', async () => {
+    assert.equal((await rawRequest(baseUrl, '/api/meta')).status, 200)
+    assert.equal((await rawRequest(baseUrl, '/api/overview?guildId=100')).status, 200)
+    assert.equal((await rawRequest(baseUrl, '/api/guilds')).json.items[0].id, '100')
+
+    const alerts = await rawRequest(baseUrl, '/api/alerts?guildId=100&verdict=likely_alt&reviewStatus=open&q=foo')
+    assert.equal(alerts.status, 200)
+    assert.equal(alerts.json.items[0].id, 7)
+
+    assert.equal((await rawRequest(baseUrl, '/api/alerts/7')).status, 200)
+    assert.equal((await rawRequest(baseUrl, '/api/alerts/999')).status, 404)
+
+    const bans = await rawRequest(baseUrl, '/api/bans?status=flagged&q=abc')
+    assert.equal(bans.status, 200)
+    assert.equal(calls.at(-1)[0], 'listProfiles')
+    assert.equal(calls.at(-1)[1].onlyFlagged, true)
+
+    assert.equal((await rawRequest(baseUrl, '/api/profiles/100/200')).status, 200)
+    assert.equal((await rawRequest(baseUrl, '/api/profiles/100/999')).status, 404)
+
+    const msgs = await rawRequest(baseUrl, '/api/messages?source=snapshots&q=hello')
+    assert.equal(msgs.status, 200)
+    assert.equal(msgs.json.source, 'snapshots')
+
+    assert.equal((await rawRequest(baseUrl, '/api/mentions?status=done&q=hi')).status, 200)
+    assert.equal((await rawRequest(baseUrl, '/api/mentions/stats?days=30')).status, 200)
+    assert.equal((await rawRequest(baseUrl, '/api/mentions/42')).status, 200)
+    assert.equal((await rawRequest(baseUrl, '/api/mentions/999')).status, 404)
+
+    assert.equal((await rawRequest(baseUrl, '/api/knowledge/facts?source=wiki')).status, 200)
+    assert.equal((await rawRequest(baseUrl, '/api/knowledge/lore?guildId=100')).status, 200)
+    assert.equal((await rawRequest(baseUrl, '/api/knowledge/youtube?hasSummary=true')).status, 200)
+    assert.equal((await rawRequest(baseUrl, '/api/knowledge/emojis?guildId=100')).status, 200)
+    assert.equal((await rawRequest(baseUrl, '/api/guilds/100/settings')).status, 200)
+    assert.equal((await rawRequest(baseUrl, '/api/guilds/999/settings')).status, 404)
+    assert.equal((await rawRequest(baseUrl, '/api/unknown')).status, 404)
+  })
+
+  test('write endpoints update alerts/settings and broadcast guildSettingsUpdated to workers', async () => {
+    const revOk = await rawRequest(baseUrl, '/api/alerts/7', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reviewStatus: 'confirmed', reviewNote: '同一人物確認済み' })
+    })
+    assert.equal(revOk.status, 200)
+    assert.equal(revOk.json.alert.review_status, 'confirmed')
+
+    const revBad = await rawRequest(baseUrl, '/api/alerts/7', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reviewStatus: 'bogus' })
+    })
+    assert.equal(revBad.status, 400)
+
+    const setRes = await rawRequest(baseUrl, '/api/guilds/100/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ altDetection: true, streamerPersona: false })
+    })
+    assert.equal(setRes.status, 200)
+
+    const modelRes = await rawRequest(baseUrl, '/api/guilds/100/ai-models/reply', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-3.8-flash', thinking: 'low', tier: 'standard' })
+    })
+    assert.equal(modelRes.status, 200)
+
+    const badTask = await rawRequest(baseUrl, '/api/guilds/100/ai-models/nope', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-3.8-flash' })
+    })
+    assert.equal(badTask.status, 400)
+
+    const evRes = await rawRequest(baseUrl, '/api/guilds/100/event-logs', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preset: 'moderation', channelId: '123456789012345678' })
+    })
+    assert.equal(evRes.status, 200)
+
+    const ignRes = await rawRequest(baseUrl, '/api/guilds/100/ignored-channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channelId: '123456789012345678', ignored: true })
+    })
+    assert.equal(ignRes.status, 200)
+
+    assert.deepEqual(broadcasted, [
+      { type: 'guildSettingsUpdated', guildID: '100' },
+      { type: 'guildSettingsUpdated', guildID: '100' },
+      { type: 'guildSettingsUpdated', guildID: '100' },
+      { type: 'guildSettingsUpdated', guildID: '100' }
+    ])
+  })
+
+  test('rejects invalid JSON (400), oversized body (413), and unsupported methods (405)', async () => {
+    const badJson = await rawRequest(baseUrl, '/api/alerts/7', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{invalid'
+    })
+    assert.equal(badJson.status, 400)
+
+    const huge = await rawRequest(baseUrl, '/api/alerts/7', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reviewNote: 'x'.repeat(600 * 1024) })
+    })
+    assert.equal(huge.status, 413)
+
+    const badMethod = await rawRequest(baseUrl, '/api/guilds', { method: 'DELETE' })
+    assert.equal(badMethod.status, 405)
+  })
+
+  test('coexists with /youtube/websub and respects WEB_DASHBOARD=false', async () => {
+    const uc = 'UC' + 'a'.repeat(22)
+    process.env.YOUTUBE_WEBSUB_URL = 'https://robo-police.wax100.io'
+    process.env.YOUTUBE_WEBSUB_SECRET = 'secret'
+    process.env.YOUTUBE_API_KEY = 'key'
+
+    const topic = encodeURIComponent(websub.topicOf(uc))
+    const challenge = await rawRequest(baseUrl, `/youtube/websub?hub.mode=subscribe&hub.topic=${topic}&hub.challenge=xyz`)
+    assert.equal(challenge.status, 200)
+    assert.equal(challenge.text, 'xyz')
+
+    process.env.WEB_DASHBOARD = 'false'
+    assert.equal((await rawRequest(baseUrl, '/')).status, 404)
+    assert.equal((await rawRequest(baseUrl, '/api/guilds')).status, 404)
+    assert.equal((await rawRequest(baseUrl, '/healthz')).status, 200)
+    assert.equal((await rawRequest(baseUrl, `/youtube/websub?hub.mode=subscribe&hub.topic=${topic}&hub.challenge=still-ok`)).status, 200)
+  })
+
+  test('cacheGuild safely returns null when invoked in master process without global.bot', async () => {
+    const origBot = global.bot
+    global.bot = undefined
+    try {
+      const cacheGuild = require('../../src/bot/utils/cacheGuild')
+      assert.equal(await cacheGuild('100'), null)
+    } finally {
+      global.bot = origBot
+    }
+  })
+
+  test('migration 071_alt_alert_reviews.sql defines comments for all added columns and v_alt_alerts', () => {
+    const sql = fs.readFileSync(path.resolve(__dirname, '../../src/db/migrations/071_alt_alert_reviews.sql'), 'utf8')
+    for (const col of ['review_status', 'review_note', 'reviewed_at']) {
+      assert.match(sql, new RegExp(`COMMENT ON COLUMN alt_alerts\\.${col}\\b`))
+      assert.match(sql, new RegExp(`COMMENT ON COLUMN v_alt_alerts\\.${col}\\b`))
+    }
+  })
+})

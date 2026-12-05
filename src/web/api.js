@@ -1,0 +1,316 @@
+// JSON API router for the RoboPolice Web console.
+// Authentication is intentionally delegated to Cloudflare Access in front of the host.
+const defaultQueries = require('./queries')
+const workerListener = require('../miscellaneous/workerlistener')
+
+const MAX_JSON_BODY = 512 * 1024
+
+function sendJson (res, status, data) {
+  const payload = JSON.stringify(data)
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff'
+  })
+  res.end(payload)
+}
+
+async function readJsonBody (req, maxBytes = MAX_JSON_BODY) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buf.length
+    if (size > maxBytes) {
+      const err = new Error('Payload too large')
+      err.status = 413
+      throw err
+    }
+    chunks.push(buf)
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim()
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      const err = new Error('JSON body must be an object')
+      err.status = 400
+      throw err
+    }
+    return parsed
+  } catch (e) {
+    if (e.status) throw e
+    const err = new Error('Invalid JSON body')
+    err.status = 400
+    throw err
+  }
+}
+
+function decodeSegment (seg) {
+  try {
+    return decodeURIComponent(seg)
+  } catch (_) {
+    return null
+  }
+}
+
+function createApiHandler ({ queries = defaultQueries, broadcast = msg => workerListener.broadcast(msg) } = {}) {
+  return async function handleApi (req, res, url) {
+    const method = req.method || 'GET'
+    const pathname = url.pathname.replace(/\/+$/, '') || '/'
+    const sp = url.searchParams
+    const guildID = sp.get('guildId') || null
+
+    try {
+      // GET /api/meta
+      if (pathname === '/api/meta') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        return sendJson(res, 200, queries.getMeta())
+      }
+
+      // GET /api/overview
+      if (pathname === '/api/overview') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        return sendJson(res, 200, await queries.getOverview({ guildID }))
+      }
+
+      // GET /api/guilds
+      if (pathname === '/api/guilds') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        return sendJson(res, 200, { items: await queries.listGuilds() })
+      }
+
+      // GET /api/alerts
+      if (pathname === '/api/alerts') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        return sendJson(res, 200, await queries.listAlerts({
+          guildID,
+          verdict: sp.get('verdict') || null,
+          reviewStatus: sp.get('reviewStatus') || null,
+          trigger: sp.get('trigger') || null,
+          q: sp.get('q') || '',
+          limit: sp.get('limit'),
+          offset: sp.get('offset')
+        }))
+      }
+
+      // GET|PATCH /api/alerts/:id
+      const alertMatch = pathname.match(/^\/api\/alerts\/(\d+)$/)
+      if (alertMatch) {
+        const alertId = Number(alertMatch[1])
+        if (method === 'GET') {
+          const detail = await queries.getAlertDetail(alertId)
+          if (!detail) return sendJson(res, 404, { error: 'Alert not found' })
+          return sendJson(res, 200, detail)
+        }
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req)
+          const result = await queries.updateAlertReview(alertId, {
+            reviewStatus: body.reviewStatus,
+            reviewNote: body.reviewNote
+          })
+          if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+          return sendJson(res, 200, result)
+        }
+        return sendJson(res, 405, { error: 'Method not allowed' })
+      }
+
+      // GET /api/bans (convenience alias over flagged/banned profiles)
+      if (pathname === '/api/bans') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        const rawStatus = sp.get('status') || 'banned'
+        return sendJson(res, 200, await queries.listProfiles({
+          guildID,
+          status: rawStatus === 'flagged' || rawStatus === 'all' ? null : rawStatus,
+          onlyFlagged: rawStatus === 'flagged',
+          q: sp.get('q') || '',
+          limit: sp.get('limit'),
+          offset: sp.get('offset')
+        }))
+      }
+
+      // GET /api/profiles
+      if (pathname === '/api/profiles') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        return sendJson(res, 200, await queries.listProfiles({
+          guildID,
+          status: sp.get('status') || null,
+          onlyFlagged: sp.get('onlyFlagged') === 'true',
+          q: sp.get('q') || '',
+          limit: sp.get('limit'),
+          offset: sp.get('offset')
+        }))
+      }
+
+      // GET /api/profiles/:guildId/:userId
+      const profileMatch = pathname.match(/^\/api\/profiles\/([^/]+)\/([^/]+)$/)
+      if (profileMatch) {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        const gId = decodeSegment(profileMatch[1])
+        const uId = decodeSegment(profileMatch[2])
+        if (!gId || !uId) return sendJson(res, 400, { error: 'Invalid identifier' })
+        const detail = await queries.getProfileDetail(gId, uId)
+        if (!detail) return sendJson(res, 404, { error: 'Profile not found' })
+        return sendJson(res, 200, detail)
+      }
+
+      // GET /api/messages
+      if (pathname === '/api/messages') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        return sendJson(res, 200, await queries.searchMessages({
+          guildID,
+          authorID: sp.get('authorId') || null,
+          channelID: sp.get('channelId') || null,
+          q: sp.get('q') || '',
+          source: sp.get('source') === 'snapshots' ? 'snapshots' : 'messages',
+          limit: sp.get('limit'),
+          offset: sp.get('offset')
+        }))
+      }
+
+      // GET /api/mentions/stats
+      if (pathname === '/api/mentions/stats') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        return sendJson(res, 200, await queries.getMentionStats({ guildID, days: sp.get('days') }))
+      }
+
+      // GET /api/mentions
+      if (pathname === '/api/mentions') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        return sendJson(res, 200, await queries.listMentions({
+          guildID,
+          status: sp.get('status') || null,
+          kind: sp.get('kind') || null,
+          model: sp.get('model') || null,
+          userID: sp.get('userId') || null,
+          q: sp.get('q') || '',
+          limit: sp.get('limit'),
+          offset: sp.get('offset')
+        }))
+      }
+
+      // GET /api/mentions/:id
+      const mentionMatch = pathname.match(/^\/api\/mentions\/(\d+)$/)
+      if (mentionMatch) {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        const detail = await queries.getMentionDetail(Number(mentionMatch[1]))
+        if (!detail) return sendJson(res, 404, { error: 'Mention log not found' })
+        return sendJson(res, 200, detail)
+      }
+
+      // GET /api/knowledge/facts
+      if (pathname === '/api/knowledge/facts') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        return sendJson(res, 200, await queries.listKnowledgeFacts({
+          source: sp.get('source') || null,
+          kind: sp.get('kind') || null,
+          q: sp.get('q') || '',
+          limit: sp.get('limit'),
+          offset: sp.get('offset')
+        }))
+      }
+
+      // GET /api/knowledge/lore
+      if (pathname === '/api/knowledge/lore') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        return sendJson(res, 200, await queries.listGuildLore({
+          guildID,
+          kind: sp.get('kind') || null,
+          q: sp.get('q') || '',
+          limit: sp.get('limit'),
+          offset: sp.get('offset')
+        }))
+      }
+
+      // GET /api/knowledge/youtube
+      if (pathname === '/api/knowledge/youtube') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        return sendJson(res, 200, await queries.listYoutubeVideos({
+          hasSummary: sp.get('hasSummary'),
+          q: sp.get('q') || '',
+          limit: sp.get('limit'),
+          offset: sp.get('offset')
+        }))
+      }
+
+      // GET /api/knowledge/emojis
+      if (pathname === '/api/knowledge/emojis') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        return sendJson(res, 200, await queries.listGuildEmojis({
+          guildID,
+          q: sp.get('q') || '',
+          limit: sp.get('limit'),
+          offset: sp.get('offset')
+        }))
+      }
+
+      // GET|PATCH /api/guilds/:guildId/settings
+      const settingsMatch = pathname.match(/^\/api\/guilds\/([^/]+)\/settings$/)
+      if (settingsMatch) {
+        const gId = decodeSegment(settingsMatch[1])
+        if (!gId) return sendJson(res, 400, { error: 'Invalid guild ID' })
+        if (method === 'GET') {
+          const detail = await queries.getGuildSettingsDetail(gId)
+          if (!detail) return sendJson(res, 404, { error: 'Guild not found' })
+          return sendJson(res, 200, detail)
+        }
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req)
+          const result = await queries.updateGuildSettings(gId, body)
+          if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+          broadcast({ type: 'guildSettingsUpdated', guildID: gId })
+          return sendJson(res, 200, result.data)
+        }
+        return sendJson(res, 405, { error: 'Method not allowed' })
+      }
+
+      // PUT /api/guilds/:guildId/ai-models/:task
+      const modelMatch = pathname.match(/^\/api\/guilds\/([^/]+)\/ai-models\/([^/]+)$/)
+      if (modelMatch) {
+        if (method !== 'PUT') return sendJson(res, 405, { error: 'Method not allowed' })
+        const gId = decodeSegment(modelMatch[1])
+        const task = decodeSegment(modelMatch[2])
+        if (!gId || !task) return sendJson(res, 400, { error: 'Invalid parameters' })
+        const body = await readJsonBody(req)
+        const result = await queries.updateGuildAiModel(gId, task, body)
+        if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+        broadcast({ type: 'guildSettingsUpdated', guildID: gId })
+        return sendJson(res, 200, result.data)
+      }
+
+      // PUT /api/guilds/:guildId/event-logs
+      const eventLogsMatch = pathname.match(/^\/api\/guilds\/([^/]+)\/event-logs$/)
+      if (eventLogsMatch) {
+        if (method !== 'PUT') return sendJson(res, 405, { error: 'Method not allowed' })
+        const gId = decodeSegment(eventLogsMatch[1])
+        if (!gId) return sendJson(res, 400, { error: 'Invalid guild ID' })
+        const body = await readJsonBody(req)
+        const result = await queries.updateGuildEventLogs(gId, body)
+        if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+        broadcast({ type: 'guildSettingsUpdated', guildID: gId })
+        return sendJson(res, 200, result.data)
+      }
+
+      // POST /api/guilds/:guildId/ignored-channels
+      const ignoredMatch = pathname.match(/^\/api\/guilds\/([^/]+)\/ignored-channels$/)
+      if (ignoredMatch) {
+        if (method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed' })
+        const gId = decodeSegment(ignoredMatch[1])
+        if (!gId) return sendJson(res, 400, { error: 'Invalid guild ID' })
+        const body = await readJsonBody(req)
+        const result = await queries.updateGuildIgnoredChannel(gId, body)
+        if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+        broadcast({ type: 'guildSettingsUpdated', guildID: gId })
+        return sendJson(res, 200, result.data)
+      }
+
+      return sendJson(res, 404, { error: 'API route not found' })
+    } catch (e) {
+      if (e.status) return sendJson(res, e.status, { error: e.message })
+      global.logger?.warn?.(`[WEB-API]: ${method} ${pathname} failed: ${e.message}`)
+      return sendJson(res, 500, { error: 'Internal server error' })
+    }
+  }
+}
+
+module.exports = { createApiHandler, sendJson, readJsonBody, MAX_JSON_BODY }

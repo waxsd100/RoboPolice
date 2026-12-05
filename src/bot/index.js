@@ -65,6 +65,15 @@ async function init () {
 
   addBotListeners()
 
+  cluster.worker?.on('message', msg => {
+    if (msg?.type === 'guildSettingsUpdated' && msg.guildID) {
+      require('./utils/cacheGuild')(msg.guildID).catch(err => {
+        global.logger?.warn?.(`[WEB-SYNC]: Failed to refresh guild settings cache for ${msg.guildID}: ${err.message}`)
+      })
+      require('../db/interfaces/postgres/altDetection').resetCache(msg.guildID)
+    }
+  })
+
   connect()
 }
 
