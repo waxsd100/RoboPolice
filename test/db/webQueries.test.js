@@ -15,10 +15,10 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
 
     // Seed two guilds, channels, profiles, messages, snapshots, alerts, mention logs, and knowledge
     await pool.query(`
-      INSERT INTO guilds (id, name, owner_id, member_count, log_bots, alt_detection, lore_style, lore_updated_at)
+      INSERT INTO guilds (id, name, owner_id, member_count, log_bots, alt_detection, lore_style, lore_source_hash, lore_updated_at)
       VALUES
-        ('100000000000000001', 'メインサーバー', '900000000000000001', 120, false, true, '穏やかでゲーム好きの雰囲気', now()),
-        ('100000000000000002', '他サーバー', '900000000000000002', 80, false, false, NULL, NULL)
+        ('100000000000000001', 'メインサーバー', '900000000000000001', 120, false, true, '穏やかでゲーム好きの雰囲気', 'hash-lore-1', now()),
+        ('100000000000000002', '他サーバー', '900000000000000002', 80, false, false, NULL, NULL, NULL)
     `)
     await pool.query(`
       INSERT INTO discord_channels (id, guild_id, name, ignored, msg_read_count, msg_done)
@@ -72,7 +72,7 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
       INSERT INTO knowledge_facts (source, url, position, kind, name, content) VALUES ('wiki', 'https://example.com/wiki/1', 0, 'term', '名言', '有名なセリフ')
     `)
     await pool.query(`
-      INSERT INTO guild_lore_chunks (guild_id, channel_id, week, message_count, extracted_at) VALUES ('100000000000000001', '200000000000000001', '2026-11-30', 5, now())
+      INSERT INTO guild_lore_chunks (guild_id, channel_id, week, text_hash, extracted_at) VALUES ('100000000000000001', '200000000000000001', '2026-11-30', 'chunk-hash-1', now())
     `)
     await pool.query(`
       INSERT INTO guild_lore_facts (guild_id, channel_id, week, kind, name, content) VALUES ('100000000000000001', '200000000000000001', '2026-11-30', 'joke', '草エピソード', '盛り上がった話題')
