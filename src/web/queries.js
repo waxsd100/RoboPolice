@@ -680,7 +680,7 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
       `SELECT m.id, m.guild_id, g.name AS guild_name, m.channel_id, c.name AS channel_name,
               m.author_id, p.username AS author_username, p.global_name AS author_global_name,
               m.content, m.ts,
-              COALESCE((SELECT array_agg(a.url ORDER BY a.position) FROM message_attachments a WHERE a.message_id = m.id), '{}') AS attachment_urls
+              COALESCE(m.attachment_urls, '{}') AS attachment_urls
        FROM messages m
        LEFT JOIN guilds g ON g.id = m.guild_id
        LEFT JOIN discord_channels c ON c.id = m.channel_id

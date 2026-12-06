@@ -1239,4 +1239,165 @@ describe('altDetector Stage 2 Gemini analysis, event hooks, and /altcheck comman
     const nextDay = new Date(now.getTime() + 86400 * 1000)
     assert.equal(altDetector.consumeAutoAiBudget('g_raid', nextDay, 1), true, 'budget resets on next UTC day')
   })
+
+  test('Stage-2a Gemini Decisions API short-circuits clear false positives, escalates suspicious multimodal pairs, and falls back when generative Gemini fails', async (t) => {
+    configureGateway()
+    const sokudan = require('../../src/bot/utils/sokudan')
+    process.env.GEMINI_DECISION_API = 'true'
+    sokudan.decisionState.usable = null
+    sokudan.decisionState.checkedAt = 0
+
+    t.mock.method(urlFetcher, 'fetchImage', async url => ({
+      url,
+      buffer: Buffer.from('avatar-png-bytes'),
+      contentType: 'image/png'
+    }))
+
+    const decisionBodies = []
+    const generativeBodies = []
+    let decisionMode = 'unlikely'
+    let generativeFails = false
+
+    global.fetch = async (url, init) => {
+      const urlStr = String(url)
+      const body = JSON.parse(init.body)
+      if (/\/v1beta\/decisions$/.test(urlStr)) {
+        decisionBodies.push(body)
+        if (decisionMode === 'unlikely') {
+          return {
+            ok: true,
+            json: async () => ({
+              answers: {
+                same_person: { type: 'noul', noul: 0.06, confidence: 0.94 },
+                verdict: {
+                  type: 'choice',
+                  choice: 'unlikely',
+                  confidence: 0.91,
+                  probabilities: { likely_alt: 0.01, possible_alt: 0.05, unlikely: 0.91, insufficient: 0.03 }
+                },
+                style_match: { type: 'noul', noul: 0.09 },
+                avatar_motif_match: { type: 'noul', noul: 0.04 },
+                evasion_pattern: { type: 'noul', noul: 0.02 }
+              },
+              usage: { total_input_tokens: 820, total_output_tokens: 0 }
+            })
+          }
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            answers: {
+              same_person: { type: 'noul', noul: 0.86, confidence: 0.86 },
+              verdict: {
+                type: 'choice',
+                choice: 'likely_alt',
+                confidence: 0.84,
+                probabilities: { likely_alt: 0.84, possible_alt: 0.12, unlikely: 0.03, insufficient: 0.01 }
+              },
+              style_match: { type: 'noul', noul: 0.82 },
+              avatar_motif_match: { type: 'noul', noul: 0.78 },
+              evasion_pattern: { type: 'noul', noul: 0.91 }
+            },
+            usage: { total_input_tokens: 900, total_output_tokens: 0 }
+          })
+        }
+      }
+      generativeBodies.push(body)
+      if (generativeFails) {
+        return { ok: false, status: 500, text: async () => 'internal error' }
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [{
+            content: {
+              role: 'model',
+              parts: [{
+                text: JSON.stringify({
+                  verdict: 'likely_alt',
+                  confidence: 90,
+                  summary: '文体とアバターモチーフ、BAN直後の行動が一致しています。',
+                  matching_evidence: ['語尾と表記クセが一致', 'アバターの構図が派生関係'],
+                  counter_evidence: []
+                })
+              }]
+            }
+          }]
+        })
+      }
+    }
+
+    const baseArgs = {
+      guildID: 'g_dec',
+      suspectProfile: {
+        userID: 'u_sub',
+        username: 'new_member',
+        avatarHash: 'av_sub',
+        avatarURL: 'https://cdn.discordapp.com/avatars/u_sub/av_sub.png',
+        status: 'active'
+      },
+      candidateProfile: {
+        userID: 'u_ban',
+        username: 'banned_member',
+        avatarHash: 'av_ban',
+        avatarURL: 'https://cdn.discordapp.com/avatars/u_ban/av_ban.png',
+        status: 'banned'
+      },
+      suspectMessages: [{ content: 'それマジ草なんだが', ts: new Date(), channelID: 'c1' }],
+      candidateMessages: [{ content: 'いや普通に草なんだが', ts: new Date(), channelID: 'c1' }],
+      heuristic: { score: 62, signals: ['BANから20分後に参加'], counterSignals: [] }
+    }
+
+    // 1. Background scan: Decisions API says unlikely -> short-circuits with 0 generative calls & 0 budget used
+    let budgetCalls = 0
+    const skipped = await altDetector.analyzeWithGemini({
+      ...baseArgs,
+      background: true,
+      consumeBudget: () => { budgetCalls++; return true }
+    })
+    assert.equal(skipped.verdict, 'unlikely')
+    assert.equal(skipped.confidence, 6)
+    assert.equal(skipped.decisionApi.shouldEscalate, false)
+    assert.equal(decisionBodies.length, 1)
+    assert.equal(generativeBodies.length, 0, 'generative Flash-Lite is skipped on clear false positive')
+    assert.equal(budgetCalls, 0, 'daily generative budget is untouched when Decisions API short-circuits')
+    // Verify multimodal image blocks were sent to POST /v1beta/decisions at low resolution
+    const imageBlocks = decisionBodies[0].input.filter(b => b.type === 'image')
+    assert.equal(imageBlocks.length, 2)
+    assert.equal(imageBlocks[0].mime_type, 'image/png')
+    assert.equal(imageBlocks[0].resolution, 'low')
+
+    // 2. Background scan: Decisions API flags likely_alt -> escalates to generative Gemini & attaches decisionApi
+    decisionMode = 'likely'
+    const escalated = await altDetector.analyzeWithGemini({
+      ...baseArgs,
+      background: true,
+      consumeBudget: () => { budgetCalls++; return true }
+    })
+    assert.equal(escalated.verdict, 'likely_alt')
+    assert.equal(escalated.confidence, 90)
+    assert.equal(escalated.decisionApi.samePersonProb, 0.86)
+    assert.equal(generativeBodies.length, 1, 'escalated candidate invokes generative Gemini for detailed summary')
+    assert.equal(budgetCalls, 1)
+
+    // 3. Budget exhausted or generative failure -> falls back cleanly to Decisions API calibrated verdict
+    const budgetCapped = await altDetector.analyzeWithGemini({
+      ...baseArgs,
+      background: true,
+      consumeBudget: () => false
+    })
+    assert.equal(budgetCapped.verdict, 'likely_alt')
+    assert.equal(budgetCapped.confidence, 86)
+    assert.ok(budgetCapped.matchingEvidence.some(s => s.includes('Decisions API')))
+    assert.equal(generativeBodies.length, 1, 'no generative call when budget is exhausted')
+
+    generativeFails = true
+    const fallback = await altDetector.analyzeWithGemini({
+      ...baseArgs,
+      background: false
+    })
+    assert.equal(fallback.verdict, 'likely_alt')
+    assert.equal(fallback.confidence, 86)
+    assert.equal(fallback.decisionApi.source, 'gemini-decision')
+  })
 })

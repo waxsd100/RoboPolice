@@ -18,15 +18,22 @@ function sendJson (res, status, data) {
 async function readJsonBody (req, maxBytes = MAX_JSON_BODY) {
   const chunks = []
   let size = 0
+  let oversized = false
+  const hardDrainCap = maxBytes * 4
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     size += buf.length
     if (size > maxBytes) {
-      const err = new Error('Payload too large')
-      err.status = 413
-      throw err
+      oversized = true
+      if (size > hardDrainCap) break
+      continue
     }
     chunks.push(buf)
+  }
+  if (oversized) {
+    const err = new Error('Payload too large')
+    err.status = 413
+    throw err
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim()
   if (!raw) return {}

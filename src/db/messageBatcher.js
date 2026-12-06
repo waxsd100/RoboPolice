@@ -20,6 +20,20 @@ async function addItem (messageAsArray) {
   }
 }
 
+async function applyMessageUpdate (runner, id, attrs) {
+  const sets = []
+  const values = [id]
+  if ('content' in attrs) {
+    values.push(attrs.content || 'None')
+    sets.push(`content = $${values.length}`)
+  }
+  if ('imageUrls' in attrs) {
+    values.push(attrs.imageUrls?.length ? attrs.imageUrls : null)
+    sets.push(`attachment_urls = $${values.length}`)
+  }
+  if (sets.length) await runner.query(`UPDATE messages SET ${sets.join(', ')} WHERE id = $1`, values)
+}
+
 // A batch row: [id, author_id, content, [image URLs], ts, channel_id, guild_id, reply_to (or none)]
 async function submitBatch (batchSize) {
   const toSubmit = batch.splice(0, batchSize)
@@ -34,46 +48,29 @@ async function submitBatch (batchSize) {
     if (activeRows.length) {
       // A message of a server whose settings are gone (the bot just left it) is not stored, nor its images.
       await poolClient.query(format(
-        `INSERT INTO messages (id, author_id, content, ts, channel_id, guild_id)
-         SELECT v.id, v.author_id, v.content, v.ts::timestamptz, v.channel_id, v.guild_id FROM (VALUES %L) v(id, author_id, content, ts, channel_id, guild_id)
+        `INSERT INTO messages (id, author_id, content, attachment_urls, ts, channel_id, guild_id, reply_to)
+         SELECT v.id, v.author_id, v.content,
+                CASE WHEN v.attachment_urls IS NULL THEN NULL ELSE ARRAY(SELECT jsonb_array_elements_text(v.attachment_urls::jsonb)) END,
+                v.ts::timestamptz, v.channel_id, v.guild_id, v.reply_to
+         FROM (VALUES %L) v(id, author_id, content, attachment_urls, ts, channel_id, guild_id, reply_to)
          WHERE v.guild_id IS NULL OR EXISTS (SELECT 1 FROM guilds g WHERE g.id = v.guild_id)
          ON CONFLICT DO NOTHING`,
-        activeRows.map(([id, author, content, , ts, channel, guild]) => [id, author, content, ts, channel, guild])))
-      // Which message each replied to (most reply to none).
-      const replies = activeRows.filter(row => row[7]).map(row => [row[0], row[7]])
-      if (replies.length) {
-        await poolClient.query(format(
-          `INSERT INTO message_replies (message_id, reply_to)
-           SELECT v.message_id, v.reply_to FROM (VALUES %L) v(message_id, reply_to)
-           WHERE EXISTS (SELECT 1 FROM messages m WHERE m.id = v.message_id)
-           ON CONFLICT DO NOTHING`,
-          replies))
-      }
-      const attachments = activeRows.flatMap(row => row[3].map((url, position) => [row[0], position, url]))
-      if (attachments.length) {
-        await poolClient.query(format(
-          `INSERT INTO message_attachments (message_id, position, url)
-           SELECT v.message_id, v.position::smallint, v.url FROM (VALUES %L) v(message_id, position, url)
-           WHERE EXISTS (SELECT 1 FROM messages m WHERE m.id = v.message_id)
-           ON CONFLICT DO NOTHING`,
-          attachments))
-      }
+        activeRows.map(([id, author, content, imageUrls, ts, channel, guild, replyTo]) => [
+          id,
+          author,
+          content,
+          imageUrls?.length ? JSON.stringify(imageUrls) : null,
+          ts,
+          channel,
+          guild,
+          replyTo || null
+        ])))
     }
     const pendingUpdates = new Map(flight.updated)
     flight.updated.clear()
     for (const [id, attrs] of pendingUpdates) {
       if (flight.deleted.has(id)) continue
-      if ('content' in attrs) {
-        await poolClient.query('UPDATE messages SET content = $1 WHERE id = $2', [attrs.content || 'None', id])
-      }
-      if ('imageUrls' in attrs) {
-        await poolClient.query('DELETE FROM message_attachments WHERE message_id = $1', [id])
-        for (const [position, url] of attrs.imageUrls.entries()) {
-          await poolClient.query(
-            'INSERT INTO message_attachments (message_id, position, url) SELECT $1, $2, $3 WHERE EXISTS (SELECT 1 FROM messages WHERE id = $1)',
-            [id, position, url])
-        }
-      }
+      await applyMessageUpdate(poolClient, id, attrs)
     }
     const deletedDuringSubmit = [...flight.deleted]
     if (deletedDuringSubmit.length) {
@@ -87,17 +84,7 @@ async function submitBatch (batchSize) {
     }
     for (const [id, attrs] of flight.updated) {
       if (flight.deleted.has(id)) continue
-      if ('content' in attrs) {
-        await pool.query('UPDATE messages SET content = $1 WHERE id = $2', [attrs.content || 'None', id])
-      }
-      if ('imageUrls' in attrs) {
-        await pool.query('DELETE FROM message_attachments WHERE message_id = $1', [id])
-        for (const [position, url] of attrs.imageUrls.entries()) {
-          await pool.query(
-            'INSERT INTO message_attachments (message_id, position, url) SELECT $1, $2, $3 WHERE EXISTS (SELECT 1 FROM messages WHERE id = $1)',
-            [id, position, url])
-        }
-      }
+      await applyMessageUpdate(pool, id, attrs)
     }
   } catch (e) {
     if (poolClient) await poolClient.query('ROLLBACK').catch(() => {})

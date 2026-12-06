@@ -1,19 +1,15 @@
 // The knowledge tables: pages split in parts, each part embedded, and the knowledge taken out of
-// each part (migrations/030_normalize.sql, 052_consolidate_tables.sql): knowledge_pages /
-// knowledge_sections / knowledge_facts (with knowledge_fact_aliases), one set for every source,
-// which is part of each key: the wiki (wikiKnowledge.js), the X posts (twitterKnowledge.js),
-// the streamer's Discord messages (discordKnowledge.js), topics on the web (webKnowledge.js) and
-// YouTube videos of followed channels (youtubeKnowledge.js).
+// each part (migrations/030_normalize.sql, 052_consolidate_tables.sql, 072_consolidate_redundant_tables.sql):
+// knowledge_pages / knowledge_sections / knowledge_facts, one set for every source, which is part
+// of each key: the wiki (wikiKnowledge.js), the X posts (twitterKnowledge.js), the streamer's
+// Discord messages (discordKnowledge.js), topics on the web (webKnowledge.js) and YouTube videos
+// of followed channels (youtubeKnowledge.js).
 // createStore(source) works on one source.
 const crypto = require('crypto')
 const pool = require('../../clients/postgres')
 const { toVectorLiteral } = require('../../../bot/utils/embeddings')
 
 const hashOf = text => crypto.createHash('sha256').update(text).digest('hex').slice(0, 32)
-
-// A fact's aliases, in order, as an array.
-const ALIASES = `coalesce((SELECT array_agg(a.alias ORDER BY a.alias_position) FROM knowledge_fact_aliases a
-  WHERE a.fact_id = f.id), '{}')`
 
 function createStore (source) {
   // Stores a page as read now: [{ heading, text, images }] in order. Parts that did not change keep
@@ -137,8 +133,8 @@ function createStore (source) {
     try {
       await client.query('BEGIN')
       const prev = (await client.query(
-        `SELECT f.kind, f.name, ${ALIASES} AS aliases, f.content, f.embedding::text AS embedding, f.embedding_model
-         FROM knowledge_facts f WHERE f.source = $1 AND f.url = $2 AND f.position = $3`,
+        `SELECT kind, name, aliases, content, embedding::text AS embedding, embedding_model
+         FROM knowledge_facts WHERE source = $1 AND url = $2 AND position = $3`,
         [source, url, position])).rows
       const keyOf = (f, aliases) => `${f.kind}\n${f.name}\n${aliases.join('\n')}\n${f.content}`
       const byKey = new Map(prev.filter(r => r.embedding).map(r => [keyOf(r, r.aliases || []), r]))
@@ -147,13 +143,9 @@ function createStore (source) {
         const aliases = (f.aliases || []).filter(Boolean)
         const kept = byKey.get(keyOf(f, aliases))
         await client.query(
-          `WITH fact AS (
-             INSERT INTO knowledge_facts (source, url, position, kind, name, content, embedding, embedding_model)
-             VALUES ($1, $2, $3, $4, $5, $6, $8::halfvec, $9) RETURNING id
-           )
-           INSERT INTO knowledge_fact_aliases (fact_id, alias_position, alias)
-           SELECT fact.id, a.n - 1, a.alias FROM fact, unnest($7::text[]) WITH ORDINALITY AS a (alias, n)`,
-          [source, url, position, f.kind, f.name, f.content, aliases, kept?.embedding || null, kept?.embedding_model || null])
+          `INSERT INTO knowledge_facts (source, url, position, kind, name, aliases, content, embedding, embedding_model)
+           VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8::halfvec, $9)`,
+          [source, url, position, f.kind, f.name, aliases, f.content, kept?.embedding || null, kept?.embedding_model || null])
       }
       if (blocked && model) {
         await client.query(
@@ -174,7 +166,7 @@ function createStore (source) {
   // Knowledge with no embedding by `model`: [{ id, kind, name, aliases, content }].
   async function factsToEmbed (model, limit) {
     const rows = await pool.query(
-      `SELECT f.id, f.kind, f.name, ${ALIASES} AS aliases, f.content FROM knowledge_facts f
+      `SELECT f.id, f.kind, f.name, f.aliases, f.content FROM knowledge_facts f
        WHERE f.source = $3 AND (f.embedding IS NULL OR f.embedding_model IS DISTINCT FROM $1::embedding_model) ORDER BY f.id LIMIT $2`,
       [model, limit, source])
     return rows.rows
@@ -188,7 +180,7 @@ function createStore (source) {
   // from: [{ kind, name, aliases, content, url, title, heading, score }].
   async function nearestFacts (query, model, limit) {
     const rows = await pool.query(
-      `SELECT f.kind, f.name, ${ALIASES} AS aliases, f.content, f.url, p.title, s.heading, 1 - (f.embedding <=> $1::halfvec) AS score
+      `SELECT f.kind, f.name, f.aliases, f.content, f.url, p.title, s.heading, 1 - (f.embedding <=> $1::halfvec) AS score
        FROM knowledge_facts f
        JOIN knowledge_sections s ON s.source = f.source AND s.url = f.url AND s.position = f.position
        JOIN knowledge_pages p ON p.source = f.source AND p.url = f.url
@@ -201,7 +193,7 @@ function createStore (source) {
   // The characters the wiki's knowledge names, one per name: [{ name, aliases, content }].
   async function characterFacts (limit = 100) {
     const rows = await pool.query(
-      `SELECT DISTINCT ON (f.name) f.name, ${ALIASES} AS aliases, f.content FROM knowledge_facts f
+      `SELECT DISTINCT ON (f.name) f.name, f.aliases, f.content FROM knowledge_facts f
        WHERE f.source = $2 AND f.kind = 'character'
        ORDER BY f.name, length(f.content) DESC, f.content LIMIT $1`,
       [limit, source])

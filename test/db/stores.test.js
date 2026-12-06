@@ -152,7 +152,7 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
       assert.deepEqual((await read.getChannelHistory('c1', 2)).map(r => r.id), ['m8', 'm7'])
 
       await require('../../src/db/interfaces/postgres/delete').deleteMessage('m0')
-      assert.deepEqual(await q("SELECT * FROM message_attachments WHERE message_id = 'm0'"), [])
+      assert.deepEqual(await q("SELECT id FROM messages WHERE id = 'm0'"), [])
     })
 
     test('an embedding batch keeps where it stands: its state, when last looked at, and the last error', async () => {
@@ -204,7 +204,7 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
       const vectors = await store.messageVectors(['m8', 'm6', 'm7'], modelA)
       assert.deepEqual([...vectors.keys()].sort(), ['m6', 'm8'], 'only those made by the model asked')
       assert.equal(vectors.get('m8')[0], 127)
-      await q("INSERT INTO message_replies (message_id, reply_to) VALUES ('m7', 'm6')")
+      await q("UPDATE messages SET reply_to = 'm6' WHERE id = 'm7'")
       assert.deepEqual((await store.replyLinks(['m6'])).map(r => [r.message_id, r.reply_to]), [['m7', 'm6']])
       await assert.rejects(store.saveEmbeddingBatch('batches/bad', 'unknown-model', []), /invalid input value for enum embedding_model/)
       const indexes = (await q("SELECT indexname FROM pg_indexes WHERE indexdef LIKE '%hnsw%' ORDER BY indexname")).map(r => r.indexname)
@@ -393,7 +393,7 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
       { id: 'hb1', content: '編集後', ts: new Date('2026-10-01T00:00:00Z'), embedding_model: null },
       { id: 'hb2', content: '古い hb2', ts: new Date('2026-09-01T00:00:00Z'), embedding_model: null }
     ])
-    assert.deepEqual((await q("SELECT url FROM message_attachments WHERE message_id = 'hb2' ORDER BY position")).map(r => r.url), ['https://cdn/a.png', 'https://cdn/b.png'])
+    assert.deepEqual((await q("SELECT attachment_urls FROM messages WHERE id = 'hb2'"))[0].attachment_urls, ['https://cdn/a.png', 'https://cdn/b.png'])
     assert.equal(await history.saveHistory([]), 0)
 
     assert.equal(await history.backfillState('hc1'), null)
@@ -632,16 +632,12 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
         { steamId: '76561198995446647', accountRef: 'nobaman', personaName: 'Nobaman', customUrl: 'nobaman', level: 70, gameCount: 752 },
         { steamId: '76561198000000000', accountRef: 'other' }
       ])
-      await store.saveApps([{ appId: 570, name: 'Dota 2', nameEn: 'Dota 2' }, { appId: 255710, name: 'Cities: Skylines', nameEn: 'Cities: Skylines' }])
-      const known = await store.knownApps([570, 999999])
-      assert.deepEqual(known.get(570), { name: 'Dota 2', nameEn: 'Dota 2' })
-      assert.equal(known.has(999999), false)
 
       const res1 = await store.saveAccountData('76561198995446647', {
         profile: { personaName: 'Nobaman', wishlistCount: 1 },
         games: [
-          { appId: 570, name: 'Dota 2', playtimeHours: 1000, recentHours: 2 },
-          { appId: 255710, name: 'Cities: Skylines', playtimeHours: 50 }
+          { appId: 570, name: 'Dota 2', nameEn: 'Dota 2', playtimeHours: 1000, recentHours: 2 },
+          { appId: 255710, name: 'Cities: Skylines', nameEn: 'Cities: Skylines', playtimeHours: 50 }
         ],
         reviews: [
           { appId: 570, name: 'Dota 2', recommended: true, hoursOnRecord: 1000, posted: '2023年5月', content: '神ゲー', url: 'https://steamcommunity.com/id/nobaman/recommended/570/' }
@@ -651,6 +647,13 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
         ]
       })
       assert.deepEqual(res1, { newGames: 2, newReviews: 1 })
+      const known = await store.knownApps([570, 999999])
+      assert.deepEqual(known.get(570), { name: 'Dota 2', nameEn: 'Dota 2' })
+      assert.equal(known.has(999999), false)
+
+      await store.saveApps([{ appId: 255710, name: 'シティーズ: スカイライン', nameEn: 'Cities: Skylines' }])
+      assert.deepEqual((await store.knownApps([255710])).get(255710), { name: 'シティーズ: スカイライン', nameEn: 'Cities: Skylines' })
+      await store.saveApps([{ appId: 255710, name: 'Cities: Skylines', nameEn: 'Cities: Skylines' }])
 
       // Playtime only grows on re-sync; games accumulate.
       const res2 = await store.saveAccountData('76561198995446647', {
@@ -678,10 +681,9 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
       assert.deepEqual((await store.getWishlist()).map(w => [w.app_id, w.priority]), [[255710, 1]])
       assert.deepEqual(await q('SELECT wishlisted, wishlist_priority FROM steam_games WHERE app_id = 570'), [{ wishlisted: false, wishlist_priority: null }])
 
-      // Dropping an account cascades to its games, reviews and wishlist while keeping steam_apps titles.
+      // Dropping an account cascades to its games, reviews and wishlist.
       await store.setProfiles([{ steamId: '76561198000000000', accountRef: 'other' }])
       assert.deepEqual(await q('SELECT * FROM steam_games'), [])
-      assert.deepEqual((await q('SELECT app_id FROM steam_apps ORDER BY app_id')).map(r => r.app_id), [570, 255710, 1091500])
     })
   })
 
@@ -812,8 +814,8 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
       ])
       assert.ok(thread.every(r => Number(r.thread_id) === Number(root)))
       assert.deepEqual((await store.getMentionLogs('g1', { userID: 'u4' })).find(r => r.message_id === 't1').follow_up_message_ids, ['tr1b', 'tr1c'])
-      const below = (await pool.query('SELECT descendant_id, depth FROM mention_log_tree WHERE ancestor_id = $1 ORDER BY depth, descendant_id', [a])).rows
-      assert.deepEqual(below.map(r => [Number(r.descendant_id), r.depth]), [[Number(a), 0], [Number(c), 1]])
+      const below = (await pool.query('SELECT id FROM mention_logs WHERE parent_id = $1 ORDER BY id', [a])).rows
+      assert.deepEqual(below.map(r => Number(r.id)), [Number(c)])
       assert.deepEqual((await store.getThread(other)).map(r => [r.depth, r.parent_id]), [[0, null]], 'a reply to something not logged starts its own thread')
       const purge = require('../../src/db/interfaces/postgres/delete')
       for (const id of ['t1', 't2', 't3', 't4', 't5']) await purge.deleteMessage(id)
@@ -833,8 +835,7 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
       assert.deepEqual((await store.getAiCalls(live)).map(c => [c.seq, c.messages.length]), [[0, 1], [1, 1]], 'each call saved once, though the transcript was given three times')
       // One left unfinished with nothing recorded for 30 minutes reads as interrupted.
       const stuck = await store.startMentionLog({ guildID: 'g1', channelID: 'c1', messageID: 's2', userID: 'u5' })
-      await pool.query("UPDATE mention_logs SET status = 'generating', created_at = now() - INTERVAL '40 minutes' WHERE id = $1", [stuck])
-      await pool.query("UPDATE mention_log_events SET at = now() - INTERVAL '40 minutes' WHERE mention_log_id = $1", [stuck])
+      await pool.query("UPDATE mention_logs SET status = 'generating', created_at = now() - INTERVAL '40 minutes', updated_at = now() - INTERVAL '40 minutes' WHERE id = $1", [stuck])
       assert.equal((await pool.query('SELECT status FROM v_mention_logs WHERE id = $1', [stuck])).rows[0].status, 'interrupted')
       // Its history, and one that ended in an error.
       assert.deepEqual((await store.getEvents(live)).map(e => [e.event, e.detail]), [['status', 'received'], ['status', 'generating'], ['status', 'waiting'], ['status', 'done']])
@@ -885,12 +886,12 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
     test('discordPosts.recentReplyPairs returns explicit replies first and falls back to adjacent non-streamer turns within 90s', async () => {
       const discordPosts = require('../../src/db/interfaces/postgres/discordPosts')
       const { toStoredContent } = require('../../src/db/interfaces/postgres/create')
-      await q(`INSERT INTO messages (id, author_id, content, ts, channel_id, guild_id) VALUES
-        ('rp_p1', 'u_fan', $1, '2026-11-18T10:00:00Z', 'c1', 'g1'),
-        ('rp_r1', 'u_streamer', $2, '2026-11-18T10:05:00Z', 'c1', 'g1'),
-        ('rp_p2', 'u_fan2', $3, '2026-11-18T10:10:00Z', 'c1', 'g1'),
-        ('rp_r2', 'u_streamer', $4, '2026-11-18T10:10:30Z', 'c1', 'g1'),
-        ('rp_r3', 'u_streamer', $5, '2026-11-18T10:10:45Z', 'c1', 'g1')
+      await q(`INSERT INTO messages (id, author_id, content, ts, channel_id, guild_id, reply_to) VALUES
+        ('rp_p1', 'u_fan', $1, '2026-11-18T10:00:00Z', 'c1', 'g1', NULL),
+        ('rp_r1', 'u_streamer', $2, '2026-11-18T10:05:00Z', 'c1', 'g1', 'rp_p1'),
+        ('rp_p2', 'u_fan2', $3, '2026-11-18T10:10:00Z', 'c1', 'g1', NULL),
+        ('rp_r2', 'u_streamer', $4, '2026-11-18T10:10:30Z', 'c1', 'g1', NULL),
+        ('rp_r3', 'u_streamer', $5, '2026-11-18T10:10:45Z', 'c1', 'g1', NULL)
         ON CONFLICT (id) DO NOTHING`, [
         toStoredContent('おすすめの(ゲーム)教えて！'),
         toStoredContent('いや普通にこれ面白いよw'),
@@ -898,7 +899,6 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
         toStoredContent('わかる布団から出られん'),
         toStoredContent('あとコーヒーも飲みたい')
       ])
-      await q("INSERT INTO message_replies (message_id, reply_to) VALUES ('rp_r1', 'rp_p1') ON CONFLICT DO NOTHING")
       await discordPosts.savePosts([
         { id: 'rp_r1', guildID: 'g1', channelID: 'c1', channelName: '雑談', authorID: 'u_streamer', content: 'いや普通にこれ面白いよw', createdAt: new Date('2026-11-18T10:05:00Z') },
         { id: 'rp_r2', guildID: 'g1', channelID: 'c1', channelName: '雑談', authorID: 'u_streamer', content: 'わかる布団から出られん', createdAt: new Date('2026-11-18T10:10:30Z') },

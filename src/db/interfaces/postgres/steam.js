@@ -49,13 +49,19 @@ async function listProfiles () {
   )).rows
 }
 
-// App names already looked up on the Steam store: Map<appId, { name, nameEn }>.
+// App names already stored in steam_games: Map<appId, { name, nameEn }>.
 async function knownApps (appIds) {
   if (!appIds.length) return new Map()
-  const rows = await pool.query('SELECT app_id, name, name_en FROM steam_apps WHERE app_id = ANY($1::int[])', [appIds])
+  const rows = await pool.query(
+    `SELECT DISTINCT ON (app_id) app_id, name, name_en
+     FROM steam_games
+     WHERE app_id = ANY($1::int[]) AND name IS NOT NULL AND name <> '' AND name NOT LIKE 'App %'
+     ORDER BY app_id, (name_en IS NOT NULL) DESC`,
+    [appIds])
   return new Map(rows.rows.map(r => [r.app_id, { name: r.name, nameEn: r.name_en }]))
 }
 
+// Updates titles of already-stored games when freshly resolved from the Steam store.
 async function saveApps (apps) {
   if (!apps.length) return
   const client = await pool.getPostgresClient()
@@ -63,8 +69,9 @@ async function saveApps (apps) {
     await client.query('BEGIN')
     for (const a of apps) {
       await client.query(
-        `INSERT INTO steam_apps (app_id, name, name_en) VALUES ($1, $2, $3)
-         ON CONFLICT (app_id) DO UPDATE SET name = $2, name_en = COALESCE($3, steam_apps.name_en)`,
+        `UPDATE steam_games
+         SET name = $2, name_en = COALESCE($3, name_en)
+         WHERE app_id = $1`,
         [a.appId, a.name, a.nameEn || null])
     }
     await client.query('COMMIT')
@@ -78,7 +85,7 @@ async function saveApps (apps) {
 
 // Stores an account's games, reviews and wishlist. Games accumulate across syncs (so a game seen in
 // recent play or a past year's replay stays); reviews and wishlist are replaced when a non-empty list
-// is read. App titles are kept once in steam_apps. Resolves to { newGames, newReviews }.
+// is read. App titles live directly on steam_games. Resolves to { newGames, newReviews }.
 async function saveAccountData (steamId, { profile = {}, games = [], reviews = null, wishlist = null } = {}) {
   const client = await pool.getPostgresClient()
   try {
@@ -94,32 +101,30 @@ async function saveAccountData (steamId, { profile = {}, games = [], reviews = n
       const nameEn = item.nameEn || prev?.nameEn || null
       appsById.set(item.appId, { appId: item.appId, name, nameEn })
     }
-    for (const a of appsById.values()) {
-      await client.query(
-        `INSERT INTO steam_apps (app_id, name, name_en) VALUES ($1, $2, $3)
-         ON CONFLICT (app_id) DO UPDATE SET
-           name = CASE WHEN $2 LIKE 'App %' AND steam_apps.name NOT LIKE 'App %' THEN steam_apps.name ELSE $2 END,
-           name_en = COALESCE($3, steam_apps.name_en)`,
-        [a.appId, a.name, a.nameEn])
-    }
+    const titleFor = appId => appsById.get(appId) || { name: `App ${appId}`, nameEn: null }
 
     for (const g of games) {
+      const title = titleFor(g.appId)
       await client.query(
-        `INSERT INTO steam_games (steam_id, app_id, owned, playtime_hours, recent_hours, first_played_at, last_played_at)
-         VALUES ($1, $2, true, $3, $4, $5, $6)
+        `INSERT INTO steam_games (steam_id, app_id, name, name_en, owned, playtime_hours, recent_hours, first_played_at, last_played_at)
+         VALUES ($1, $2, $3, $4, true, $5, $6, $7, $8)
          ON CONFLICT (steam_id, app_id) DO UPDATE SET
+           name = CASE WHEN $3 LIKE 'App %' AND steam_games.name NOT LIKE 'App %' THEN steam_games.name ELSE $3 END,
+           name_en = COALESCE($4, steam_games.name_en),
            owned = true,
            playtime_hours = CASE
-             WHEN $3::real IS NULL THEN steam_games.playtime_hours
-             WHEN steam_games.playtime_hours IS NULL THEN $3::real
-             ELSE GREATEST(steam_games.playtime_hours, $3::real)
+             WHEN $5::real IS NULL THEN steam_games.playtime_hours
+             WHEN steam_games.playtime_hours IS NULL THEN $5::real
+             ELSE GREATEST(steam_games.playtime_hours, $5::real)
            END,
-           recent_hours = $4,
-           first_played_at = COALESCE($5, steam_games.first_played_at),
-           last_played_at = COALESCE($6, steam_games.last_played_at)`,
+           recent_hours = $6,
+           first_played_at = COALESCE($7, steam_games.first_played_at),
+           last_played_at = COALESCE($8, steam_games.last_played_at)`,
         [
           steamId,
           g.appId,
+          title.name,
+          title.nameEn,
           Number.isFinite(g.playtimeHours) ? g.playtimeHours : null,
           Number.isFinite(g.recentHours) ? g.recentHours : null,
           g.firstPlayedAt || null,
@@ -129,22 +134,27 @@ async function saveAccountData (steamId, { profile = {}, games = [], reviews = n
 
     if (Array.isArray(reviews)) {
       for (const [position, r] of reviews.entries()) {
+        const title = titleFor(r.appId)
         await client.query(
           `INSERT INTO steam_games (
-             steam_id, app_id, owned,
+             steam_id, app_id, name, name_en, owned,
              review_recommended, review_hours, review_posted, review_content, review_url, review_position
            )
-           VALUES ($1, $2, false, $3, $4, $5, $6, $7, $8)
+           VALUES ($1, $2, $3, $4, false, $5, $6, $7, $8, $9, $10)
            ON CONFLICT (steam_id, app_id) DO UPDATE SET
-             review_recommended = $3,
-             review_hours = COALESCE($4, steam_games.review_hours),
-             review_posted = COALESCE($5, steam_games.review_posted),
-             review_content = $6,
-             review_url = $7,
-             review_position = $8`,
+             name = CASE WHEN $3 LIKE 'App %' AND steam_games.name NOT LIKE 'App %' THEN steam_games.name ELSE $3 END,
+             name_en = COALESCE($4, steam_games.name_en),
+             review_recommended = $5,
+             review_hours = COALESCE($6, steam_games.review_hours),
+             review_posted = COALESCE($7, steam_games.review_posted),
+             review_content = $8,
+             review_url = $9,
+             review_position = $10`,
           [
             steamId,
             r.appId,
+            title.name,
+            title.nameEn,
             Boolean(r.recommended),
             Number.isFinite(r.hoursOnRecord) ? r.hoursOnRecord : null,
             r.posted || null,
@@ -173,16 +183,21 @@ async function saveAccountData (steamId, { profile = {}, games = [], reviews = n
 
     if (Array.isArray(wishlist)) {
       for (const w of wishlist) {
+        const title = titleFor(w.appId)
         await client.query(
-          `INSERT INTO steam_games (steam_id, app_id, owned, wishlisted, wishlist_priority, wishlisted_at)
-           VALUES ($1, $2, false, true, $3, $4)
+          `INSERT INTO steam_games (steam_id, app_id, name, name_en, owned, wishlisted, wishlist_priority, wishlisted_at)
+           VALUES ($1, $2, $3, $4, false, true, $5, $6)
            ON CONFLICT (steam_id, app_id) DO UPDATE SET
+             name = CASE WHEN $3 LIKE 'App %' AND steam_games.name NOT LIKE 'App %' THEN steam_games.name ELSE $3 END,
+             name_en = COALESCE($4, steam_games.name_en),
              wishlisted = true,
-             wishlist_priority = $3,
-             wishlisted_at = COALESCE($4, steam_games.wishlisted_at)`,
+             wishlist_priority = $5,
+             wishlisted_at = COALESCE($6, steam_games.wishlisted_at)`,
           [
             steamId,
             w.appId,
+            title.name,
+            title.nameEn,
             Number.isInteger(w.priority) ? w.priority : null,
             w.addedAt || null
           ])
@@ -252,10 +267,9 @@ async function getOverview () {
 async function getGames (limit = 1000) {
   const rows = await pool.query(
     `SELECT g.steam_id, p.account_ref, p.persona_name, p.custom_url,
-            g.app_id, a.name, a.name_en, g.playtime_hours, g.recent_hours, g.first_played_at, g.last_played_at
+            g.app_id, g.name, g.name_en, g.playtime_hours, g.recent_hours, g.first_played_at, g.last_played_at
      FROM steam_games g
      JOIN steam_profiles p ON p.steam_id = g.steam_id
-     JOIN steam_apps a ON a.app_id = g.app_id
      WHERE g.owned
      ORDER BY g.playtime_hours DESC NULLS LAST, g.app_id ASC LIMIT $1`, [limit])
   return rows.rows
@@ -264,7 +278,7 @@ async function getGames (limit = 1000) {
 async function getReviews (limit = 500) {
   const rows = await pool.query(
     `SELECT g.steam_id, p.account_ref, p.persona_name, p.custom_url,
-            g.app_id, a.name, a.name_en,
+            g.app_id, g.name, g.name_en,
             g.review_recommended AS recommended,
             g.review_hours AS hours_on_record,
             g.review_posted AS posted,
@@ -273,7 +287,6 @@ async function getReviews (limit = 500) {
             g.review_position AS position
      FROM steam_games g
      JOIN steam_profiles p ON p.steam_id = g.steam_id
-     JOIN steam_apps a ON a.app_id = g.app_id
      WHERE g.review_content IS NOT NULL
      ORDER BY g.review_position ASC LIMIT $1`, [limit])
   return rows.rows
@@ -282,12 +295,11 @@ async function getReviews (limit = 500) {
 async function getWishlist (limit = 2000) {
   const rows = await pool.query(
     `SELECT g.steam_id, p.account_ref, p.persona_name, p.custom_url,
-            g.app_id, a.name, a.name_en,
+            g.app_id, g.name, g.name_en,
             g.wishlist_priority AS priority,
             g.wishlisted_at AS added_at
      FROM steam_games g
      JOIN steam_profiles p ON p.steam_id = g.steam_id
-     JOIN steam_apps a ON a.app_id = g.app_id
      WHERE g.wishlisted
      ORDER BY g.wishlisted_at DESC NULLS LAST, g.wishlist_priority ASC NULLS LAST, g.app_id ASC LIMIT $1`, [limit])
   return rows.rows

@@ -35,10 +35,10 @@ async function getGuild (guildID) {
 
 // A stored message, with its image URLs in order (attachment_urls), or null.
 async function getMessageById (messageID) {
-  const message = await pool.query('SELECT * FROM messages WHERE id=$1', [messageID])
+  const message = await pool.query('SELECT * FROM messages WHERE id = $1', [messageID])
   if (message.rows.length === 0) return null
-  const attachments = await pool.query('SELECT url FROM message_attachments WHERE message_id = $1 ORDER BY position', [messageID])
-  return { ...message.rows[0], attachment_urls: attachments.rows.map(r => r.url) }
+  const row = message.rows[0]
+  return { ...row, attachment_urls: row.attachment_urls || [] }
 }
 
 // A channel's stored messages, newest first: the ones still in the in-memory batch, then Postgres.

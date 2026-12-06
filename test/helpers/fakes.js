@@ -4,8 +4,9 @@ const http = require('http')
 
 process.env.AES_KEY = process.env.AES_KEY || 'test-aes-key'
 // The knowledge features have defaults for the real community (knowledgeDefaults.js); tests turn
-// them off unless they set one.
+// them off unless they set one. Decisions API is likewise off in tests unless a test turns it on.
 for (const name of ['WIKI_URLS', 'TWITTER_ACCOUNTS', 'DISCORD_KNOWLEDGE_USERS', 'KNOWLEDGE_TOPICS', 'KNOWLEDGE_URLS', 'YOUTUBE_CHANNELS', 'YOUTUBE_API_KEY', 'TWITCH_CHANNELS', 'STEAM_ACCOUNTS']) process.env[name] ??= ''
+process.env.GEMINI_DECISION_API ??= 'false'
 global.logger = global.logger || { info () {}, warn () {}, error () {}, debug () {}, startup () {}, fatal () {} }
 global.webhook = global.webhook || { generic () {}, warn () {}, error () {}, fatal () {} }
 

@@ -51,6 +51,7 @@ async function recreateMessageIndexes (client, log) {
   await client.query('CREATE INDEX IF NOT EXISTS messages_channel_ts ON messages (channel_id, ts DESC)')
   await client.query('CREATE INDEX IF NOT EXISTS messages_guild ON messages (guild_id)')
   await client.query('CREATE INDEX IF NOT EXISTS messages_ts ON messages (ts)')
+  await client.query('CREATE INDEX IF NOT EXISTS messages_reply_to ON messages (reply_to) WHERE reply_to IS NOT NULL')
   await client.query('CREATE INDEX IF NOT EXISTS messages_unembedded ON messages (guild_id, ts DESC) WHERE embedding_model IS NULL AND embedding_batch IS NULL')
   await client.query('CREATE INDEX IF NOT EXISTS messages_embedding_batch ON messages (embedding_batch) WHERE embedding_batch IS NOT NULL')
   await client.query(`
@@ -83,6 +84,7 @@ async function compactDatabase ({ log = console.log } = {}) {
       await client.query('DROP INDEX IF EXISTS messages_guild_ts')
       await client.query('DROP INDEX IF EXISTS messages_guild')
       await client.query('DROP INDEX IF EXISTS messages_ts')
+      await client.query('DROP INDEX IF EXISTS messages_reply_to')
       await client.query('DROP INDEX IF EXISTS messages_unembedded')
       await client.query('DROP INDEX IF EXISTS messages_embedding_batch')
 
