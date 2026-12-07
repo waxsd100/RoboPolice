@@ -282,7 +282,13 @@ function createTools ({ guild, member, ask, progress = () => {}, streamerPersona
       const count = Math.min(Math.max(parseInt(limit, 10) || 20, 1), MAX_RECENT_MESSAGES)
       const messages = await global.bot.getMessages(channelID, { limit: count })
       sources.push(`<#${channel.id}>`)
-      return messages.filter(m => m && !isUnsafeMinorContent(m.content)).map(m => formatMessage(m)).join('\n')
+      return messages.filter(m => m && !isUnsafeMinorContent(m.content)).map(m => {
+        const line = formatMessage(m)
+        if (m.id && m.author?.id === global.bot.user.id && !m.webhookID && !m.messageReference && m.type !== 19) {
+          return `${line}\n  メッセージID: ${m.id}（BOT 自身の通常メッセージ）`
+        }
+        return line
+      }).join('\n')
     },
     async search_channel_history ({ channel_id: channelID, query }) {
       const channel = await readableChannel(channelID)

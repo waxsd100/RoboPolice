@@ -175,6 +175,7 @@ function buildPrompt ({ request, referenced, recent = [], channelName, channelID
     const submit = SUBMIT_FOR_KIND[edit.kind].name
     lines.push('', `## 修正する${EDIT_LABELS[edit.kind]}（BOT が作成済み）`,
       `依頼は、すでに作成したこの${EDIT_LABELS[edit.kind]}の修正です。依頼された点だけを変え、それ以外の項目は下の現在の値のまま ${submit} で提出してください。`,
+      ...(edit.kind === 'message' ? [`メッセージごとの削除を求められている場合は、${submit} の action に "delete" を指定して提出してください。`] : []),
       '画像は依頼者がボタンで選ぶので、image_urls は依頼メッセージで新しい画像を指定されたときだけ入れてください。画像の変更や差し替えを指示されたときは image_instruction に入れてください。',
       wrap('current', ['```json', JSON.stringify(edit.current, null, 2), '```'].join('\n')))
   } else if (referenced?.count > 1) {
@@ -2679,7 +2680,10 @@ async function check (conversation, { name, args, calls = [] }) {
   }
   if (name === SUBMIT_CHANNEL_POST_DECLARATION.name) {
     // A message being changed stays in its channel.
-    const result = toChannelPost(args, guild, member, { keepChannel: edit?.kind === 'message' ? edit.current.channel_id : null })
+    const result = toChannelPost(args, guild, member, {
+      keepChannel: edit?.kind === 'message' ? edit.current.channel_id : null,
+      keepMessageId: edit?.kind === 'message' ? edit.id : null
+    })
     return { ...(result.error ? result : { kind: 'message', ...result }), conversation }
   }
   if (name === null && !args.found) return { error: args.reason, conversation }
