@@ -100,6 +100,18 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       ('s1', 570, 'Dota 2', true, 100, '2025年5月', '面白い', 'https://steamcommunity.com/id/nobaman/recommended/570/', 0),
       ('s1', 620, NULL, true, 12, '2024年1月', '名作パズル', 'https://steamcommunity.com/id/nobaman/recommended/620/', 1)`)
 
+    // Up to 071: satellite tables before 072 consolidates them into parent tables.
+    await migrateTo(71)
+    await q("INSERT INTO message_replies (message_id, reply_to) VALUES ('m2', 'm1')")
+    const [ml1] = await q("INSERT INTO mention_logs (guild_id, channel_id, message_id, reply_message_id, user_id, user_name, status, kind, request, response) VALUES ('g1', 'c1', 'm1', 'r1', 'u1', 'alice', 'done', 'chat', 'やあ', 'こんにちは') RETURNING id")
+    const [ml2] = await q("INSERT INTO mention_logs (guild_id, channel_id, message_id, reply_message_id, user_id, user_name, status, kind, request, response) VALUES ('g1', 'c1', 'm2', 'r2', 'u1', 'alice', 'failed', 'error', '続き', 'エラー') RETURNING id")
+    await q("INSERT INTO mention_log_follow_ups (message_id, mention_log_id, seq) VALUES ('r1b', $1, 1), ('r1c', $1, 2)", [ml1.id])
+    await q('INSERT INTO mention_log_tree (ancestor_id, descendant_id, depth) VALUES ($1, $1, 0), ($2, $2, 0), ($1, $2, 1)', [ml1.id, ml2.id])
+    await q("INSERT INTO mention_log_events (mention_log_id, event, detail) VALUES ($1, 'status', 'received'), ($1, 'status', 'done'), ($2, 'status', 'received'), ($2, 'fallback', 'm1 → m2'), ($2, 'refused', 'SAFETY'), ($2, 'status', 'failed')", [ml1.id, ml2.id])
+    await q("INSERT INTO mention_ai_systems (hash, text) VALUES ('sys1', 'SYSTEM')")
+    const [call1] = await q("INSERT INTO mention_ai_calls (mention_log_id, seq, called_at, model, purpose, system_hash, finish_reason) VALUES ($1, 0, now(), 'gemini-3.8-flash', 'mention', 'sys1', 'STOP') RETURNING id", [ml1.id])
+    await q("INSERT INTO mention_ai_messages (call_id, seq, direction, turn, role, kind, name, content) VALUES ($1, 0, 'sent', 0, 'user', 'text', NULL, 'やあ'), ($1, 1, 'received', NULL, 'model', 'text', NULL, 'こんにちは')", [call1.id])
+
     await migrate()
   })
   // Applies the migrations up to `version`.
@@ -138,20 +150,22 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       'embedding_batch_messages', 'youtube_summary_batches', 'youtube_summary_batch_videos',
       'discord_users', 'discord_backfill', 'message_backfill', 'guild_ignored_channels',
       'guild_lore_style', 'guild_disabled_events', 'steam_reviews', 'steam_wishlist',
-      'knowledge_section_images', 'x_post_media'
+      'knowledge_section_images', 'x_post_media',
+      'message_replies', 'message_attachments', 'knowledge_fact_aliases', 'steam_apps',
+      'mention_log_events', 'mention_log_follow_ups', 'mention_log_tree', 'mention_ai_messages'
     ]
     for (const old of retired) {
       assert.equal((await q('SELECT to_regclass($1) AS t', [old]))[0].t, null, old)
     }
     const tableCount = (await q("SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'"))[0].n
-    assert.equal(tableCount, 37)
+    assert.equal(tableCount, 29)
   })
 
-  test('lists in columns become rows, in order; names are kept once; IDs refer to their rows', async () => {
+  test('lists in columns stay ordered on their parent rows; names are kept once; IDs refer to their rows', async () => {
     assert.deepEqual(await q("SELECT image_url FROM knowledge_sections WHERE url = 'https://w.example/d/chars'"), [
       { image_url: 'https://w.example/a.png' }
     ])
-    assert.deepEqual(await q('SELECT a.alias FROM knowledge_fact_aliases a JOIN knowledge_facts f ON f.id = a.fact_id ORDER BY a.alias_position'), [{ alias: 'よつ' }, { alias: 'yotsuron' }])
+    assert.deepEqual(await q("SELECT aliases FROM knowledge_facts WHERE name = 'よつろん'"), [{ aliases: ['よつ', 'yotsuron'] }])
     assert.deepEqual(await q('SELECT id, guild_id, name, ignored, msg_before_id, msg_read_count, msg_done, post_before_id, post_done FROM discord_channels ORDER BY id'), [
       { id: 'c1', guild_id: 'g1', name: '雑談', ignored: false, msg_before_id: '800', msg_read_count: 42, msg_done: true, post_before_id: '750', post_done: true },
       { id: 'c2', guild_id: 'g1', name: null, ignored: false, msg_before_id: '900', msg_read_count: 10, msg_done: false, post_before_id: null, post_done: false },
@@ -203,7 +217,7 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
     ])
   })
 
-  test('server settings become rows, lore style lives on guilds, and Steam titles live once in steam_apps', async () => {
+  test('server settings become rows, lore style lives on guilds, and Steam titles live directly on steam_games', async () => {
     assert.deepEqual(await q('SELECT guild_id, event, channel_id FROM guild_event_logs ORDER BY event'), [
       { guild_id: 'g1', event: 'messageDelete', channel_id: 'c1' },
       { guild_id: 'g1', event: 'messageUpdate', channel_id: 'c1' }
@@ -226,21 +240,19 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
     assert.deepEqual(await q("SELECT model, thinking, tier FROM guild_ai_models WHERE guild_id = 'g2' AND task = 'reply'"), [
       { model: 'gemini-4-argon', thinking: 'medium', tier: null }
     ])
-    assert.deepEqual(await q('SELECT app_id, name, name_en FROM steam_apps ORDER BY app_id'), [
-      { app_id: 570, name: 'Dota 2', name_en: 'Dota 2' },
-      { app_id: 620, name: 'App 620', name_en: null },
-      { app_id: 1091500, name: 'サイバーパンク2077', name_en: 'Cyberpunk 2077' }
-    ])
-    assert.deepEqual(await q('SELECT app_id, owned, wishlisted, wishlist_priority, review_recommended, review_content FROM steam_games ORDER BY app_id'), [
-      { app_id: 570, owned: true, wishlisted: false, wishlist_priority: null, review_recommended: true, review_content: '面白い' },
-      { app_id: 620, owned: false, wishlisted: false, wishlist_priority: null, review_recommended: true, review_content: '名作パズル' },
-      { app_id: 1091500, owned: false, wishlisted: true, wishlist_priority: 1, review_recommended: null, review_content: null }
+    assert.deepEqual(await q('SELECT app_id, name, name_en, owned, wishlisted, wishlist_priority, review_recommended, review_content FROM steam_games ORDER BY app_id'), [
+      { app_id: 570, name: 'Dota 2', name_en: 'Dota 2', owned: true, wishlisted: false, wishlist_priority: null, review_recommended: true, review_content: '面白い' },
+      { app_id: 620, name: 'App 620', name_en: null, owned: false, wishlisted: false, wishlist_priority: null, review_recommended: true, review_content: '名作パズル' },
+      { app_id: 1091500, name: 'サイバーパンク2077', name_en: 'Cyberpunk 2077', owned: false, wishlisted: true, wishlist_priority: 1, review_recommended: null, review_content: null }
     ])
   })
 
-  test('image URLs become rows', async () => {
-    const rows = await q('SELECT message_id, position, url FROM message_attachments ORDER BY position')
-    assert.deepEqual(rows.map(r => [r.message_id, r.position, r.url]), [['m1', 0, 'https://cdn/a.png'], ['m1', 1, 'https://cdn/b.png']])
+  test('image URLs are stored in order directly on messages.attachment_urls', async () => {
+    const rows = await q("SELECT id, attachment_urls FROM messages WHERE id IN ('m1', 'm2') ORDER BY id")
+    assert.deepEqual(rows, [
+      { id: 'm1', attachment_urls: ['https://cdn/a.png', 'https://cdn/b.png'] },
+      { id: 'm2', attachment_urls: null }
+    ])
     const read = require('../../src/db/interfaces/postgres/read')
     assert.deepEqual((await read.getMessageById('m1')).attachment_urls, ['https://cdn/a.png', 'https://cdn/b.png'])
     assert.deepEqual((await read.getMessageById('m2')).attachment_urls, [])
@@ -260,7 +272,7 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
 
   test('message content, image URLs and embeddings are no longer encrypted in the app', async () => {
     assert.deepEqual(await q("SELECT id, content FROM messages WHERE id IN ('m1', 'm2') ORDER BY id"), [{ id: 'm1', content: 'hi' }, { id: 'm2', content: 'hi' }])
-    assert.deepEqual((await q('SELECT url FROM message_attachments ORDER BY position')).map(r => r.url), ['https://cdn/a.png', 'https://cdn/b.png'])
+    assert.deepEqual((await q("SELECT attachment_urls FROM messages WHERE id = 'm1'"))[0].attachment_urls, ['https://cdn/a.png', 'https://cdn/b.png'])
     assert.deepEqual(await q('SELECT id FROM messages WHERE embedding IS NOT NULL'), [{ id: 'm1' }])
   })
 
@@ -350,14 +362,35 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       { id: 'g1', event_log_count: 2, ignored_channel_count: 2, has_lore_style: true },
       { id: 'g2', event_log_count: 0, ignored_channel_count: 0, has_lore_style: false }
     ])
-    assert.deepEqual(await q("SELECT id, attachment_urls, has_embedding FROM v_messages WHERE id = 'm1'"), [
-      { id: 'm1', attachment_urls: ['https://cdn/a.png', 'https://cdn/b.png'], has_embedding: true }
+    assert.deepEqual(await q("SELECT id, attachment_urls, reply_to, has_embedding FROM v_messages WHERE id IN ('m1', 'm2') ORDER BY id"), [
+      { id: 'm1', attachment_urls: ['https://cdn/a.png', 'https://cdn/b.png'], reply_to: null, has_embedding: true },
+      { id: 'm2', attachment_urls: [], reply_to: 'm1', has_embedding: false }
     ])
     assert.deepEqual(await q("SELECT image_url, fact_count FROM v_knowledge_sections WHERE url = 'https://w.example/d/chars'"), [
       { image_url: 'https://w.example/a.png', fact_count: 1 }
     ])
     assert.deepEqual(await q("SELECT name, aliases, page_title FROM v_knowledge_facts WHERE source = 'wiki'"), [
       { name: 'よつろん', aliases: ['よつ', 'yotsuron'], page_title: 'キャラクター' }
+    ])
+    assert.deepEqual(await q('SELECT message_id, follow_up_message_ids, parent_id IS NOT NULL AS has_parent, block_reason, fallbacks, ai_calls::int FROM v_mention_logs ORDER BY id'), [
+      { message_id: 'm1', follow_up_message_ids: ['r1b', 'r1c'], has_parent: false, block_reason: null, fallbacks: null, ai_calls: 1 },
+      { message_id: 'm2', follow_up_message_ids: null, has_parent: true, block_reason: 'SAFETY', fallbacks: 'm1 → m2', ai_calls: 0 }
+    ])
+    assert.deepEqual(await q('SELECT depth, request FROM v_mention_threads ORDER BY depth, mention_log_id'), [
+      { depth: 0, request: 'やあ' },
+      { depth: 1, request: '続き' }
+    ])
+    assert.deepEqual(await q('SELECT event, detail FROM v_mention_log_events ORDER BY mention_log_id, event_id'), [
+      { event: 'status', detail: 'received' },
+      { event: 'status', detail: 'done' },
+      { event: 'status', detail: 'received' },
+      { event: 'fallback', detail: 'm1 → m2' },
+      { event: 'refused', detail: 'SAFETY' },
+      { event: 'status', detail: 'failed' }
+    ])
+    assert.deepEqual(await q('SELECT seq, direction, kind, content FROM v_mention_ai_messages ORDER BY seq'), [
+      { seq: 0, direction: 'sent', kind: 'text', content: 'やあ' },
+      { seq: 1, direction: 'received', kind: 'text', content: 'こんにちは' }
     ])
     assert.deepEqual(await q('SELECT video_id, channel_title, is_external, has_summary, has_embedding FROM v_youtube_videos ORDER BY video_id'), [
       { video_id: 'v1', channel_title: 'チャンネル', is_external: false, has_summary: true, has_embedding: true },

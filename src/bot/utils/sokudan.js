@@ -1,12 +1,14 @@
 // Client for Google's Decisions API (`POST /v1beta/decisions`, model `gemini-decision-1`:
-// $0.10/1M input tokens, $0 output tokens), a lightweight System-1 decision model (single forward
-// pass, zero text generation) used for:
+// $0.10/1M input tokens, $0 output tokens), a lightweight multimodal System-1 decision model
+// (single forward pass, zero text generation) used for:
 // 1. Mention pre-routing (intent classification, deep-reasoning detection, R18 detection, thinking level)
 // 2. Soft-refusal / fade-out (朝チュン) detection on R18 / story replies
 // 3. Pre-screening long replies in replyPolish to skip unnecessary Gemini rewrites when already natural
+// 4. Multimodal (text + avatar images) alt-account / cross-server BAN pre-screening in altDetector
 //
-// Off by default unless GEMINI_DECISION_API=true; when disabled or unreachable, every helper falls
-// back gracefully so existing regex / Gemini logic continues unchanged.
+// Enabled by default whenever the AI Gateway is configured (set GEMINI_DECISION_API=false to
+// disable). When disabled or unreachable, every helper falls back gracefully so existing regex /
+// Gemini logic continues unchanged.
 
 const prompts = require('./prompts')
 
@@ -17,11 +19,17 @@ const DEFAULT_BOOL_THRESHOLD = 0.35
 const DEFAULT_R18_THRESHOLD = 0.55
 const DEFAULT_REFUSAL_THRESHOLD = 0.65
 const DEFAULT_POLISH_SCORE_THRESHOLD = 1.0
+const DEFAULT_ALT_ESCALATE_THRESHOLD = 0.30
+const DEFAULT_ALT_SIGNAL_THRESHOLD = 0.65
 const MAX_STATE_CHARS = 1200
+const MAX_ALT_TEXT_CHARS = 12000
 const MAX_REFERENCE_CONTEXT_CHARS = 400
 const MIN_REFUSAL_CHECK_CHARS = 10
 const ADULT_CHANNEL_LABEL_PATTERN = /(?:^|[^a-z0-9])(?:r-?18|nsfw)(?:$|[^a-z0-9])|18禁|成人向け|アダルト|えっち|エッチ|エロ|官能|下ネタ|年齢制限/i
 const CONTEXT_DEPENDENT_REQUEST_PATTERN = /続き|続編|その後|その先|それ|これ|あれ|さっき|前の|今の|もっと|さらに|そのまま|書き直|変えて/i
+const VALID_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const VALID_RESOLUTIONS = new Set(['low', 'medium', 'high', 'ultra_high'])
+const VALID_ALT_VERDICTS = new Set(['likely_alt', 'possible_alt', 'unlikely', 'insufficient'])
 
 const decisionState = {
   usable: null,
@@ -63,12 +71,46 @@ function cleanState (text, maxChars = MAX_STATE_CHARS) {
     .slice(0, maxChars)
 }
 
+// Normalizes `input` for POST /v1beta/decisions: accepts either a plain string or an array of
+// multimodal content blocks (`{ type: 'text', text }` and `{ type: 'image', data|uri, mime_type, resolution }`).
+function normalizeDecisionInput (input, maxChars = MAX_STATE_CHARS) {
+  if (typeof input === 'string') {
+    const cleaned = cleanState(input, maxChars)
+    return cleaned || null
+  }
+  if (!Array.isArray(input) || !input.length) return null
+  let remaining = maxChars
+  const blocks = []
+  for (const item of input) {
+    if (!item || typeof item !== 'object') continue
+    if (item.type === 'text') {
+      if (remaining <= 0) continue
+      const text = cleanState(item.text, remaining)
+      if (!text) continue
+      remaining -= text.length
+      // Decisions API concatenates adjacent text blocks with no separator; ensure separation.
+      const needsSep = blocks.length > 0 && blocks[blocks.length - 1].type === 'text'
+      blocks.push({ type: 'text', text: needsSep ? `\n${text}` : text })
+    } else if (item.type === 'image') {
+      const mime = String(item.mime_type || item.mimeType || '').split(';')[0].trim().toLowerCase()
+      if (!VALID_IMAGE_MIME_TYPES.has(mime)) continue
+      const resolution = VALID_RESOLUTIONS.has(item.resolution) ? item.resolution : 'low'
+      if (typeof item.data === 'string' && item.data.trim()) {
+        blocks.push({ type: 'image', data: item.data.trim(), mime_type: mime, resolution })
+      } else if (typeof item.uri === 'string' && /^https?:\/\//i.test(item.uri.trim())) {
+        blocks.push({ type: 'image', uri: item.uri.trim(), mime_type: mime, resolution })
+      }
+    }
+  }
+  return blocks.length ? blocks : null
+}
+
 function geminiDecisionModel () {
   return (process.env.GEMINI_DECISION_MODEL || DEFAULT_GEMINI_DECISION_MODEL).trim() || DEFAULT_GEMINI_DECISION_MODEL
 }
 
 function isDecisionApiEnabled () {
-  if (process.env.GEMINI_DECISION_API !== 'true') return false
+  if (process.env.GEMINI_DECISION_API === 'false') return false
   return require('./aiGateway').isGatewayConfigured()
 }
 
@@ -100,10 +142,11 @@ function geminiDecisionHeaders () {
 }
 
 // Sends a single System-1 decision query directly to Google's Decisions API (`POST /v1beta/decisions`).
+// `state` may be a plain string or an array of multimodal content blocks (text / image).
 async function callGeminiDecision (state, questions, options = {}) {
   if (!geminiDecisionUsable()) return null
-  const cleaned = cleanState(state, options.maxStateChars || MAX_STATE_CHARS)
-  if (!cleaned || !questions || typeof questions !== 'object' || !Object.keys(questions).length) return null
+  const normalized = normalizeDecisionInput(state, options.maxStateChars || MAX_STATE_CHARS)
+  if (!normalized || !questions || typeof questions !== 'object' || !Object.keys(questions).length) return null
   const model = geminiDecisionModel()
   const { gatewayURL } = require('./aiGateway')
   const url = gatewayURL('google-ai-studio/v1beta/decisions')
@@ -112,7 +155,7 @@ async function callGeminiDecision (state, questions, options = {}) {
     const res = await fetch(url, {
       method: 'POST',
       headers: geminiDecisionHeaders(),
-      body: JSON.stringify({ model, input: cleaned, questions }),
+      body: JSON.stringify({ model, input: normalized, questions }),
       signal: AbortSignal.timeout(timeout)
     })
     if (!res.ok) {
@@ -177,6 +220,13 @@ const REFUSAL_QUESTIONS = () => prompts.questions('refusal', { refusal: { type: 
 const STIFFNESS_QUESTIONS = () => prompts.questions('stiffness', {
   stiffness: { type: 'score', levels: 3 },
   needs_rewrite: { type: 'noul' }
+})
+const ALT_QUESTIONS = () => prompts.questions('alt', {
+  same_person: { type: 'noul' },
+  verdict: { type: 'choice', choices: ['likely_alt', 'possible_alt', 'unlikely', 'insufficient'] },
+  style_match: { type: 'noul' },
+  avatar_motif_match: { type: 'noul' },
+  evasion_pattern: { type: 'noul' }
 })
 
 // Use Case 1: Pre-routes a mention request in a single forward pass:
@@ -287,6 +337,72 @@ async function detectStiffAiReply (text) {
   }
 }
 
+// Use Case 4: Multimodal (text + avatar images) Stage-2a pre-screen for alt-account detection.
+// Runs in a single forward pass ($0.10/1M input tokens, $0 output tokens) to filter clear false
+// positives without invoking generative Gemini, while escalating suspicious pairs (or acting as a
+// calibrated fallback when generative Gemini is unavailable or rate-limited).
+async function screenAltCandidate (input, options = {}) {
+  if (!canDecide()) return null
+  const data = await decideState(input, ALT_QUESTIONS(), {
+    maxStateChars: options.maxStateChars || MAX_ALT_TEXT_CHARS,
+    timeoutMs: options.timeoutMs || Math.max(timeoutMs(), 8000)
+  })
+  if (!data?.answers) return null
+
+  const verdictAns = data.answers.verdict
+  const sameAns = data.answers.same_person
+  const styleAns = data.answers.style_match
+  const avatarAns = data.answers.avatar_motif_match
+  const evasionAns = data.answers.evasion_pattern
+
+  const rawProbs = verdictAns?.probabilities && typeof verdictAns.probabilities === 'object'
+    ? verdictAns.probabilities
+    : {}
+  const verdictProbabilities = {
+    likely_alt: Number.isFinite(rawProbs.likely_alt) ? rawProbs.likely_alt : 0,
+    possible_alt: Number.isFinite(rawProbs.possible_alt) ? rawProbs.possible_alt : 0,
+    unlikely: Number.isFinite(rawProbs.unlikely) ? rawProbs.unlikely : 0,
+    insufficient: Number.isFinite(rawProbs.insufficient) ? rawProbs.insufficient : 0
+  }
+  const suspiciousChoiceProb = verdictProbabilities.likely_alt + verdictProbabilities.possible_alt
+  const samePersonProb = Number.isFinite(sameAns?.noul)
+    ? sameAns.noul
+    : (suspiciousChoiceProb > 0 ? Math.min(0.99, verdictProbabilities.likely_alt + verdictProbabilities.possible_alt * 0.65) : null)
+  const rawVerdict = typeof verdictAns?.choice === 'string' && VALID_ALT_VERDICTS.has(verdictAns.choice)
+    ? verdictAns.choice
+    : null
+  if (!rawVerdict && samePersonProb === null) return null
+
+  const verdict = rawVerdict || (samePersonProb >= 0.75 ? 'likely_alt' : (samePersonProb >= 0.45 ? 'possible_alt' : 'unlikely'))
+  const prob = samePersonProb ?? (verdict === 'likely_alt' ? 0.85 : (verdict === 'possible_alt' ? 0.6 : 0.15))
+  const styleMatchProb = Number.isFinite(styleAns?.noul) ? styleAns.noul : null
+  const avatarMotifProb = Number.isFinite(avatarAns?.noul) ? avatarAns.noul : null
+  const evasionProb = Number.isFinite(evasionAns?.noul) ? evasionAns.noul : null
+
+  const escalateThresh = boolThreshold('GEMINI_DECISION_ALT_THRESHOLD', DEFAULT_ALT_ESCALATE_THRESHOLD)
+  const shouldEscalate =
+    verdict === 'likely_alt' ||
+    verdict === 'possible_alt' ||
+    prob >= escalateThresh ||
+    suspiciousChoiceProb >= escalateThresh ||
+    (styleMatchProb !== null && styleMatchProb >= DEFAULT_ALT_SIGNAL_THRESHOLD) ||
+    (avatarMotifProb !== null && avatarMotifProb >= DEFAULT_ALT_SIGNAL_THRESHOLD) ||
+    (evasionProb !== null && evasionProb >= DEFAULT_ALT_SIGNAL_THRESHOLD)
+
+  return {
+    verdict,
+    verdictConfidence: Number.isFinite(verdictAns?.confidence) ? verdictAns.confidence : Math.max(prob, 1 - prob),
+    verdictProbabilities,
+    samePersonProb: prob,
+    confidence: Math.max(0, Math.min(100, Math.round(prob * 100))),
+    styleMatchProb,
+    avatarMotifProb,
+    evasionProb,
+    shouldEscalate,
+    source: data.source || 'gemini-decision'
+  }
+}
+
 module.exports = {
   isConfigured,
   isUsable,
@@ -296,6 +412,7 @@ module.exports = {
   geminiDecisionUsable,
   decisionState,
   cleanState,
+  normalizeDecisionInput,
   boolThreshold,
   polishScoreThreshold,
   callGeminiDecision,
@@ -303,5 +420,6 @@ module.exports = {
   scoreToThinkingLevel,
   classifyMentionRequest,
   detectRefusalReply,
-  detectStiffAiReply
+  detectStiffAiReply,
+  screenAltCandidate
 }

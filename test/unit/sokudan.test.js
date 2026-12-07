@@ -9,7 +9,7 @@ const { createGuild, createMember, installBot, configureGateway, startServer, ca
 const DECISIONS_PATH = /\/google-ai-studio\/v1beta\/decisions$/
 
 function resetDecisionEnv () {
-  delete process.env.GEMINI_DECISION_API
+  process.env.GEMINI_DECISION_API = 'false'
   delete process.env.GEMINI_DECISION_MODEL
   delete process.env.GEMINI_DECISION_TIMEOUT_MS
   delete process.env.GEMINI_DECISION_BOOL_THRESHOLD
@@ -20,18 +20,25 @@ function resetDecisionEnv () {
   delete process.env.GEMINI_DECISION_REFUSAL_THRESHOLD
   delete process.env.GEMINI_DECISION_POLISH_THRESHOLD
   delete process.env.GEMINI_DECISION_POLISH_SCORE_THRESHOLD
+  delete process.env.GEMINI_DECISION_ALT_THRESHOLD
   sokudan.decisionState.usable = null
   sokudan.decisionState.checkedAt = 0
   sokudan.decisionState.error = null
   sokudan.decisionState.model = null
 }
 
-test('cleanState strips Discord markup into a plain string and Decisions API is opt-in', () => {
+test('cleanState strips Discord markup into a plain string and Decisions API is enabled by default unless set false', () => {
   configureGateway()
   resetDecisionEnv()
   assert.equal(sokudan.isConfigured(), false)
   assert.equal(sokudan.isUsable(), false)
   assert.equal(sokudan.canDecide(), false)
+
+  // Unset GEMINI_DECISION_API enables Decisions API whenever the AI Gateway is configured.
+  delete process.env.GEMINI_DECISION_API
+  assert.equal(sokudan.isConfigured(), true)
+  assert.equal(sokudan.isUsable(), true)
+  assert.equal(sokudan.canDecide(), true)
 
   process.env.GEMINI_DECISION_API = 'true'
   assert.equal(sokudan.isConfigured(), true)
@@ -914,6 +921,72 @@ test('Gemini Decisions API (gemini-decision-1) tracks token usage/cost and disti
   } finally {
     global.fetch = origFetch
     delete process.env.REPLY_POLISH
+    resetDecisionEnv()
+  }
+})
+
+test('Use Case 4: normalizeDecisionInput and screenAltCandidate send multimodal text+image blocks to Decisions API', async () => {
+  configureGateway()
+  resetDecisionEnv()
+
+  const blocks = sokudan.normalizeDecisionInput([
+    { type: 'text', text: '<@!123> のプロフィール' },
+    { type: 'text', text: '追加テキスト' },
+    { type: 'image', data: 'ZmFrZQ==', mime_type: 'image/png' },
+    { type: 'image', data: 'YmFk', mime_type: 'application/octet-stream' }
+  ])
+  assert.deepEqual(blocks, [
+    { type: 'text', text: '@user のプロフィール' },
+    { type: 'text', text: '\n追加テキスト' },
+    { type: 'image', data: 'ZmFrZQ==', mime_type: 'image/png', resolution: 'low' }
+  ])
+
+  const received = []
+  const origFetch = global.fetch
+  let sameProb = 0.08
+  let choice = 'unlikely'
+  try {
+    process.env.GEMINI_DECISION_API = 'true'
+    global.fetch = async (url, init) => {
+      received.push({ url: String(url), body: JSON.parse(init.body) })
+      return {
+        ok: true,
+        json: async () => ({
+          answers: {
+            same_person: { type: 'noul', noul: sameProb, confidence: Math.max(sameProb, 1 - sameProb) },
+            verdict: {
+              type: 'choice',
+              choice,
+              confidence: 0.88,
+              probabilities: choice === 'unlikely'
+                ? { likely_alt: 0.01, possible_alt: 0.06, unlikely: 0.88, insufficient: 0.05 }
+                : { likely_alt: 0.15, possible_alt: 0.72, unlikely: 0.10, insufficient: 0.03 }
+            },
+            style_match: { type: 'noul', noul: sameProb },
+            avatar_motif_match: { type: 'noul', noul: 0.05 },
+            evasion_pattern: { type: 'noul', noul: 0.10 }
+          }
+        })
+      }
+    }
+
+    const low = await sokudan.screenAltCandidate(blocks)
+    assert.equal(low.verdict, 'unlikely')
+    assert.equal(low.confidence, 8)
+    assert.equal(low.shouldEscalate, false)
+    assert.equal(received.length, 1)
+    assert.match(received[0].url, DECISIONS_PATH)
+    assert.ok(Array.isArray(received[0].body.input))
+    assert.deepEqual(Object.keys(received[0].body.questions).sort(), ['avatar_motif_match', 'evasion_pattern', 'same_person', 'style_match', 'verdict'])
+
+    sameProb = 0.64
+    choice = 'possible_alt'
+    const high = await sokudan.screenAltCandidate(blocks)
+    assert.equal(high.verdict, 'possible_alt')
+    assert.equal(high.confidence, 64)
+    assert.equal(high.shouldEscalate, true)
+  } finally {
+    global.fetch = origFetch
     resetDecisionEnv()
   }
 })

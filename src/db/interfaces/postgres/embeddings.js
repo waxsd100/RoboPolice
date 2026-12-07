@@ -204,10 +204,12 @@ async function messageVectors (ids, model) {
   return new Map(rows.rows.map(r => [r.id, quantize(JSON.parse(r.embedding))]))
 }
 
-// The replies among the messages `ids` and to them (message_replies): [{ message_id, reply_to }].
+// The replies among the messages `ids` and to them (messages.reply_to): [{ message_id, reply_to }].
 async function replyLinks (ids) {
   if (!ids.length) return []
-  const rows = await pool.query('SELECT message_id, reply_to FROM message_replies WHERE message_id = ANY($1) OR reply_to = ANY($1)', [ids])
+  const rows = await pool.query(
+    'SELECT id AS message_id, reply_to FROM messages WHERE reply_to IS NOT NULL AND (id = ANY($1) OR reply_to = ANY($1))',
+    [ids])
   return rows.rows
 }
 

@@ -43,40 +43,25 @@ async function saveBackfill (guildID, channelID, { beforeID = null, done = false
 // perhaps edited since) is left as it is. Resolves to how many were new.
 async function saveHistory (rows) {
   if (rows.length === 0) return 0
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
-    const inserted = await client.query(format(
-      `INSERT INTO messages (id, author_id, content, ts, channel_id, guild_id)
-       SELECT v.id, v.author_id, v.content, v.ts::timestamptz, v.channel_id, v.guild_id FROM (VALUES %L) v(id, author_id, content, ts, channel_id, guild_id)
-       WHERE EXISTS (SELECT 1 FROM guilds g WHERE g.id = v.guild_id)
-       ON CONFLICT DO NOTHING RETURNING id`,
-      rows.map(r => [r.id, r.authorID, r.content, r.ts, r.channelID, r.guildID])))
-    const fresh = new Set(inserted.rows.map(r => r.id))
-    const replies = rows.filter(r => fresh.has(r.id) && r.replyTo).map(r => [r.id, r.replyTo])
-    if (replies.length) {
-      await client.query(format(
-        `INSERT INTO message_replies (message_id, reply_to)
-         SELECT v.message_id, v.reply_to FROM (VALUES %L) v(message_id, reply_to)
-         ON CONFLICT DO NOTHING`,
-        replies))
-    }
-    const attachments = rows.filter(r => fresh.has(r.id)).flatMap(r => r.imageUrls.map((url, position) => [r.id, position, url]))
-    if (attachments.length) {
-      await client.query(format(
-        `INSERT INTO message_attachments (message_id, position, url)
-         SELECT v.message_id, v.position::smallint, v.url FROM (VALUES %L) v(message_id, position, url)
-         ON CONFLICT DO NOTHING`,
-        attachments))
-    }
-    await client.query('COMMIT')
-    return fresh.size
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  const inserted = await pool.query(format(
+    `INSERT INTO messages (id, author_id, content, attachment_urls, ts, channel_id, guild_id, reply_to)
+     SELECT v.id, v.author_id, v.content,
+            CASE WHEN v.attachment_urls IS NULL THEN NULL ELSE ARRAY(SELECT jsonb_array_elements_text(v.attachment_urls::jsonb)) END,
+            v.ts::timestamptz, v.channel_id, v.guild_id, v.reply_to
+     FROM (VALUES %L) v(id, author_id, content, attachment_urls, ts, channel_id, guild_id, reply_to)
+     WHERE EXISTS (SELECT 1 FROM guilds g WHERE g.id = v.guild_id)
+     ON CONFLICT DO NOTHING RETURNING id`,
+    rows.map(r => [
+      r.id,
+      r.authorID,
+      r.content,
+      r.imageUrls?.length ? JSON.stringify(r.imageUrls) : null,
+      r.ts,
+      r.channelID,
+      r.guildID,
+      r.replyTo || null
+    ])))
+  return inserted.rows.length
 }
 
 module.exports = { backfillState, saveBackfill, saveHistory }

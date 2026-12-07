@@ -11,12 +11,13 @@ describe('messageBatcher', () => {
   test('stores a full batch and its images in one transaction', async (t) => {
     const sent = []
     t.mock.method(pool, 'getPostgresClient', async () => ({ query: async sql => sent.push(sql), release () {} }))
-    for (let i = 0; i < 10; i++) await batcher.addItem([`m${i}`, '1', 'hi', i === 3 ? ['https://cdn/a.png', 'https://cdn/b.png'] : [], '2026-10-29T00:00:00.000Z', '201', '100'])
+    for (let i = 0; i < 10; i++) await batcher.addItem([`m${i}`, '1', 'hi', i === 3 ? ['https://cdn/a.png', 'https://cdn/b.png'] : [], '2026-10-29T00:00:00.000Z', '201', '100', i === 4 ? 'm3' : null])
     assert.equal(sent[0], 'BEGIN')
-    assert.match(sent[1], /^INSERT INTO messages \(id, author_id, content, ts, channel_id, guild_id\)\s+SELECT .* FROM \(VALUES \('m0', '1', 'hi', '2026-10-29T00:00:00.000Z', '201', '100'\), /s)
+    assert.match(sent[1], /^INSERT INTO messages \(id, author_id, content, attachment_urls, ts, channel_id, guild_id, reply_to\)\s+SELECT /s)
     assert.equal((sent[1].match(/\('m\d'/g) || []).length, 10, 'no message lost')
-    assert.match(sent[2], /^INSERT INTO message_attachments \(message_id, position, url\)\s+SELECT .* FROM \(VALUES \('m3', '0', 'https:\/\/cdn\/a.png'\), \('m3', '1', 'https:\/\/cdn\/b.png'\)\)/s)
-    assert.equal(sent[3], 'COMMIT')
+    assert.ok(sent[1].includes('https://cdn/a.png') && sent[1].includes('https://cdn/b.png'), 'attachment URLs stored inline')
+    assert.ok(sent[1].includes("'m4', '1', 'hi', NULL, '2026-10-29T00:00:00.000Z', '201', '100', 'm3'"), 'reply_to stored inline')
+    assert.equal(sent[2], 'COMMIT')
   })
 
   test('deleting a message still waiting in memory removes it before it is stored', async (t) => {

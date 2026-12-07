@@ -116,25 +116,17 @@ async function updateMessageRow (id, changedAttrs) {
     return
   }
   if (getMessageFromBatch(id)) return updateBatchMessage(id, changedAttrs)
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
-    if ('content' in changedAttrs) await client.query('UPDATE messages SET content = $1 WHERE id = $2', [changedAttrs.content || 'None', id])
-    if ('imageUrls' in changedAttrs) {
-      await client.query('DELETE FROM message_attachments WHERE message_id = $1', [id])
-      for (const [position, url] of changedAttrs.imageUrls.entries()) {
-        await client.query(
-          'INSERT INTO message_attachments (message_id, position, url) SELECT $1, $2, $3 WHERE EXISTS (SELECT 1 FROM messages WHERE id = $1)',
-          [id, position, url])
-      }
-    }
-    await client.query('COMMIT')
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
+  const sets = []
+  const values = [id]
+  if ('content' in changedAttrs) {
+    values.push(changedAttrs.content || 'None')
+    sets.push(`content = $${values.length}`)
   }
+  if ('imageUrls' in changedAttrs) {
+    values.push(changedAttrs.imageUrls?.length ? changedAttrs.imageUrls : null)
+    sets.push(`attachment_urls = $${values.length}`)
+  }
+  await pool.query(`UPDATE messages SET ${sets.join(', ')} WHERE id = $1`, values)
 }
 
 exports.toggleLogBots = toggleLogBots

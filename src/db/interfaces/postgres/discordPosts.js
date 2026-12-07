@@ -89,8 +89,9 @@ async function recentPosts (guildIDs, authorIDs, limit = 200) {
 }
 
 // Recent 2-turn conversation pairs where one of `authorIDs` replied to another member in
-// `guildIDs`. Prefers explicit Discord replies (message_replies) and falls back to the immediately
-// preceding non-streamer message in the same channel within 90 seconds when no reply link exists.
+// `guildIDs`. Prefers explicit Discord replies (messages.reply_to) and falls back to the
+// immediately preceding non-streamer message in the same channel within 90 seconds when no reply
+// link exists.
 // [{ id, guild_id, channel_id, channel_name, author_id, partner_id, partner_content, reply_content, explicit, created_at }]
 async function recentReplyPairs (guildIDs, authorIDs, limit = 120) {
   if (!guildIDs?.length || !authorIDs?.length) return []
@@ -110,9 +111,9 @@ async function recentReplyPairs (guildIDs, authorIDs, limit = 120) {
             COALESCE(parent.content, adj.content) AS partner_content,
             (parent.id IS NOT NULL) AS explicit
      FROM recent r
-     LEFT JOIN message_replies mr ON mr.message_id = r.id
+     LEFT JOIN messages self ON self.id = r.id AND self.reply_to IS NOT NULL
      LEFT JOIN messages parent
-       ON parent.id = mr.reply_to
+       ON parent.id = self.reply_to
       AND parent.guild_id = r.guild_id
       AND parent.channel_id = r.channel_id
       AND parent.author_id <> r.author_id
@@ -120,7 +121,7 @@ async function recentReplyPairs (guildIDs, authorIDs, limit = 120) {
      LEFT JOIN LATERAL (
        SELECT prev.id, prev.author_id, prev.content
        FROM messages prev
-       WHERE mr.reply_to IS NULL
+       WHERE self.reply_to IS NULL
          AND prev.channel_id = r.channel_id
          AND prev.guild_id = r.guild_id
          AND prev.ts < r.created_at
