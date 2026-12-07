@@ -13,6 +13,7 @@ const urlFetcher = require('../../src/bot/utils/urlFetcher')
 
 const ENV_KEYS = [
   'CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID', 'GEMINI_API_KEY',
+  'GEMINI_MODEL', 'GEMINI_DECISION_API',
   'ALT_DETECTION', 'ALT_OFFENDER_ROLE_IDS'
 ]
 
@@ -1399,5 +1400,278 @@ describe('altDetector Stage 2 Gemini analysis, event hooks, and /altcheck comman
     assert.equal(fallback.verdict, 'likely_alt')
     assert.equal(fallback.confidence, 86)
     assert.equal(fallback.decisionApi.source, 'gemini-decision')
+  })
+
+  test('established active members are never paired against other active members during sleeper checks', async () => {
+    configureGateway()
+    process.env.GEMINI_DECISION_API = 'false'
+    const now = new Date('2026-12-07T10:00:00Z')
+    const joined4YearsAgo = new Date('2022-05-01T00:00:00Z')
+    const guild = createGuild({ id: 'g_established', name: 'のばまんゲームズ非公式鯖' })
+    const executed = makeBotWithLogs(guild)
+
+    const sharedCopyPaste = [
+      'テラフォーミングマーズ募集してますー無料サイトでプレイできるので興味ある方はぜひ参加してみてねー',
+      'のばまんの新作動画面白かったですねビブラートすごかった',
+      '機能や記憶の可能性についてちょっと考えてみたけど面白いね',
+      '今日も配信楽しみですねーみんなで集まろう',
+      'さっきの試合めっちゃ盛り上がったねまたやろう'
+    ]
+
+    installAltDetectionStore({
+      enabled: { g_established: true },
+      profiles: [
+        {
+          guildID: 'g_established',
+          userID: '1004674040067268658',
+          username: 'naru3752',
+          globalName: 'ナル',
+          joinedAt: joined4YearsAgo,
+          status: 'active'
+        },
+        {
+          guildID: 'g_established',
+          userID: '1085064579165466654',
+          username: 'nobahuaru',
+          globalName: 'ノバファル',
+          joinedAt: joined4YearsAgo,
+          status: 'active'
+        },
+        {
+          guildID: 'g_established',
+          userID: '999000000000000001',
+          username: 'unrelated_banned',
+          globalName: '荒らし',
+          status: 'banned',
+          statusAt: new Date(now.getTime() - 2 * 86400 * 1000),
+          moderationReason: 'スパム'
+        }
+      ],
+      messages: [
+        ...sharedCopyPaste.map((content, idx) => ({
+          id: `m_a_${idx}`,
+          guildID: 'g_established',
+          authorID: '1004674040067268658',
+          channelID: 'c_gen',
+          content,
+          ts: new Date(now.getTime() - (20 - idx) * 60000)
+        })),
+        ...sharedCopyPaste.map((content, idx) => ({
+          id: `m_b_${idx}`,
+          guildID: 'g_established',
+          authorID: '1085064579165466654',
+          channelID: 'c_gen',
+          content,
+          ts: new Date(now.getTime() - (200 - idx) * 60000)
+        }))
+      ]
+    })
+
+    const requests = installGemini([[{
+      text: JSON.stringify({
+        verdict: 'likely_alt',
+        confidence: 90,
+        summary: 'should never be called',
+        matching_evidence: [],
+        counter_evidence: []
+      })
+    }]])
+
+    let milestoneRes = null
+    for (let i = 1; i <= 10; i++) {
+      milestoneRes = await altDetector.onMessage({
+        id: `live_naru_${i}`,
+        content: sharedCopyPaste[i % sharedCopyPaste.length],
+        timestamp: now.getTime() + i * 1000,
+        channel: { id: 'c_gen', guild },
+        author: { id: '1004674040067268658', username: 'naru3752', bot: false },
+        member: { id: '1004674040067268658', joinedAt: joined4YearsAgo.getTime(), roles: [] }
+      }, { now: new Date(now.getTime() + i * 1000) })
+    }
+
+    assert.equal(milestoneRes.checked, true)
+    assert.equal(milestoneRes.alerted, false)
+    assert.equal(requests.length, 0, 'established active member must NOT trigger AI against another active member')
+    assert.equal(executed.length, 0)
+    assert.ok(
+      !(milestoneRes.candidates || []).some(c => c.candidateProfile?.userID === '1085064579165466654'),
+      'active peer must be excluded from offendersOnly sleeper scan'
+    )
+  })
+
+  test('server-common IDF filter, stopwords, hidden weak anchors, active-vs-active handover suppression, and low-GI penalty curb false positives', () => {
+    const guild = createGuild({ id: 'g_idf', name: 'のばまんゲームズ非公式鯖' })
+    makeBotWithLogs(guild) // sets global.bot.user.id = 'BOT'
+    const baseMs = new Date('2026-11-01T12:00:00Z').getTime()
+
+    const impostorMessages = Array.from({ length: 6 }, (_, i) => [
+      { content: `のばまんの最新配信で <:noba:111> <@308674858781245440> が面白すぎた${i}`, ts: new Date(baseMs + i * 60000), channelID: 'c1' },
+      { content: `ビブラートの機能と記憶の可能性について語ろうぜ${i}`, ts: new Date(baseMs + i * 60000 + 30000), channelID: 'c1' },
+      { content: `今日のゲーム募集に参加して無料サイトでプレイしよう${i}`, ts: new Date(baseMs + i * 60000 + 60000), channelID: 'c1' },
+      { content: `ちなみに昨日のアーカイブ見た？すごく良かったよ${i}`, ts: new Date(baseMs + i * 60000 + 90000), channelID: 'c1' }
+    ])
+
+    // Two ordinary active members whose 5-message windows happen not to overlap in time
+    const suspectMessages = [
+      { content: 'のばまんの新作見たよ <:noba:111> <@308674858781245440> <@BOT>', ts: new Date(baseMs + 10 * 86400 * 1000), channelID: 'c1' },
+      { content: '機能と記憶と可能性の話、たしかに面白いですね。', ts: new Date(baseMs + 10 * 86400 * 1000 + 60000), channelID: 'c1' },
+      { content: '募集してる無料サイトでプレイするやつ興味ある！', ts: new Date(baseMs + 10 * 86400 * 1000 + 120000), channelID: 'c1' },
+      { content: 'ビブラート聴くの久しぶりだなぁ', ts: new Date(baseMs + 10 * 86400 * 1000 + 180000), channelID: 'c1' },
+      { content: '明日もまたゆっくり見ようと思います', ts: new Date(baseMs + 10 * 86400 * 1000 + 240000), channelID: 'c1' }
+    ]
+    const candidateMessages = [
+      { content: 'のばまんの配信最高だった <:noba:111> <@308674858781245440> <@BOT>', ts: new Date(baseMs + 1 * 86400 * 1000), channelID: 'c1' },
+      { content: '機能や記憶や可能性って考え出すと深いよね', ts: new Date(baseMs + 1 * 86400 * 1000 + 60000), channelID: 'c1' },
+      { content: '無料サイトでプレイできる募集なら興味あります', ts: new Date(baseMs + 1 * 86400 * 1000 + 120000), channelID: 'c1' },
+      { content: 'ビブラートの練習してる人すごい', ts: new Date(baseMs + 1 * 86400 * 1000 + 180000), channelID: 'c1' },
+      { content: '来週の予定をそろそろ決めないとなあ', ts: new Date(baseMs + 1 * 86400 * 1000 + 240000), channelID: 'c1' }
+    ]
+
+    const res = altDetector.scorePair({
+      suspectProfile: { userID: '849333816229363722', username: 'yorunoti', globalName: '夜のち', status: 'active' },
+      candidateProfile: { userID: '1160911143401959424', username: 'yahhi3110', globalName: '- やっひー -', status: 'active' },
+      suspectMessages,
+      candidateMessages,
+      impostorMessages,
+      now: new Date(baseMs + 15 * 86400 * 1000)
+    })
+
+    for (const bannedWord of ['のばまん', '機能', '記憶', '可能性', '募集', '興味', '無料', 'サイト', 'プレイ', 'ビブラート']) {
+      assert.ok(!res.metrics.sharedTokens.includes(bannedWord), `common/server token "${bannedWord}" must be filtered out`)
+    }
+    assert.ok(!res.metrics.sharedMentionTargets.includes('BOT'), 'bot ID must be excluded from mention targets')
+    assert.ok(!res.metrics.sharedMentionTargets.includes('308674858781245440'), 'server-common mention target must be IDF-filtered')
+    assert.ok(!res.metrics.sharedEmojis.includes('<:noba:111>'), 'server-common custom emoji must be IDF-filtered')
+    assert.equal(res.metrics.handoverGapMs, null, 'active vs active must NOT compute activity handover bonus')
+    assert.ok(!res.signals.some(s => s.includes('入れ替わっている') || s.includes('活動時期の重なりがない')))
+
+    // formatHeuristicBlock must hide weak anchors (<3 tokens, <2 emojis, <2 mentions)
+    const formatted = altDetector.formatHeuristicBlock({
+      score: 40,
+      signals: [],
+      counterSignals: [],
+      metrics: {
+        sharedTokens: ['ビブラート'],
+        sharedEmojis: ['🔥'],
+        sharedMentionTargets: ['308674858781245440'],
+        sharedUrlDomains: []
+      }
+    })
+    assert.ok(!formatted.includes('共通固有語彙'), 'single shared token must not be fed to AI as distinctive vocabulary')
+    assert.ok(!formatted.includes('共通絵文字'), 'single shared emoji must not be fed to AI')
+    assert.ok(!formatted.includes('共通メンション対象ID'), 'single shared mention ID must not be fed to AI')
+  })
+
+  test('analyzeWithGemini uses summary model + medium thinking + guildName, and calibrateAiResult + shouldAlertFromResult block low-GI hallucinations', async () => {
+    configureGateway()
+    process.env.GEMINI_DECISION_API = 'false'
+    process.env.GEMINI_MODEL = 'gemini-3-flash-preview'
+    const guild = createGuild({ id: 'g_noba' })
+    guild.name = 'のばまんゲームズ非公式鯖'
+    makeBotWithLogs(guild)
+
+    // Simulate the Alert #3 hallucination: LLM outputs likely_alt 80% despite GI = 0% across 14 peers
+    const requests = installGemini([[{
+      text: JSON.stringify({
+        verdict: 'likely_alt',
+        confidence: 80,
+        summary: 'Bの発言にyahhi3110が含まれており同一人物の可能性があります。',
+        matching_evidence: ['yahhi3110という文字列が一致'],
+        counter_evidence: []
+      })
+    }]])
+
+    const suspectProfile = { userID: '849333816229363722', username: 'yorunoti', globalName: '夜のち', status: 'active' }
+    const candidateProfile = { userID: '1160911143401959424', username: 'yahhi3110', globalName: '- やっひー -', status: 'active' }
+    const heuristic = {
+      score: 60,
+      signals: ['文体・表記クセが類似'],
+      counterSignals: ['General Impostors 統計検定の勝率が極めて低い（0%／14人比較）'],
+      metrics: {
+        avatarHashMatch: false,
+        nameSimilarity: 0.08,
+        impostorsScore: 0,
+        impostorsCount: 14,
+        simultaneousMinutes: 0,
+        crossAccountDeleteReposts: 0
+      }
+    }
+
+    const ai = await altDetector.analyzeWithGemini({
+      guildID: 'g_noba',
+      suspectProfile,
+      candidateProfile,
+      suspectMessages: [{ content: '昨日面白かったね', ts: new Date(), channelID: 'c1' }],
+      candidateMessages: [{ content: 'yahhi3110のツール使ってるよ', ts: new Date(), channelID: 'c1' }],
+      heuristic,
+      fetchAvatars: false
+    })
+
+    // 1. Verified Stage-2b upgraded to summary model + medium thinking + guildName + anti-self-match rules
+    assert.equal(requests.length, 1)
+    assert.match(requests[0].url, /models\/gemini-3-flash-preview:generateContent/)
+    assert.equal(requests[0].body.generationConfig.thinkingConfig?.thinkingLevel, 'medium')
+    const promptText = requests[0].body.contents[0].parts[0].text
+    assert.ok(promptText.includes('サーバー名: のばまんゲームズ非公式鯖'))
+    assert.ok(promptText.includes('自己一致（A⇄A、B⇄B）'))
+
+    // 2. Post-AI Guardrail A capped the hallucinated likely_alt 80% down to possible_alt <= 55%
+    assert.equal(ai.verdict, 'possible_alt')
+    assert.ok(ai.confidence <= 55, `expected <= 55, got ${ai.confidence}`)
+    assert.ok(ai.counterEvidence.some(c => c.includes('General Impostors')))
+
+    // 3. shouldAlertFromResult suppresses both calibrated Alert #3 and weak Alert #1 (active vs active 65%)
+    assert.equal(altDetector.shouldAlertFromResult({ ai, heuristic, candidateProfile, suspectProfile }), false)
+    assert.equal(
+      altDetector.shouldAlertFromResult({
+        ai: { verdict: 'possible_alt', confidence: 65 },
+        heuristic: { score: 72, metrics: {} },
+        candidateProfile,
+        suspectProfile
+      }),
+      false,
+      'non-offender possible_alt at 65% must not auto-alert'
+    )
+
+    // 4. buildAlertEmbed omits Wick /quarantine command for non-offender pairs below 85%
+    const weakEmbed = altDetector.buildAlertEmbed({
+      suspectProfile,
+      candidateProfile,
+      heuristic,
+      ai: { verdict: 'likely_alt', confidence: 80, summary: 'test', matchingEvidence: [], counterEvidence: [] }
+    })
+    assert.equal(weakEmbed.fields.some(f => f.name.includes('Wick')), false)
+
+    // 5. Hard non-style anchor (e.g. exact custom avatar hash match) bypasses Guardrail A suppression
+    const hardAnchorRes = altDetector.calibrateAiResult(
+      { verdict: 'likely_alt', confidence: 88, summary: 'ok', matchingEvidence: ['avatar'], counterEvidence: [] },
+      {
+        heuristic: { metrics: { avatarHashMatch: true, impostorsScore: 0, impostorsCount: 14 } },
+        suspectProfile,
+        candidateProfile
+      }
+    )
+    assert.equal(hardAnchorRes.verdict, 'likely_alt')
+    assert.equal(hardAnchorRes.confidence, 88)
+
+    // 6. Guardrail B (simultaneous >= 3) & Guardrail C (Decisions API unlikely divergence) cap confidence
+    const simRes = altDetector.calibrateAiResult(
+      { verdict: 'likely_alt', confidence: 84, summary: 'ok', matchingEvidence: [], counterEvidence: [] },
+      { heuristic: { metrics: { simultaneousMinutes: 4 } }, suspectProfile, candidateProfile }
+    )
+    assert.equal(simRes.verdict, 'possible_alt')
+    assert.ok(simRes.confidence <= 55)
+
+    const divRes = altDetector.calibrateAiResult(
+      { verdict: 'likely_alt', confidence: 82, summary: 'ok', matchingEvidence: [], counterEvidence: [] },
+      {
+        heuristic: { metrics: {} },
+        suspectProfile,
+        candidateProfile,
+        screen: { verdict: 'unlikely', samePersonProb: 0.12, confidence: 12 }
+      }
+    )
+    assert.equal(divRes.verdict, 'unlikely')
+    assert.equal(divRes.confidence, 47)
   })
 })
