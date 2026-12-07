@@ -124,6 +124,23 @@ describe('get_recent_messages', () => {
   test('refuses a channel the requester cannot read', async () => {
     assert.match((await tools().call('get_recent_messages', { channel_id: '202' })).error, /依頼者がこのチャンネル/)
   })
+
+  test('annotates message IDs only for the bot\'s own non-reply messages', async () => {
+    installBot({
+      guilds: [guild],
+      messages: {
+        '201/501': { id: '501', content: '通常のお知らせ', author: { id: 'BOT', username: 'bot' } },
+        '201/502': { id: '502', content: 'AI返信', author: { id: 'BOT', username: 'bot' }, messageReference: { messageID: '401' } },
+        '201/503': { id: '503', content: 'Webhook投稿', author: { id: 'BOT', username: 'bot' }, webhookID: 'WH1' },
+        '201/504': { id: '504', content: 'メンバー発言', author: { id: '2', username: 'alice' } }
+      }
+    })
+    const res = await tools().call('get_recent_messages', { channel_id: '201', limit: 10 })
+    assert.match(res.result, /メッセージID: 501（BOT 自身の通常メッセージ）/)
+    assert.doesNotMatch(res.result, /メッセージID: 502/)
+    assert.doesNotMatch(res.result, /メッセージID: 503/)
+    assert.doesNotMatch(res.result, /メッセージID: 504/)
+  })
 })
 
 describe('list_channels', () => {

@@ -226,4 +226,24 @@ async function findPostCreator (guildID, path, kind = 'forum') {
   }
 }
 
-module.exports = { STATUSES, startMentionLog, updateMentionLog, saveMentionLog, getMentionLogs, getEvents, getAiCalls, getThread, findPostCreator }
+// Whether `messageID` is one of the bot's mention/AI replies (the initial reply or a split follow-up).
+async function isReplyMessage (guildID, messageID) {
+  if (!guildID || !messageID) return false
+  try {
+    const { rows } = await pool.query(
+      `SELECT 1 FROM mention_logs l
+       WHERE l.guild_id = $1 AND (
+         l.reply_message_id = $2
+         OR EXISTS (SELECT 1 FROM mention_log_follow_ups f WHERE f.mention_log_id = l.id AND f.message_id = $2)
+       )
+       LIMIT 1`,
+      [guildID, messageID]
+    )
+    return rows.length > 0
+  } catch (e) {
+    global.logger?.warn?.('Failed to check whether message is a mention reply', e)
+    return false
+  }
+}
+
+module.exports = { STATUSES, startMentionLog, updateMentionLog, saveMentionLog, getMentionLogs, getEvents, getAiCalls, getThread, findPostCreator, isReplyMessage }

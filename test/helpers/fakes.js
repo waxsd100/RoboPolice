@@ -961,6 +961,13 @@ function installMentionLogStore (logs = []) {
     const hit = logs.find(r => r.guild_id === guildID && r.kind === kind && String(r.response || '').includes(needle))
     return hit?.user_id || null
   }
+  store.isReplyMessage = async (guildID, messageID) => {
+    if (!guildID || !messageID) return false
+    return logs.some(r => r.guild_id === guildID && (
+      r.reply_message_id === messageID ||
+      (Array.isArray(r.follow_up_message_ids) && r.follow_up_message_ids.includes(messageID))
+    ))
+  }
   return logs
 }
 installMentionLogStore()

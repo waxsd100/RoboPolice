@@ -41,7 +41,9 @@ const SUBMIT_CHANNEL_POST_DECLARATION = prompts.tool('submit_channel_message_dra
     properties: {
       found: { type: 'BOOLEAN' },
       reason: { type: 'STRING' },
+      action: { type: 'STRING', enum: ['create', 'edit', 'delete'] },
       channel_id: { type: 'STRING' },
+      message_id: { type: 'STRING' },
       content: { type: 'STRING' },
       image_urls: { type: 'ARRAY', items: { type: 'STRING' } },
       image_instruction: IMAGE_INSTRUCTION_PROPERTY
@@ -63,15 +65,36 @@ function canWrite (channel, memberOrId) {
 }
 
 // The model is not trusted to get Discord's constraints right, so every field is checked here.
-// keepChannel: the channel of a message being edited, which a message cannot leave.
-function toChannelPost (draft, guild, member, { keepChannel = null } = {}) {
+// keepChannel / keepMessageId: the channel & message ID of a message already targeted for editing
+// (which a message cannot leave).
+function toChannelPost (draft, guild, member, { keepChannel = null, keepMessageId = null } = {}) {
   if (!draft.found) return { error: draft.reason || '書き込む内容を決められませんでした。' }
   if (!canPostAsBot(member, guild)) return { error: NO_POST_PERMISSION }
+  const action = keepMessageId
+    ? (draft.action === 'delete' ? 'delete' : 'edit')
+    : (['create', 'edit', 'delete'].includes(draft.action) ? draft.action : 'create')
   const channelID = keepChannel || String(draft.channel_id || '').replace(/[<#>]/g, '').trim()
   const channel = channelID && guild.channels.get(channelID)
   if (!channel || !POSTABLE_TYPES.includes(channel.type)) return { error: '書き込み先のテキストチャンネルが見つかりませんでした。' }
   const memberId = typeof member === 'string' ? member : (member?.id || member?.user?.id)
   if (!isCreator(memberId) && !canWrite(channel, member)) return { error: `依頼者が <#${channel.id}> に書き込む権限を持っていません。` }
+
+  const rawMessageId = keepMessageId || String(draft.message_id || '').trim()
+  const messageID = /^\d+$/.test(rawMessageId) ? rawMessageId : null
+  if ((action === 'edit' || action === 'delete') && !messageID) {
+    return { error: '編集・削除するメッセージの ID を特定できませんでした。対象のメッセージに返信するか、メッセージリンクを添えて依頼してください。' }
+  }
+
+  if (action === 'delete') {
+    if (!safePermissionsOf(channel, global.bot.user.id)?.has('viewChannel')) {
+      return { error: `BOTが <#${channel.id}> を閲覧する権限を持っていません。` }
+    }
+    return {
+      action: 'delete',
+      target: { kind: 'message', action: 'delete', channelID: channel.id, id: messageID }
+    }
+  }
+
   if (!canWrite(channel, global.bot.user.id)) return { error: `BOTが <#${channel.id}> に書き込む権限を持っていません。` }
 
   const content = withoutCharCount(String(draft.content || '').trim())
@@ -80,6 +103,7 @@ function toChannelPost (draft, guild, member, { keepChannel = null } = {}) {
   const botCanAttach = Boolean(safePermissionsOf(channel, global.bot.user.id)?.has('attachFiles'))
 
   return {
+    ...(action === 'edit' ? { action: 'edit', target: { kind: 'message', action: 'edit', channelID: channel.id, id: messageID } } : {}),
     message: {
       channelID: channel.id,
       content: content.slice(0, MAX_CONTENT),

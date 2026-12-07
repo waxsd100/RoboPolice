@@ -429,6 +429,176 @@ describe('mention → event / forum post (integration)', () => {
         delete MESSAGES['201/610']
       }
     })
+
+    test('replying directly to a standalone bot non-AI-reply message edits it in place', async () => {
+      MESSAGES['208/612'] = { id: '612', content: '明日はメンテナンスがあります。', author: { id: 'BOT', username: 'bot' } }
+      try {
+        const { channel, replies } = createChannel()
+        const requests = installGemini([[call('submit_channel_message_draft', { found: true, channel_id: '208', content: '明日は10時からメンテナンスがあります。' })]])
+        const done = mentionEvent.handle(mention(channel, '<@BOT> 10時からって修正して', {
+          member: MODERATOR(),
+          messageReference: { messageID: '612', channelID: '208' }
+        }))
+        const [reply] = replies
+        await waitForButtons(reply, '更新する')
+        assert.equal(requests.length, 1)
+        await press(reply, '更新する')
+        await done
+        const patch = discord.find(c => c.method === 'PATCH')
+        assert.equal(patch.url, '/channels/208/messages/612')
+        assert.deepEqual(patch.body, { content: '明日は10時からメンテナンスがあります。', allowed_mentions: { parse: [] } })
+      } finally {
+        delete MESSAGES['208/612']
+      }
+    })
+
+    test('replying directly to a standalone bot message or confirmation with delete request deletes it after confirmation (0 Gemini calls)', async () => {
+      MESSAGES['208/612'] = { id: '612', content: 'テスト投稿です', author: { id: 'BOT', username: 'bot' } }
+      MESSAGES['201/610'] = { id: '610', content: `<#208> に書き込みました: https://discord.com/channels/100/208/612\n${EDIT_HINT}`, author: { id: 'BOT', username: 'bot' }, messageReference: { messageID: '499' } }
+      try {
+        const { channel, replies } = createChannel()
+        const requests = installGemini([])
+        // Cancel first
+        const cancelFlow = mentionEvent.handle(mention(channel, '<@BOT> これ削除して', {
+          member: MODERATOR(),
+          messageReference: { messageID: '612', channelID: '208' }
+        }))
+        await waitForButtons(replies[0], '削除する')
+        assert.equal(replies[0].state.embeds[0].title, 'チャットの削除確認')
+        assert.equal(replies[0].state.embeds[0].description, 'テスト投稿です')
+        await press(replies[0], 'キャンセル')
+        await cancelFlow
+        assert.equal(replies[0].state.content, '削除をキャンセルしました。')
+        assert.equal(discord.filter(c => c.method === 'DELETE').length, 0)
+
+        // Confirm delete via confirmation message reply
+        const deleteFlow = mentionEvent.handle(mention(channel, '<@BOT> 消して', {
+          member: MODERATOR(),
+          messageReference: { messageID: '610', channelID: '201' }
+        }))
+        await waitForButtons(replies[1], '削除する')
+        await press(replies[1], '削除する')
+        await deleteFlow
+        const del = discord.find(c => c.method === 'DELETE')
+        assert.equal(del.url, '/channels/208/messages/612')
+        assert.deepEqual(del.body, { reason: `Requested by user${REQUESTER} (${REQUESTER})` })
+        assert.equal(replies[1].state.content, '<#208> のメッセージを削除しました。')
+        assert.equal(requests.length, 0)
+      } finally {
+        delete MESSAGES['208/612']
+        delete MESSAGES['201/610']
+      }
+    })
+
+    test('a Discord message link edits or deletes a bot-own non-AI-reply message, and refuses AI replies, other users, and webhooks', async () => {
+      MESSAGES['208/612'] = { id: '612', content: 'リンク指定テスト', author: { id: 'BOT', username: 'bot' } }
+      MESSAGES['208/701'] = { id: '701', content: 'AI の返信です', author: { id: 'BOT', username: 'bot' }, messageReference: { messageID: '500' } }
+      MESSAGES['208/801'] = { id: '801', content: '別ユーザーの発言', author: { id: '3', username: 'alice' } }
+      MESSAGES['208/802'] = { id: '802', content: 'Webhook ログ', author: { id: 'BOT', username: 'bot' }, webhookID: 'WH1' }
+      try {
+        const { channel, replies } = createChannel()
+        const requests = installGemini([])
+
+        // Refuses AI reply link
+        await mentionEvent.handle(mention(channel, '<@BOT> https://discord.com/channels/100/208/701 を削除して', { member: MODERATOR() }))
+        assert.match(replies[0].state.content, /AI の返信メッセージは編集・削除の対象外/)
+
+        // Refuses another user's message link
+        await mentionEvent.handle(mention(channel, '<@BOT> https://discord.com/channels/100/208/801 を削除して', { member: MODERATOR() }))
+        assert.match(replies[1].state.content, /BOT 自身のチャットメッセージ以外は編集・削除できません/)
+
+        // Refuses webhook message link
+        await mentionEvent.handle(mention(channel, '<@BOT> https://discord.com/channels/100/208/802 編集して', { member: MODERATOR() }))
+        assert.match(replies[2].state.content, /BOT 自身のチャットメッセージ以外は編集・削除できません/)
+
+        // Refuses non-moderator on valid bot message link
+        await mentionEvent.handle(mention(channel, '<@BOT> https://discord.com/channels/100/208/612 削除して'))
+        assert.match(replies[3].state.content, /モデレーター以上/)
+
+        assert.equal(requests.length, 0)
+        assert.equal(discord.filter(c => c.method === 'DELETE' || c.method === 'PATCH').length, 0)
+
+        // Allows moderator deleting valid bot message via link
+        const done = mentionEvent.handle(mention(channel, '<@BOT> https://discord.com/channels/100/208/612 削除して', { member: MODERATOR() }))
+        await waitForButtons(replies[4], '削除する')
+        await press(replies[4], '削除する')
+        await done
+        assert.equal(discord.find(c => c.method === 'DELETE')?.url, '/channels/208/messages/612')
+      } finally {
+        delete MESSAGES['208/612']
+        delete MESSAGES['208/701']
+        delete MESSAGES['208/801']
+        delete MESSAGES['208/802']
+      }
+    })
+
+    test('model-submitted edit/delete actions validate bot-own non-AI-reply ownership strictly', async () => {
+      MESSAGES['208/612'] = { id: '612', content: '元の告知文', author: { id: 'BOT', username: 'bot' } }
+      MESSAGES['208/701'] = { id: '701', content: 'AI の返信です', author: { id: 'BOT', username: 'bot' }, messageReference: { messageID: '500' } }
+      MESSAGES['208/801'] = { id: '801', content: '他人の発言', author: { id: '3', username: 'alice' } }
+      try {
+        const { channel, replies } = createChannel()
+
+        // Model tries to delete an AI reply -> strictly blocked by postedEdit.load
+        installGemini([[call('submit_channel_message_draft', { found: true, action: 'delete', channel_id: '208', message_id: '701' })]])
+        await mentionEvent.handle(mention(channel, '<@BOT> さっきの返信を片付けて', { member: MODERATOR() }))
+        assert.match(replies[0].state.content, /AI の返信メッセージは編集・削除の対象外/)
+
+        // Model tries to edit another user's message -> strictly blocked by postedEdit.load
+        installGemini([[call('submit_channel_message_draft', { found: true, action: 'edit', channel_id: '208', message_id: '801', content: '改ざん' })]])
+        await mentionEvent.handle(mention(channel, '<@BOT> あの人の発言を書き換えて', { member: MODERATOR() }))
+        assert.match(replies[1].state.content, /BOT 自身のチャットメッセージ以外は編集・削除できません/)
+        assert.equal(discord.filter(c => c.method === 'DELETE' || c.method === 'PATCH').length, 0)
+
+        // Model edits a genuine bot-own non-AI-reply message -> preview + PATCH on confirm
+        installGemini([[call('submit_channel_message_draft', { found: true, action: 'edit', channel_id: '208', message_id: '612', content: '新しい告知文' })]])
+        const editDone = mentionEvent.handle(mention(channel, '<@BOT> お知らせの告知文を新しくしておいて', { member: MODERATOR() }))
+        await waitForButtons(replies[2], '更新する')
+        await press(replies[2], '更新する')
+        await editDone
+        assert.equal(discord.find(c => c.method === 'PATCH')?.url, '/channels/208/messages/612')
+
+        // Model deletes a genuine bot-own non-AI-reply message -> confirmation + DELETE on confirm
+        installGemini([[call('submit_channel_message_draft', { found: true, action: 'delete', channel_id: '208', message_id: '612' })]])
+        const delDone = mentionEvent.handle(mention(channel, '<@BOT> お知らせの告知文もう不要なので撤去して', { member: MODERATOR() }))
+        await waitForButtons(replies[3], '削除する')
+        await press(replies[3], '削除する')
+        await delDone
+        assert.equal(discord.find(c => c.method === 'DELETE')?.url, '/channels/208/messages/612')
+      } finally {
+        delete MESSAGES['208/612']
+        delete MESSAGES['208/701']
+        delete MESSAGES['208/801']
+      }
+    })
+
+    test('normal questions on a standalone bot announcement and replies to AI replies continue as normal chat', async () => {
+      MESSAGES['208/612'] = { id: '612', content: '今夜21時から配信します！', author: { id: 'BOT', username: 'bot' } }
+      MESSAGES['201/701'] = { id: '701', content: 'AI の通常の返事だよ', author: { id: 'BOT', username: 'bot' }, messageReference: { messageID: '499' } }
+      try {
+        const { channel, replies } = createChannel()
+        installGemini([
+          [call('submit_chat_reply', { text: '今夜21時から配信だよ！' })],
+          [call('submit_chat_reply', { text: 'AIの返信自体は削除できないんだ。' })]
+        ])
+        // Non-moderator asking a question about a bot announcement -> normal chat, NOT permission error
+        await mentionEvent.handle(mention(channel, '<@BOT> これ何時から？', {
+          messageReference: { messageID: '612', channelID: '208' }
+        }))
+        assert.match(replies[0].state.content, /今夜21時から配信だよ/)
+
+        // Moderator replying to an AI chat reply asking to delete it -> never deletes AI reply, continues as chat
+        await mentionEvent.handle(mention(channel, '<@BOT> これ削除して', {
+          member: MODERATOR(),
+          messageReference: { messageID: '701', channelID: '201' }
+        }))
+        assert.match(replies[1].state.content, /AIの返信自体は削除できない/)
+        assert.equal(discord.filter(c => c.method === 'DELETE' || c.method === 'PATCH').length, 0)
+      } finally {
+        delete MESSAGES['208/612']
+        delete MESSAGES['201/701']
+      }
+    })
   })
 
   test('内容を修正: a typed correction goes back to the model and a new preview replaces the old one', async () => {

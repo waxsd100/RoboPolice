@@ -399,6 +399,49 @@ function messagePreview ({ message, truncated }, sources, requester, cover, { co
   }
 }
 
+function deleteMessagePreview (target, requester) {
+  const rawBody = target.current?.content || target.embedSummary || '（本文なし・埋め込み/添付のみ）'
+  const description = rawBody.length > 1500 ? `${rawBody.slice(0, 1500)}\n…（省略）` : rawBody
+  return {
+    title: 'チャットの削除確認',
+    description,
+    color: EMBED_COLORS.RED,
+    fields: [
+      { name: '対象チャンネル', value: `<#${target.channelID}>`, inline: true },
+      { name: '対象メッセージ', value: target.link, inline: true },
+      ...(target.attachmentCount > 0 ? [{ name: '添付ファイル', value: `${target.attachmentCount} 件`, inline: true }] : [])
+    ],
+    footer: { text: `${requester.username} さんの依頼 ・ 削除してよければ「削除する」を押してください` }
+  }
+}
+
+async function confirmDeleteMessage (reply, message, guild, target, log) {
+  const buttons = [
+    { label: '削除する', style: DANGER, action: 'delete' },
+    { label: 'キャンセル', style: SECONDARY, action: 'cancel' }
+  ]
+  const picked = await choose(reply, message.author.id, {
+    content: '',
+    embeds: [deleteMessagePreview(target, message.author)],
+    allowedMentions: NO_MENTIONS
+  }, buttons, undefined, log)
+  if (!picked) {
+    const timeoutContent = '時間内に確認されなかったため、削除を取りやめました。'
+    await reply.edit({ content: timeoutContent, embeds: [], components: [], allowedMentions: NO_MENTIONS })
+    return { kind: 'cancelled', response: timeoutContent }
+  }
+  const { interaction } = picked
+  const action = buttons[picked.index].action
+  if (action === 'cancel') {
+    const cancelContent = '削除をキャンセルしました。'
+    await interaction.editOriginalMessage({ content: cancelContent, embeds: [], components: [] })
+    return { kind: 'cancelled', response: cancelContent }
+  }
+  const done = await postedEdit.remove(guild, target, message.member, message.author)
+  await interaction.editOriginalMessage({ content: done, embeds: [], components: [] })
+  return { kind: 'message', response: done }
+}
+
 // What each kind of draft looks like and how it is created once the requester confirms.
 const KINDS = {
   event: {
@@ -692,16 +735,26 @@ async function handle (message) {
         progress: text => reply.edit({ content: text, allowedMentions: NO_MENTIONS }).catch(() => {}),
         streamerPersona: streamerPersona !== false
       })
-      // Replying to something the bot made (or to the message saying it did) is a request to change it.
-      const editTarget = repliedTo
-        ? await postedEdit.findTarget(guild, message.messageReference.channelID || message.channel.id, repliedTo)
+      // Replying to something the bot made (or to a bot's own non-AI-reply message), or pasting
+      // a message link with an edit/delete request.
+      let editTarget = repliedTo
+        ? await postedEdit.findTarget(guild, message.messageReference.channelID || message.channel.id, repliedTo, { request, hasAttachment: attached.length > 0 })
         : null
+      if (!editTarget && request) {
+        editTarget = await postedEdit.findTargetFromRequest(guild, request, message.member)
+      }
+      if (editTarget?.kind === 'message' && editTarget.action === 'delete') {
+        if (!canPostAsBot(message.member, guild)) throw new StopDrafting(failure(NO_POST_PERMISSION))
+        const target = await postedEdit.load(guild, editTarget, message.member)
+        outcome = await confirmDeleteMessage(reply, message, guild, target, log)
+        return
+      }
       if (editTarget && !request && !attached.length) throw new StopDrafting('直したいこと（例: 開始を20時に、題名に日付を入れて）を書くか、差し替える画像を添付してメンションしてください。')
       // An image attached to the reply is what the image is to be replaced with.
       if (editTarget && !request) request = '画像を添付の画像に差し替えて'
       if (editTarget?.kind === 'event' && !canManageEvents(message.member, guild)) throw new StopDrafting(failure(NO_EVENT_PERMISSION))
       if (editTarget?.kind === 'message' && !canPostAsBot(message.member, guild)) throw new StopDrafting(failure(NO_POST_PERMISSION))
-      const edit = editTarget && await postedEdit.load(guild, editTarget, message.member)
+      let edit = editTarget && await postedEdit.load(guild, editTarget, message.member)
       // A mention sent as a reply ("@bot これをイベントにして") is about the replied-to message.
       // Following the replies back makes a reply to the bot's answer continue that conversation.
       referenced = repliedTo && !edit
@@ -852,6 +905,15 @@ async function handle (message) {
           await deliverNotice(reply, message, reference, errContent, guild.id)
           return
         }
+        if (result.kind === 'message' && result.action === 'delete') {
+          const target = edit?.kind === 'message' ? edit : await postedEdit.load(guild, result.target, message.member)
+          outcome = await confirmDeleteMessage(reply, message, guild, target, log)
+          return
+        }
+        if (result.kind === 'message' && result.action === 'edit' && !edit) {
+          edit = await postedEdit.load(guild, result.target, message.member)
+          if (result.conversation) result.conversation.edit = edit
+        }
         result = checkedDraft(result, guild)
 
         const kind = KINDS[result.kind]
@@ -929,7 +991,7 @@ async function handle (message) {
         }
         if (action === 'create') {
           const done = edit
-            ? await postedEdit.update(guild, edit, result, cover, message.author)
+            ? await postedEdit.update(guild, edit, result, cover, message.author, message.member)
             : await kind.create(result, guild, message.author, cover, message.member)
           outcome = { kind: result.kind, response: done }
           await interaction.editOriginalMessage({ content: done, components: [] })

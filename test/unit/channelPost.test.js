@@ -77,4 +77,19 @@ describe('toChannelPost', () => {
     assert.equal(toChannelPost({ found: false, reason: '書き込み先が分かりません' }, guild, mod).error, '書き込み先が分かりません')
     assert.equal(toChannelPost({ found: true, channel_id: '401', content: ' ' }, guild, mod).error, '書き込む本文を決められませんでした。')
   })
+
+  test('supports edit and delete actions with numeric message_id and validates permissions', () => {
+    const edited = toChannelPost({ found: true, action: 'edit', channel_id: '401', message_id: '611', content: '修正後の文章' }, guild, mod)
+    assert.equal(edited.action, 'edit')
+    assert.deepEqual(edited.target, { kind: 'message', action: 'edit', channelID: '401', id: '611' })
+    assert.equal(edited.message.content, '修正後の文章')
+
+    const deleted = toChannelPost({ found: true, action: 'delete', channel_id: '401', message_id: '611' }, guild, mod)
+    assert.equal(deleted.action, 'delete')
+    assert.deepEqual(deleted.target, { kind: 'message', action: 'delete', channelID: '401', id: '611' })
+    assert.equal(deleted.message, undefined)
+
+    assert.match(toChannelPost({ found: true, action: 'delete', channel_id: '401' }, guild, mod).error, /メッセージの ID を特定できませんでした/)
+    assert.equal(toChannelPost({ found: true, action: 'delete', channel_id: '401', message_id: '611' }, guild, createMember({ id: '1' })).error, NO_POST_PERMISSION)
+  })
 })
