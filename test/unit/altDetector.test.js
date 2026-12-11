@@ -1675,3 +1675,290 @@ describe('altDetector Stage 2 Gemini analysis, event hooks, and /altcheck comman
     assert.equal(divRes.confidence, 47)
   })
 })
+
+describe('altDetector Zenoh worker offload, avatar perceptual match & Rust parity', () => {
+  const http = require('http')
+  const fs = require('fs')
+  const path = require('path')
+  const { execFileSync } = require('child_process')
+  const zenoh = require('../../src/miscellaneous/zenoh')
+
+  let prevRest
+  let prevWorker
+
+  beforeEach(() => {
+    prevRest = process.env.ZENOH_REST_URL
+    prevWorker = process.env.ZENOH_WORKER_ENABLED
+    delete process.env.ZENOH_REST_URL
+    delete process.env.ZENOH_WORKER_ENABLED
+    zenoh.resetRuntimeState()
+  })
+
+  afterEach(() => {
+    zenoh.resetRuntimeState()
+    if (prevRest === undefined) delete process.env.ZENOH_REST_URL
+    else process.env.ZENOH_REST_URL = prevRest
+    if (prevWorker === undefined) delete process.env.ZENOH_WORKER_ENABLED
+    else process.env.ZENOH_WORKER_ENABLED = prevWorker
+  })
+
+  test('scorePairsWithWorker uses Rust worker when healthy and seamlessly falls back to JS on error', async () => {
+    let forceError = false
+    const server = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', () => {
+        if (forceError) {
+          res.writeHead(500)
+          res.end('fail')
+          return
+        }
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify([{
+          key: 'robopolice/worker/alt/score-batch',
+          encoding: 'application/json',
+          value: {
+            elapsedMs: 2,
+            results: parsed.items.map(it => ({
+              id: it.id,
+              score: 77,
+              signals: ['rust-worker-offload'],
+              counterSignals: [],
+              metrics: { crossGuild: false }
+            }))
+          }
+        }]))
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const baseUrl = `http://127.0.0.1:${server.address().port}`
+    try {
+      process.env.ZENOH_REST_URL = baseUrl
+      process.env.ZENOH_WORKER_ENABLED = 'true'
+      const pairReq = {
+        id: 'cand1',
+        suspectProfile: { userID: '2', username: 'alice', status: 'active' },
+        candidateProfile: { userID: '1', username: 'bob', status: 'active' },
+        suspectMessages: [],
+        candidateMessages: []
+      }
+      const offloaded = await altDetector.scorePairsWithWorker([pairReq], { now: new Date('2026-12-01T00:00:00Z') })
+      assert.equal(offloaded[0].score, 77)
+      assert.deepEqual(offloaded[0].signals, ['rust-worker-offload'])
+
+      forceError = true
+      const fallback = await altDetector.scorePairsWithWorker([pairReq], { now: new Date('2026-12-01T00:00:00Z') })
+      assert.equal(fallback[0].score, 0)
+    } finally {
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+
+  test('applyAvatarPerceptualSignal & enrichAvatarsWithWorker apply score boost and cross-guild gate', async () => {
+    const server = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify([{
+          key: 'robopolice/worker/avatar/similarity',
+          encoding: 'application/json',
+          value: {
+            results: [{ id: '111', similarity: 0.95, dhashSimilarity: 0.94, phashSimilarity: 0.96 }]
+          }
+        }]))
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    process.env.ZENOH_REST_URL = `http://127.0.0.1:${server.address().port}`
+    try {
+      const suspectProfile = {
+        userID: '222',
+        guildID: '200',
+        avatarHash: 'h_new',
+        avatarURL: 'https://cdn.discordapp.com/avatars/222/h_new.png'
+      }
+      const candidateProfile = {
+        userID: '111',
+        guildID: '999',
+        guildName: 'OriginGuild',
+        crossGuild: true,
+        avatarHash: 'h_old',
+        avatarURL: 'https://cdn.discordapp.com/avatars/111/h_old.png'
+      }
+      const items = [{
+        candidateProfile,
+        heuristic: { score: 15, signals: [], counterSignals: [], metrics: { crossGuild: true, avatarHashMatch: false } }
+      }]
+
+      const map = await altDetector.enrichAvatarsWithWorker(suspectProfile, items)
+      assert.equal(map.get('111').similarity, 0.95)
+      assert.equal(items[0].heuristic.score, 37)
+      assert.equal(items[0].heuristic.metrics.avatarPerceptualSimilarity, 0.95)
+      assert.ok(items[0].heuristic.signals.some(s => s.includes('知覚ハッシュ類似度 95%')))
+      assert.ok(items[0].heuristic.signals.some(s => s.includes('OriginGuild')))
+
+      // Exact hash match must never double-apply perceptual bonus
+      const exactH = { score: 35, signals: [], metrics: { avatarHashMatch: true } }
+      altDetector.applyAvatarPerceptualSignal(exactH, { similarity: 0.99 })
+      assert.equal(exactH.score, 35)
+    } finally {
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+
+  const parityBin = path.resolve(__dirname, '../../worker/target/debug/parity_cli')
+  test('Rust scoring engine maintains close parity with JS scorePair across diverse pairs', {
+    skip: fs.existsSync(parityBin) ? false : 'Rust parity_cli binary not built'
+  }, () => {
+    const now = new Date('2026-12-01T12:00:00Z')
+    const impostors = [
+      [
+        { content: 'Today I played minecraft with friends in english.', ts: new Date('2026-11-10T01:00:00Z'), channelID: 'c9' },
+        { content: 'Hopefully the server update finishes smoothly soon!', ts: new Date('2026-11-10T02:00:00Z'), channelID: 'c9' },
+        { content: 'Anyone online for ranked matches right now?', ts: new Date('2026-11-10T03:00:00Z'), channelID: 'c9' }
+      ],
+      [
+        { content: 'メンテナンスは22時に完了する予定ですのでお待ちください。', ts: new Date('2026-11-11T04:00:00Z'), channelID: 'c9' },
+        { content: '公式アナウンスの内容を必ず事前にお読みくださいませ。', ts: new Date('2026-11-11T05:00:00Z'), channelID: 'c9' },
+        { content: '不具合報告は専用フォーラムへ送信をお願いします。', ts: new Date('2026-11-11T06:00:00Z'), channelID: 'c9' }
+      ],
+      [
+        { content: '昨日のイベント限定ガチャ結果どうだったか教えてください！', ts: new Date('2026-11-12T07:00:00Z'), channelID: 'c9' },
+        { content: '新しいキャラの性能解説動画が公開されましたね！', ts: new Date('2026-11-12T08:00:00Z'), channelID: 'c9' },
+        { content: '周回編成のおすすめキャラクターを紹介しています。', ts: new Date('2026-11-12T09:00:00Z'), channelID: 'c9' }
+      ]
+    ]
+
+    const cases = [
+      {
+        id: 'same_guild_japanese_alt',
+        suspectProfile: {
+          guildID: '100',
+          userID: '202',
+          username: 'troll_sub2',
+          globalName: 'たろうサブ',
+          inviteCode: 'INV99',
+          status: 'active',
+          accountCreatedAt: new Date('2026-12-01T10:15:00Z'),
+          joinedAt: new Date('2026-12-01T10:25:00Z')
+        },
+        candidateProfile: {
+          guildID: '100',
+          userID: '201',
+          username: 'troll_main',
+          globalName: 'たろう本垢',
+          inviteCode: 'INV99',
+          status: 'banned',
+          statusAt: new Date('2026-12-01T10:00:00Z')
+        },
+        suspectMessages: [
+          { authorID: '202', channelID: 'c1', content: 'なんだよそれ、マジで意味がわからないんですけどね〜！ https://x.com/foo/status/1', ts: new Date('2026-12-01T10:30:00Z') },
+          { authorID: '202', channelID: 'c1', content: 'というか普通に考えてそれはおかしいと思うんですよね〜w', ts: new Date('2026-12-01T10:30:10Z') },
+          { authorID: '202', channelID: 'c1', content: 'まあ一応確認しておくけど、それでいいんですかね〜？', ts: new Date('2026-12-01T10:31:00Z') },
+          { authorID: '202', channelID: 'c1', content: '個人的にそれはありえないと思うんだよね〜www', ts: new Date('2026-12-01T10:32:00Z') },
+          { authorID: '202', channelID: 'c1', content: 'やっぱ運営の対応がダメなんだわ〜www', ts: new Date('2026-12-01T10:33:00Z') }
+        ],
+        candidateMessages: [
+          { authorID: '201', channelID: 'c1', content: 'なんだよこれ、マジで意味がわからないんですけどね〜！ https://x.com/foo/status/9', ts: new Date('2026-11-30T10:30:00Z') },
+          { authorID: '201', channelID: 'c1', content: 'というか普通に考えてこれもおかしな話なんですよね〜w', ts: new Date('2026-11-30T10:30:10Z') },
+          { authorID: '201', channelID: 'c1', content: 'まあ一応確認したけど、それで大丈夫なんですかね〜？', ts: new Date('2026-11-30T10:31:00Z') },
+          { authorID: '201', channelID: 'c1', content: '個人的にこれはありえないと感じるんだよね〜www', ts: new Date('2026-11-30T10:32:00Z') },
+          { authorID: '201', channelID: 'c1', content: 'やっぱ管理のやり方がダメなんだわ〜www', ts: new Date('2026-11-30T10:33:00Z') }
+        ],
+        suspectCentroid: [0.8, 0.2, 0.1],
+        candidateCentroid: [0.79, 0.22, 0.1],
+        impostorMessages: impostors
+      },
+      {
+        id: 'cross_guild_gated',
+        suspectProfile: {
+          guildID: '300',
+          userID: '302',
+          username: 'newcomer_xyz',
+          status: 'active',
+          accountCreatedAt: new Date('2026-12-01T10:15:00Z'),
+          joinedAt: new Date('2026-12-01T10:25:00Z')
+        },
+        candidateProfile: {
+          guildID: '999',
+          guildName: 'RemoteGuild',
+          crossGuild: true,
+          userID: '301',
+          username: 'unrelated_offender',
+          status: 'banned',
+          statusAt: new Date('2026-12-01T10:00:00Z')
+        },
+        suspectMessages: [],
+        candidateMessages: []
+      },
+      {
+        id: 'simultaneous_chat_pair',
+        suspectProfile: { guildID: '100', userID: '401', username: 'alice_jp', status: 'active' },
+        candidateProfile: { guildID: '100', userID: '402', username: 'bob_jp', status: 'active' },
+        suspectMessages: [
+          { authorID: '401', channelID: 'c1', content: 'おはようございます', ts: new Date('2026-12-01T01:00:00Z') },
+          { authorID: '401', channelID: 'c1', content: 'なるほど確かに', ts: new Date('2026-12-01T02:00:00Z') },
+          { authorID: '401', channelID: 'c1', content: 'お疲れ様でした', ts: new Date('2026-12-01T03:00:00Z') }
+        ],
+        candidateMessages: [
+          { authorID: '402', channelID: 'c1', content: 'おはようー！', ts: new Date('2026-12-01T01:00:04Z') },
+          { authorID: '402', channelID: 'c1', content: 'わかります！', ts: new Date('2026-12-01T02:00:04Z') },
+          { authorID: '402', channelID: 'c1', content: 'おつかれ！', ts: new Date('2026-12-01T03:00:04Z') }
+        ]
+      },
+      {
+        id: 'delete_repost_pair',
+        suspectProfile: { guildID: '100', userID: '502', username: 'reposter', status: 'active' },
+        candidateProfile: { guildID: '100', userID: '501', username: 'deleted_orig', status: 'kicked', statusAt: new Date('2026-12-01T09:55:00Z') },
+        suspectMessages: [
+          { authorID: '502', channelID: 'c1', content: 'さっき消されたメッセージと同じ主張をここにも貼ります', ts: new Date('2026-12-01T09:57:00Z') }
+        ],
+        candidateMessages: [
+          { authorID: '501', channelID: 'c1', content: 'さっき消されたメッセージと同じ主張をここにも貼ります', ts: new Date('2026-12-01T09:50:00Z'), deleted: true, deletedBy: 'moderator', eventTs: new Date('2026-12-01T09:52:00Z') }
+        ]
+      }
+    ]
+
+    const serializeMsgs = list => (list || []).map(m => ({ ...m, ts: m.ts?.toISOString() || null, eventTs: m.eventTs?.toISOString() || null }))
+    const serializeProf = p => ({
+      ...p,
+      accountCreatedAt: p.accountCreatedAt?.toISOString() || null,
+      joinedAt: p.joinedAt?.toISOString() || null,
+      statusAt: p.statusAt?.toISOString() || null
+    })
+
+    const payload = {
+      nowMs: now.getTime(),
+      items: cases.map(c => ({
+        id: c.id,
+        suspectProfile: serializeProf(c.suspectProfile),
+        candidateProfile: serializeProf(c.candidateProfile),
+        suspectMessages: serializeMsgs(c.suspectMessages),
+        candidateMessages: serializeMsgs(c.candidateMessages),
+        suspectCentroid: c.suspectCentroid || null,
+        candidateCentroid: c.candidateCentroid || null,
+        impostorMessages: c.impostorMessages ? c.impostorMessages.map(serializeMsgs) : null
+      }))
+    }
+
+    const rawOut = execFileSync(parityBin, [], { input: JSON.stringify(payload), encoding: 'utf8' })
+    const rustResp = JSON.parse(rawOut)
+    assert.equal(rustResp.results.length, cases.length)
+
+    for (let i = 0; i < cases.length; i++) {
+      const js = altDetector.scorePair({ ...cases[i], now })
+      const rust = rustResp.results[i]
+      assert.ok(
+        Math.abs(js.score - rust.score) <= 3,
+        `${cases[i].id}: JS score=${js.score}, Rust score=${rust.score}`
+      )
+      assert.equal(rust.metrics.crossGuild, js.metrics.crossGuild)
+      assert.equal(rust.metrics.inviteMatch, js.metrics.inviteMatch)
+      assert.equal(rust.metrics.createdAfterMod, js.metrics.createdAfterMod)
+      assert.equal(rust.metrics.simultaneousMinutes, js.metrics.simultaneousMinutes)
+      assert.equal(rust.metrics.crossAccountDeleteReposts, js.metrics.crossAccountDeleteReposts)
+    }
+  })
+})

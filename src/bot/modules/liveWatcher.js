@@ -23,6 +23,7 @@ const urlFetcher = require('../utils/urlFetcher')
 const { cropTo, SIZES } = require('../utils/imageCrop')
 const { ownerFirst } = require('../utils/priority')
 const { isGatewayConfigured } = require('../utils/aiGateway')
+const zenoh = require('../../miscellaneous/zenoh')
 
 const DEFAULT_POLL_SECONDS = 60
 const DEFAULT_LENGTH_MS = 2 * 60 * 60 * 1000
@@ -285,6 +286,25 @@ async function updateGuild (guild, ids, byId, records, now = new Date()) {
       if (next) {
         await youtubeDB.saveLiveEvent(guild.id, id, next)
         changed++
+        if (zenoh.isEnabled() && (next.status === 'active' || (next.status === 'scheduled' && !record))) {
+          zenoh.publishEvent({
+            guildId: guild.id,
+            kind: 'live',
+            severity: 'info',
+            title: next.kind === 'upload'
+              ? `新着YouTube動画イベント開始: ${video?.title || id}`
+              : (next.status === 'active' ? `YouTube配信開始: ${video?.title || id}` : `YouTube配信予定を登録: ${video?.title || id}`),
+            summary: video?.channelTitle || video?.url || `videoId=${id}`,
+            meta: {
+              source: 'youtube',
+              videoId: id,
+              channelId: video?.channelId || null,
+              status: next.status,
+              kind: next.kind || (upload ? 'upload' : 'stream'),
+              eventId: next.eventID || null
+            }
+          })
+        }
       }
     } catch (e) {
       if (record && isGone(e)) {

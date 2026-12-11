@@ -20,6 +20,7 @@ const { formatWickSlashCommand, snowflakeToDate } = require('./wickModeration')
 const { EMBED_COLORS } = require('../utils/constants')
 const { ownerFirst, isOwnerGuild } = require('../utils/priority')
 const { formatJstDate } = require('../utils/youtube')
+const zenoh = require('../../miscellaneous/zenoh')
 
 const DEFAULT_COOLDOWN_HOURS = 24
 const DEFAULT_MAX_LIVE_GUILDS = 20
@@ -750,7 +751,27 @@ async function onMemberJoin (guild, member, { now = new Date() } = {}) {
     }
     const embed = buildCrossServerBanEmbed({ user, member, bans, trigger: 'join', lang: 'ja' })
     const delivery = await altDetector.postModeratorAlert(guild, embed)
-    if (delivery.sent) markCooldown(guild.id, userID, 'join', nowMs)
+    if (delivery.sent) {
+      markCooldown(guild.id, userID, 'join', nowMs)
+      if (zenoh.isEnabled()) {
+        const srcGuilds = bans.map(b => b.guildName || b.guildID).filter(Boolean)
+        const uname = user.username || member.username || userID
+        zenoh.publishEvent({
+          guildId: guild.id,
+          kind: 'cross-ban',
+          severity: 'high',
+          title: `他サーバーBANユーザー参加警告: ${uname}`,
+          summary: `${srcGuilds.join(' / ') || '他サーバー'}（${bans.length}件のBAN記録）`,
+          meta: {
+            userId: userID,
+            username: uname,
+            trigger: 'join',
+            banCount: bans.length,
+            sourceGuilds: srcGuilds
+          }
+        })
+      }
+    }
     return { checked: true, alerted: Boolean(delivery.sent), bans, delivery }
   }
 
@@ -859,6 +880,23 @@ async function onGuildBan (sourceGuild, user, { reason = null, at = new Date() }
         if (delivery.sent) {
           markCooldown(otherGuild.id, user.id, scope, nowMs)
           alertedGuilds.push({ guildID: otherGuild.id, delivery })
+          if (zenoh.isEnabled()) {
+            const uname = user.username || user.id
+            zenoh.publishEvent({
+              guildId: otherGuild.id,
+              kind: 'cross-ban',
+              severity: 'high',
+              title: `既存メンバーが他サーバーでBAN: ${uname}`,
+              summary: `${sourceGuild.name || sourceGuild.id}${reason ? `（理由: ${String(reason).slice(0, 120)}）` : ''}`,
+              meta: {
+                userId: user.id,
+                username: uname,
+                trigger: 'existing_member_banned',
+                banCount: 1,
+                sourceGuilds: [sourceGuild.name || sourceGuild.id]
+              }
+            })
+          }
         }
       }
       continue

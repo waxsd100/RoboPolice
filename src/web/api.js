@@ -2,6 +2,7 @@
 // Authentication is intentionally delegated to Cloudflare Access in front of the host.
 const defaultQueries = require('./queries')
 const workerListener = require('../miscellaneous/workerlistener')
+const zenoh = require('../miscellaneous/zenoh')
 
 const MAX_JSON_BODY = 512 * 1024
 
@@ -117,6 +118,23 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
             reviewNote: body.reviewNote
           })
           if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+          if (zenoh.isEnabled()) {
+            const alertObj = result.alert || result
+            const nextStatus = body.reviewStatus || alertObj.review_status || 'updated'
+            zenoh.publishEvent({
+              guildId: alertObj.guild_id || alertObj.guildID || 'global',
+              kind: 'alt-alert',
+              severity: 'info',
+              title: `アラート #${alertId} のレビュー更新: ${nextStatus}`,
+              summary: body.reviewNote ? String(body.reviewNote).slice(0, 200) : '',
+              meta: {
+                action: 'review_updated',
+                alertId,
+                reviewStatus: nextStatus,
+                reviewNote: body.reviewNote ?? alertObj.review_note ?? null
+              }
+            })
+          }
           return sendJson(res, 200, result)
         }
         return sendJson(res, 405, { error: 'Method not allowed' })

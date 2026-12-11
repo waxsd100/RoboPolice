@@ -1,0 +1,237 @@
+use chrono::Utc;
+use robopolice_worker::{
+    avatar::{AvatarEngine, AvatarSimilarityRequest},
+    scoring::{score_batch, ScoreBatchRequest},
+};
+use serde_json::json;
+use std::env;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tracing::{error, info, warn};
+use zenoh::bytes::Encoding;
+
+fn build_zenoh_config(
+    endpoints: &[String],
+) -> Result<zenoh::Config, Box<dyn std::error::Error + Send + Sync>> {
+    let cfg = json!({
+        "mode": "client",
+        "connect": {
+            "endpoints": endpoints
+        },
+        "scouting": {
+            "multicast": { "enabled": false },
+            "gossip": { "enabled": false }
+        },
+        "transport": {
+            "shared_memory": { "enabled": false }
+        }
+    });
+    let config = zenoh::Config::from_json5(&cfg.to_string())?;
+    Ok(config)
+}
+
+async fn run_health_server(bind_addr: String, ready: Arc<AtomicBool>) {
+    let listener = match TcpListener::bind(&bind_addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            error!("Failed to bind health endpoint {bind_addr}: {e}");
+            return;
+        }
+    };
+    info!("Health endpoint listening on http://{bind_addr}/healthz");
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let is_ready = ready.load(Ordering::Relaxed);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let _ = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf)).await;
+            let body = json!({
+                "ok": is_ready,
+                "zenohConnected": is_ready,
+                "version": env!("CARGO_PKG_VERSION"),
+            })
+            .to_string();
+            let status_line = if is_ready {
+                "HTTP/1.1 200 OK"
+            } else {
+                "HTTP/1.1 503 Service Unavailable"
+            };
+            let resp = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = sigterm.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(env::var("RUST_LOG").unwrap_or_else(|_| "info,zenoh=warn".to_string()))
+        .init();
+
+    if let Ok(raw_threads) = env::var("WORKER_THREADS") {
+        if let Ok(n) = raw_threads.parse::<usize>() {
+            if n > 0 {
+                let _ = rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .build_global();
+            }
+        }
+    }
+
+    let endpoints: Vec<String> = env::var("ZENOH_CONNECT")
+        .unwrap_or_else(|_| "tcp/127.0.0.1:7447".to_string())
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let health_bind = env::var("HEALTH_BIND").unwrap_or_else(|_| "0.0.0.0:8081".to_string());
+
+    let ready = Arc::new(AtomicBool::new(false));
+    tokio::spawn(run_health_server(health_bind, Arc::clone(&ready)));
+
+    let config = build_zenoh_config(&endpoints)?;
+    info!("Connecting to Zenoh endpoints {:?}...", endpoints);
+    let session = zenoh::open(config).await?;
+    ready.store(true, Ordering::Relaxed);
+    info!("Zenoh session open");
+
+    let avatar_engine = Arc::new(AvatarEngine::new()?);
+
+    let score_queryable = session
+        .declare_queryable("robopolice/worker/alt/score-batch")
+        .await?;
+    let avatar_queryable = session
+        .declare_queryable("robopolice/worker/avatar/similarity")
+        .await?;
+
+    let score_task = tokio::spawn(async move {
+        while let Ok(query) = score_queryable.recv_async().await {
+            tokio::spawn(async move {
+                let raw = query
+                    .payload()
+                    .map(|p| p.to_bytes().into_owned())
+                    .unwrap_or_default();
+                let reply_bytes = match serde_json::from_slice::<ScoreBatchRequest>(&raw) {
+                    Ok(req) => match tokio::task::spawn_blocking(move || score_batch(&req)).await {
+                        Ok(res) => serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
+                        Err(e) => {
+                            warn!("score_batch join error: {e}");
+                            br#"{"error":"worker task failed"}"#.to_vec()
+                        }
+                    },
+                    Err(e) => {
+                        warn!("invalid score-batch payload: {e}");
+                        br#"{"error":"invalid request"}"#.to_vec()
+                    }
+                };
+                if let Err(e) = query
+                    .reply(query.key_expr().clone(), reply_bytes)
+                    .encoding(Encoding::APPLICATION_JSON)
+                    .await
+                {
+                    warn!("failed sending score-batch reply: {e}");
+                }
+            });
+        }
+    });
+
+    let avatar_task = tokio::spawn(async move {
+        while let Ok(query) = avatar_queryable.recv_async().await {
+            let engine = Arc::clone(&avatar_engine);
+            tokio::spawn(async move {
+                let raw = query
+                    .payload()
+                    .map(|p| p.to_bytes().into_owned())
+                    .unwrap_or_default();
+                let reply_bytes = match serde_json::from_slice::<AvatarSimilarityRequest>(&raw) {
+                    Ok(req) => {
+                        let res = engine.evaluate_avatar_similarity(&req).await;
+                        serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec())
+                    }
+                    Err(e) => {
+                        warn!("invalid avatar/similarity payload: {e}");
+                        br#"{"error":"invalid request"}"#.to_vec()
+                    }
+                };
+                if let Err(e) = query
+                    .reply(query.key_expr().clone(), reply_bytes)
+                    .encoding(Encoding::APPLICATION_JSON)
+                    .await
+                {
+                    warn!("failed sending avatar/similarity reply: {e}");
+                }
+            });
+        }
+    });
+
+    let status_session = session.clone();
+    let status_task = tokio::spawn(async move {
+        let threads = rayon::current_num_threads();
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            interval.tick().await;
+            let payload = json!({
+                "online": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "threads": threads,
+                "ts": Utc::now().to_rfc3339(),
+            })
+            .to_string();
+            if let Err(e) = status_session
+                .put("robopolice/status/worker", payload)
+                .encoding(Encoding::APPLICATION_JSON)
+                .await
+            {
+                warn!("failed publishing worker status heartbeat: {e}");
+            }
+        }
+    });
+
+    shutdown_signal().await;
+    info!("Shutting down robopolice-worker...");
+    ready.store(false, Ordering::Relaxed);
+    status_task.abort();
+    score_task.abort();
+    avatar_task.abort();
+
+    let offline_payload = json!({
+        "online": false,
+        "version": env!("CARGO_PKG_VERSION"),
+        "threads": rayon::current_num_threads(),
+        "ts": Utc::now().to_rfc3339(),
+    })
+    .to_string();
+    let _ = session
+        .put("robopolice/status/worker", offline_payload)
+        .encoding(Encoding::APPLICATION_JSON)
+        .await;
+    let _ = session.close().await;
+    Ok(())
+}

@@ -366,3 +366,110 @@ describe('webDashboard HTTP server & API', () => {
     }
   })
 })
+
+describe('webDashboard Zenoh SSE & realtime endpoints', () => {
+  const zenoh = require('../../src/miscellaneous/zenoh')
+
+  function openSseAndCollect (baseUrl, reqPath, stopWhen) {
+    return new Promise((resolve, reject) => {
+      const target = new URL(baseUrl)
+      let req = null
+      const timer = setTimeout(() => {
+        if (req) req.destroy()
+        reject(new Error(`Timed out waiting for SSE data on ${reqPath}`))
+      }, 2000)
+
+      req = http.request({
+        hostname: target.hostname,
+        port: target.port,
+        path: reqPath,
+        method: 'GET',
+        headers: { Accept: 'text/event-stream' }
+      }, res => {
+        let raw = ''
+        const finish = () => {
+          clearTimeout(timer)
+          req.destroy()
+          resolve({ status: res.statusCode, headers: res.headers, raw })
+        }
+        res.on('data', chunk => {
+          raw += chunk.toString('utf8')
+          if (stopWhen(raw)) finish()
+        })
+        res.on('end', finish)
+      })
+      req.on('error', err => {
+        clearTimeout(timer)
+        reject(err)
+      })
+      req.end()
+    })
+  }
+
+  test('serves SSE snapshot, filters live rp-event by guildId, and exposes /api/realtime/status & /healthz', async () => {
+    const hub = zenoh.createEventHub({ restUrl: 'http://127.0.0.1:1', pingIntervalMs: 0 })
+    const server = webServer.createServer({
+      queries: { getMeta: () => queries.getMeta() },
+      zenohHub: hub
+    })
+    const baseUrl = await listen(server)
+    try {
+      const health = await rawRequest(baseUrl, '/healthz')
+      assert.equal(health.status, 200)
+      assert.equal(health.json.ok, true)
+      assert.equal(health.json.zenoh.enabled, true)
+
+      const rt = await rawRequest(baseUrl, '/api/realtime/status')
+      assert.equal(rt.status, 200)
+      assert.equal(rt.json.enabled, true)
+
+      const ssePromise = openSseAndCollect(baseUrl, '/api/events/stream?guildId=100', raw => raw.includes('ev-gl'))
+      await new Promise(resolve => setTimeout(resolve, 30))
+
+      hub._handleUpstreamSample(JSON.stringify({
+        key: 'robopolice/events/200/cross-ban',
+        value: { id: 'ev-200', guildId: '200', kind: 'cross-ban', severity: 'high', title: 'skip me' }
+      }))
+      hub._handleUpstreamSample(JSON.stringify({
+        key: 'robopolice/events/100/alt-alert',
+        value: { id: 'ev-100', guildId: '100', kind: 'alt-alert', severity: 'high', title: 'match 100' }
+      }))
+      hub._handleUpstreamSample(JSON.stringify({
+        key: 'robopolice/events/global/live',
+        value: { id: 'ev-gl', guildId: 'global', kind: 'live', severity: 'info', title: 'global live' }
+      }))
+
+      const sse = await ssePromise
+      assert.equal(sse.status, 200)
+      assert.match(sse.headers['content-type'], /text\/event-stream/)
+      assert.equal(sse.headers['x-accel-buffering'], 'no')
+      assert.ok(sse.raw.includes('event: snapshot\n'))
+      assert.ok(sse.raw.includes('ev-100'))
+      assert.ok(sse.raw.includes('ev-gl'))
+      assert.equal(sse.raw.includes('ev-200'), false)
+    } finally {
+      hub.stop()
+      await close(server)
+    }
+  })
+
+  test('returns clean disabled payload when Zenoh hub is not configured', async () => {
+    const server = webServer.createServer({
+      queries: { getMeta: () => queries.getMeta() }
+    })
+    const baseUrl = await listen(server)
+    try {
+      const rt = await rawRequest(baseUrl, '/api/realtime/status')
+      assert.equal(rt.status, 200)
+      assert.equal(rt.json.enabled, false)
+
+      const sse = await openSseAndCollect(baseUrl, '/api/events/stream', raw => raw.includes('"enabled":false') && raw.includes('\n\n'))
+      assert.equal(sse.status, 200)
+      assert.match(sse.headers['content-type'], /text\/event-stream/)
+      assert.ok(sse.raw.includes('event: snapshot\n'))
+      assert.ok(sse.raw.includes('"enabled":false'))
+    } finally {
+      await close(server)
+    }
+  })
+})

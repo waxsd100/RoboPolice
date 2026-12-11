@@ -1228,8 +1228,9 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
     .filter(m => m.authorID === userID)
     .sort((a, b) => new Date(b.ts) - new Date(a.ts))
     .slice(0, limit)
-  store.getRecentAuthorsMessages = async (guildID, excludeUserID, { authorLimit = 30, perAuthor = 30, days = 30, includeDeleted = true } = {}) => {
-    const since = Date.now() - days * 86400 * 1000
+  store.getRecentAuthorsMessages = async (guildID, excludeUserID, { authorLimit = 30, perAuthor = 30, days = 30, includeDeleted = true, now = null } = {}) => {
+    const nowMs = now ? new Date(now).getTime() : Date.now()
+    const since = (Number.isFinite(nowMs) ? nowMs : Date.now()) - days * 86400 * 1000
     const byAuthor = new Map()
     for (const m of combinedForGuild(guildID, includeDeleted)) {
       if (m.authorID === excludeUserID || !m.content) continue
