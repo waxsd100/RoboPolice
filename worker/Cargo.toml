@@ -1,10 +1,11 @@
 [package]
 name = "robopolice-worker"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "High-speed Rust analysis micro-worker for RoboPolice over Eclipse Zenoh"
 
 [dependencies]
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

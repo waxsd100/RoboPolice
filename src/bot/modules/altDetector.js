@@ -2085,20 +2085,67 @@ async function scorePairsWithWorker (pairRequests = [], { now = new Date() } = {
 
   if (!zenoh.isWorkerEnabled()) return computeLocal()
 
+  const profiles = []
+  const profileIds = new Map()
+  const internProfile = (prof) => {
+    if (!prof || typeof prof !== 'object') return null
+    if (profileIds.has(prof)) return profileIds.get(prof)
+    const idx = profiles.length
+    profiles.push(serializeProfileForWorker(prof))
+    profileIds.set(prof, idx)
+    return idx
+  }
+
+  const messageLists = []
+  const messageListIds = new Map()
+  const internMessages = (list) => {
+    if (!Array.isArray(list) || !list.length) return null
+    if (messageListIds.has(list)) return messageListIds.get(list)
+    const idx = messageLists.length
+    messageLists.push(list.map(serializeMessageForWorker))
+    messageListIds.set(list, idx)
+    return idx
+  }
+
+  const centroids = []
+  const centroidIds = new Map()
+  const internCentroid = (vec) => {
+    if (!Array.isArray(vec) || !vec.length) return null
+    if (centroidIds.has(vec)) return centroidIds.get(vec)
+    const idx = centroids.length
+    centroids.push(vec)
+    centroidIds.set(vec, idx)
+    return idx
+  }
+
+  const items = pairRequests.map((req, idx) => {
+    const item = { id: req.id != null ? String(req.id) : String(idx) }
+    const spRef = internProfile(req.suspectProfile)
+    if (spRef !== null) item.suspectProfileRef = spRef
+    const cpRef = internProfile(req.candidateProfile)
+    if (cpRef !== null) item.candidateProfileRef = cpRef
+    const smRef = internMessages(req.suspectMessages)
+    if (smRef !== null) item.suspectMessagesRef = smRef
+    const cmRef = internMessages(req.candidateMessages)
+    if (cmRef !== null) item.candidateMessagesRef = cmRef
+    const scRef = internCentroid(req.suspectCentroid)
+    if (scRef !== null) item.suspectCentroidRef = scRef
+    const ccRef = internCentroid(req.candidateCentroid)
+    if (ccRef !== null) item.candidateCentroidRef = ccRef
+    if (Array.isArray(req.impostorMessages)) {
+      item.impostorMessagesRefs = req.impostorMessages
+        .map(list => internMessages(list))
+        .filter(ref => ref !== null)
+    }
+    return item
+  })
+
   const payload = {
     nowMs: (now instanceof Date ? now : new Date(now)).getTime(),
-    items: pairRequests.map((req, idx) => ({
-      id: req.id != null ? String(req.id) : String(idx),
-      suspectProfile: serializeProfileForWorker(req.suspectProfile),
-      candidateProfile: serializeProfileForWorker(req.candidateProfile),
-      suspectMessages: (req.suspectMessages || []).map(serializeMessageForWorker),
-      candidateMessages: (req.candidateMessages || []).map(serializeMessageForWorker),
-      suspectCentroid: Array.isArray(req.suspectCentroid) ? req.suspectCentroid : null,
-      candidateCentroid: Array.isArray(req.candidateCentroid) ? req.candidateCentroid : null,
-      impostorMessages: Array.isArray(req.impostorMessages)
-        ? req.impostorMessages.map(list => (list || []).map(serializeMessageForWorker))
-        : null
-    }))
+    profiles,
+    messageLists,
+    centroids,
+    items
   }
 
   const resp = await zenoh.queryWorker('robopolice/worker/alt/score-batch', payload)
@@ -3797,7 +3844,10 @@ async function onMessage (message, { now = new Date() } = {}) {
       }
       const suspectMessages = mergeMessageLists([liveMsg], dbSuspectMsgs, 40)
       const candidateMessages = mergeMessageLists([deletedMsg], dbCandMsgs, 40)
-      const heuristic = scorePair({ suspectProfile, candidateProfile, suspectMessages, candidateMessages, now })
+      const [heuristic] = await scorePairsWithWorker(
+        [{ suspectProfile, candidateProfile, suspectMessages, candidateMessages }],
+        { now }
+      )
       const ai = await analyzeWithGemini({
         guildID,
         suspectProfile,
@@ -4302,7 +4352,7 @@ async function scanServer (guild, { scope = 'all', limit = 5, aiVerifyTop = 2, m
   }
 
   const pairs = []
-  const BATCH_SIZE = 250
+  const BATCH_SIZE = zenoh.isWorkerEnabled() ? 800 : 250
   for (let start = 0; start < queuedPairs.length; start += BATCH_SIZE) {
     const chunk = queuedPairs.slice(start, start + BATCH_SIZE)
     const heuristics = await scorePairsWithWorker(chunk, { now })

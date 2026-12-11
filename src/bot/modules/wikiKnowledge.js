@@ -12,6 +12,7 @@ const prompts = require('../utils/prompts')
 const { knowledgeSetting } = require('../utils/knowledgeDefaults')
 const crypto = require('crypto')
 const urlFetcher = require('../utils/urlFetcher')
+const zenoh = require('../../miscellaneous/zenoh')
 const { parseWikiPage } = require('../utils/wikiPage')
 const { embed, embedQuery, model } = require('../utils/embeddings')
 const { isGatewayConfigured } = require('../utils/aiGateway')
@@ -54,6 +55,24 @@ function setting (name, fallback) {
   return process.env[name] && Number.isFinite(n) && n >= 0 ? n : fallback
 }
 
+async function parseWikiPageOffloaded (html, url) {
+  if (zenoh.isWorkerEnabled()) {
+    const resp = await zenoh.queryWorker('robopolice/worker/text/parse', {
+      op: 'wiki_page',
+      html: String(html || ''),
+      pageUrl: url
+    })
+    if (Array.isArray(resp?.sections) && Array.isArray(resp?.links)) {
+      return {
+        title: typeof resp.title === 'string' ? resp.title : '',
+        sections: resp.sections,
+        links: resp.links
+      }
+    }
+  }
+  return parseWikiPage(html, url)
+}
+
 // Reads every page reachable from `root` within its wiki. Resolves to the URLs read.
 async function crawl (root, { fetchPage = urlFetcher.fetchPageHtml, delay = setting('WIKI_DELAY_MS', DEFAULT_DELAY_MS), log = () => {} } = {}) {
   const queue = [root.toString()]
@@ -63,7 +82,7 @@ async function crawl (root, { fetchPage = urlFetcher.fetchPageHtml, delay = sett
     const url = queue.shift()
     try {
       const { html } = await fetchPage(url)
-      const page = parseWikiPage(html, url)
+      const page = await parseWikiPageOffloaded(html, url)
       await store.savePage(url, page.title || url, page.sections)
       read.push(url)
       for (const link of page.links) {
