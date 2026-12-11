@@ -787,13 +787,25 @@ async function onMemberJoin (guild, member, { now = new Date() } = {}) {
       })
       const suspectProfile = await altDetector.enrichProfileFromRest(baseProfile, nowMs).catch(() => baseProfile)
       const crossBanned = await altDetector.loadCrossGuildBannedProfiles(guild.id, userID, { limit: 1000, now: nowDate }).catch(() => [])
+      const eligibleCands = crossBanned.filter(cand => cand?.userID && cand.userID !== userID)
       let best = null
-      for (const cand of crossBanned) {
-        if (!cand?.userID || cand.userID === userID) continue
-        const heuristic = altDetector.scorePair({ suspectProfile, candidateProfile: cand, now: nowDate })
-        if (!isHighConfidenceCrossLookalike(heuristic)) continue
-        if (!best || heuristic.score > best.heuristic.score) {
-          best = { candidateProfile: cand, heuristic }
+      const CHUNK_SIZE = 500
+      for (let start = 0; start < eligibleCands.length; start += CHUNK_SIZE) {
+        const chunk = eligibleCands.slice(start, start + CHUNK_SIZE)
+        const heuristics = await altDetector.scorePairsWithWorker(
+          chunk.map((cand, i) => ({
+            id: `${start + i}:${cand.userID}`,
+            suspectProfile,
+            candidateProfile: cand
+          })),
+          { now: nowDate }
+        )
+        for (let i = 0; i < chunk.length; i++) {
+          const heuristic = heuristics[i]
+          if (!isHighConfidenceCrossLookalike(heuristic)) continue
+          if (!best || heuristic.score > best.heuristic.score) {
+            best = { candidateProfile: chunk[i], heuristic }
+          }
         }
       }
       if (best) {
@@ -904,20 +916,31 @@ async function onGuildBan (sourceGuild, user, { reason = null, at = new Date() }
 
     // Zero-AI check for existing members of `otherGuild` strongly resembling the newly banned user
     if (altDetector.isCrossGuildAltEnabled() && bannedProfile && otherGuild.members && typeof otherGuild.members.values === 'function') {
-      const matches = []
+      const memberProfiles = []
       for (const m of otherGuild.members.values()) {
         if (!m || m.bot || m.user?.bot) continue
         const mId = m.id || m.user?.id
         if (!mId || mId === user.id) continue
         const mProfile = altDetector.profileFromMember(m)
-        if (!mProfile) continue
-        const heuristic = altDetector.scorePair({
-          suspectProfile: mProfile,
-          candidateProfile: bannedProfile,
-          now: atDate
-        })
-        if (isHighConfidenceCrossLookalike(heuristic)) {
-          matches.push({ memberProfile: mProfile, heuristic })
+        if (mProfile) memberProfiles.push(mProfile)
+      }
+      const matches = []
+      const CHUNK_SIZE = 500
+      for (let start = 0; start < memberProfiles.length; start += CHUNK_SIZE) {
+        const chunk = memberProfiles.slice(start, start + CHUNK_SIZE)
+        const heuristics = await altDetector.scorePairsWithWorker(
+          chunk.map((mProfile, i) => ({
+            id: `${start + i}:${mProfile.userID}`,
+            suspectProfile: mProfile,
+            candidateProfile: bannedProfile
+          })),
+          { now: atDate }
+        )
+        for (let i = 0; i < chunk.length; i++) {
+          const heuristic = heuristics[i]
+          if (isHighConfidenceCrossLookalike(heuristic)) {
+            matches.push({ memberProfile: chunk[i], heuristic })
+          }
         }
       }
       matches.sort((a, b) => b.heuristic.score - a.heuristic.score)

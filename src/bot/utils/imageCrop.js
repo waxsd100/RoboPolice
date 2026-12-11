@@ -1,4 +1,12 @@
-const sharp = require('sharp')
+const zenoh = require('../../miscellaneous/zenoh')
+
+// Lazy-loaded so libvips (~18 MiB idle RSS + large native spikes) is never loaded into the Node.js
+// pod when the Rust worker handles image processing.
+let sharpModule = null
+function getSharp () {
+  if (!sharpModule) sharpModule = require('sharp')
+  return sharpModule
+}
 
 // Sizes Discord shows these images at. An event cover is a 2.5:1 banner; a forum post's first
 // image is shown as a 16:9 thumbnail.
@@ -14,8 +22,28 @@ const MAX_INPUT_PIXELS = 40 * 1000 * 1000
 // at 1.6x a portrait poster fitted into a banner loses well over half of itself.
 const MAX_CROP_STRETCH = 1.6
 
+// Cap combined raw input bytes sent in one contact-sheet RPC so huge multi-image payloads fall back
+// cleanly rather than allocating oversized base64 JSON envelopes.
+const MAX_CONTACT_WORKER_BYTES = 12 * 1024 * 1024
+const MAX_CONTACT_WORKER_IMAGES = 8
+
+function isBytes (value) {
+  return Buffer.isBuffer(value) || value instanceof Uint8Array
+}
+
+async function queryImageWorker (payload) {
+  if (!zenoh.isWorkerEnabled()) return null
+  const resp = await zenoh.queryWorker('robopolice/worker/image/process', payload)
+  if (!resp || typeof resp !== 'object') return null
+  if (resp.errorCode === 'invalid_image') {
+    throw new Error(resp.error || 'Invalid image')
+  }
+  if (resp.error) return null
+  return resp
+}
+
 function load (buffer) {
-  return sharp(buffer, { limitInputPixels: MAX_INPUT_PIXELS, animated: false }).rotate() // apply EXIF orientation
+  return getSharp()(buffer, { limitInputPixels: MAX_INPUT_PIXELS, animated: false }).rotate() // apply EXIF orientation
 }
 
 function toJpeg (image) {
@@ -26,12 +54,32 @@ function toJpeg (image) {
 // saturated and high-contrast areas) rather than blindly the center. Natural for photos; cuts
 // the text off posters whose shape is far from the target's.
 async function cropTo (buffer, size) {
+  if (isBytes(buffer) && size?.width && size?.height) {
+    const resp = await queryImageWorker({
+      op: 'crop',
+      imageBase64: Buffer.from(buffer).toString('base64'),
+      width: size.width,
+      height: size.height
+    })
+    if (typeof resp?.imageBase64 === 'string') return Buffer.from(resp.imageBase64, 'base64')
+  }
+  const sharp = getSharp()
   return toJpeg(load(buffer).resize({ ...size, fit: 'cover', position: sharp.strategy.attention }))
 }
 
 // Shows the whole image, centered, over a blurred and darkened copy of itself that fills the rest
 // of the frame: nothing is cut, which suits posters and flyers.
 async function fitWithBlur (buffer, size) {
+  if (isBytes(buffer) && size?.width && size?.height) {
+    const resp = await queryImageWorker({
+      op: 'fit_blur',
+      imageBase64: Buffer.from(buffer).toString('base64'),
+      width: size.width,
+      height: size.height
+    })
+    if (typeof resp?.imageBase64 === 'string') return Buffer.from(resp.imageBase64, 'base64')
+  }
+  const sharp = getSharp()
   const input = await load(buffer).toBuffer()
   const background = await sharp(input)
     .resize({ ...size, fit: 'cover' })
@@ -44,6 +92,16 @@ async function fitWithBlur (buffer, size) {
 
 // Cropping for images close to the target's shape, the whole picture for anything else.
 async function defaultMode (buffer, size) {
+  if (isBytes(buffer) && size?.width && size?.height) {
+    const resp = await queryImageWorker({
+      op: 'default_mode',
+      imageBase64: Buffer.from(buffer).toString('base64'),
+      width: size.width,
+      height: size.height
+    })
+    if (resp?.mode === 'fit' || resp?.mode === 'crop') return resp.mode
+  }
+  const sharp = getSharp()
   const meta = await sharp(buffer, { limitInputPixels: MAX_INPUT_PIXELS }).metadata()
   // metadata() reports the stored size; EXIF orientations 5-8 are displayed rotated by 90°.
   const [width, height] = meta.orientation >= 5 ? [meta.height, meta.width] : [meta.width, meta.height]
@@ -53,6 +111,13 @@ async function defaultMode (buffer, size) {
 
 // A reasonably small JPEG of the whole image, to send to the image model as a reference.
 async function forReference (buffer) {
+  if (isBytes(buffer)) {
+    const resp = await queryImageWorker({
+      op: 'for_reference',
+      imageBase64: Buffer.from(buffer).toString('base64')
+    })
+    if (typeof resp?.imageBase64 === 'string') return Buffer.from(resp.imageBase64, 'base64')
+  }
   return toJpeg(load(buffer).resize({ width: 1536, height: 1536, fit: 'inside', withoutEnlargement: true }))
 }
 
@@ -62,6 +127,18 @@ async function forReference (buffer) {
 const TILE = { width: 400, height: 225 }
 const FRAME = 6
 async function contactSheet (buffers, selected) {
+  if (Array.isArray(buffers) && buffers.length > 0 && buffers.length <= MAX_CONTACT_WORKER_IMAGES && buffers.every(isBytes)) {
+    const totalBytes = buffers.reduce((sum, b) => sum + b.length, 0)
+    if (totalBytes <= MAX_CONTACT_WORKER_BYTES) {
+      const resp = await queryImageWorker({
+        op: 'contact_sheet',
+        imagesBase64: buffers.map(b => Buffer.from(b).toString('base64')),
+        selected: Number.isInteger(selected) ? selected : -1
+      })
+      if (typeof resp?.imageBase64 === 'string') return Buffer.from(resp.imageBase64, 'base64')
+    }
+  }
+  const sharp = getSharp()
   const tiles = await Promise.all(buffers.map(async (buffer, i) => {
     const inner = await fitWithBlur(buffer, { width: TILE.width - FRAME * 2, height: TILE.height - FRAME * 2 })
     return sharp(inner)
