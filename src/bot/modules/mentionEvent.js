@@ -24,6 +24,7 @@ const { canPostAsBot, canWrite, NO_POST_PERMISSION } = require('./channelPost')
 const postedEdit = require('./postedEdit')
 const replySettingsStore = require('../../db/interfaces/postgres/replySettings')
 const mentionLogsStore = require('../../db/interfaces/postgres/mentionLogs')
+const zenoh = require('../../miscellaneous/zenoh')
 const { EDIT_HINT } = postedEdit
 
 const ANSWER_TIMEOUT_MS = 5 * 60 * 1000
@@ -616,6 +617,7 @@ function usageFields (usage) {
 // nothing waits for them but `done`; without the database there is no log, and the mention is
 // handled all the same.
 function mentionLog (message, guild, request, repliedTo) {
+  const startedAt = Date.now()
   const warn = e => global.logger.warn(`Could not save mention log in ${guild.id}: ${e.message}`)
   let chain = mentionLogsStore.startMentionLog({
     guildID: guild.id,
@@ -646,6 +648,7 @@ function mentionLog (message, guild, request, repliedTo) {
     progress: usage => { if (current !== 'ended') write(usageFields(usage)) },
     finish (outcome, usage = null) {
       current = 'ended'
+      const elapsedMs = Date.now() - startedAt
       write({
         ...(usage ? usageFields(usage) : {}),
         status: outcome.kind === 'error' ? 'failed' : 'done',
@@ -654,6 +657,34 @@ function mentionLog (message, guild, request, repliedTo) {
         ...(outcome.blockReason ? { blockReason: outcome.blockReason } : {}),
         ...(outcome.followUpMessageIDs ? { followUpMessageIDs: outcome.followUpMessageIDs } : {})
       })
+      if (zenoh.isEnabled()) {
+        chain.then(id => {
+          const finalStatus = outcome?.kind === 'error' ? 'failed' : 'done'
+          const models = usage?.models || []
+          const lastModel = models.length ? models[models.length - 1] : null
+          const authorName = message.author?.username || message.author?.id || 'unknown'
+          zenoh.publishEvent({
+            guildId: guild?.id || 'global',
+            kind: 'ai-log',
+            severity: outcome?.kind === 'error' ? 'warn' : 'info',
+            title: outcome?.kind === 'error'
+              ? `AIメンション応答失敗 (${authorName})`
+              : `AIメンション応答完了 (${outcome?.kind || 'chat'})`,
+            summary: String(request || '').trim().slice(0, 140),
+            meta: {
+              logId: id ?? null,
+              status: finalStatus,
+              model: lastModel,
+              messageKind: outcome?.kind || null,
+              promptTokens: usage?.tokens?.prompt || 0,
+              outputTokens: usage?.tokens?.output || 0,
+              durationMs: elapsedMs,
+              authorName
+            }
+          })
+          return id
+        }).catch(() => {})
+      }
       return chain
     }
   }

@@ -476,8 +476,9 @@ async function getMemberMessages (guildID, userID, { limit = 60, includeDeleted 
 }
 
 // Returns recent messages (including deleted & pre-edit snapshots) grouped by author_id.
-async function getRecentAuthorsMessages (guildID, excludeUserID, { authorLimit = 30, perAuthor = 30, days = 30, includeDeleted = true } = {}) {
-  const since = new Date(Date.now() - days * 86400 * 1000)
+async function getRecentAuthorsMessages (guildID, excludeUserID, { authorLimit = 30, perAuthor = 30, days = 30, includeDeleted = true, now = null } = {}) {
+  const nowMs = now ? new Date(now).getTime() : Date.now()
+  const since = new Date((Number.isFinite(nowMs) ? nowMs : Date.now()) - days * 86400 * 1000)
   const sourceSql = includeDeleted
     ? `SELECT id, author_id, channel_id, content, ts, NULL::text AS event_type, NULL::text AS deleted_by, NULL::text AS moderator_id, NULL::timestamptz AS event_ts
        FROM messages

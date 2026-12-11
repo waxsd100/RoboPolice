@@ -22,6 +22,7 @@ const prompts = require('../utils/prompts')
 const sokudan = require('../utils/sokudan')
 const untrusted = require('../utils/untrusted')
 const urlFetcher = require('../utils/urlFetcher')
+const zenoh = require('../../miscellaneous/zenoh')
 
 const DISCORD_EPOCH = 1420070400000
 const MESSAGE_MILESTONES = [5, 15, 30]
@@ -1992,6 +1993,184 @@ async function loadCrossGuildBannedProfiles (excludeGuildID, excludeUserID = '',
   return [...byUser.values()]
 }
 
+function toIsoStringOrNull (v) {
+  if (!v) return null
+  const d = v instanceof Date ? v : new Date(v)
+  return Number.isNaN(d.getTime()) ? null : d.toISOString()
+}
+
+function serializeProfileForWorker (profile) {
+  if (!profile) return null
+  return {
+    guildID: profile.guildID || null,
+    guildName: profile.guildName || null,
+    crossGuild: Boolean(profile.crossGuild),
+    userID: profile.userID || null,
+    username: profile.username || null,
+    globalName: profile.globalName || null,
+    nick: profile.nick || null,
+    avatarHash: profile.avatarHash || null,
+    avatarURL: profile.avatarURL || null,
+    accountCreatedAt: toIsoStringOrNull(profile.accountCreatedAt),
+    joinedAt: toIsoStringOrNull(profile.joinedAt),
+    inviteCode: profile.inviteCode || null,
+    status: profile.status || 'active',
+    statusAt: toIsoStringOrNull(profile.statusAt),
+    moderationReason: profile.moderationReason || null
+  }
+}
+
+function serializeMessageForWorker (m) {
+  return {
+    id: m?.id || null,
+    authorID: m?.authorID || null,
+    channelID: m?.channelID || null,
+    content: m?.content || '',
+    ts: toIsoStringOrNull(m?.ts),
+    deleted: Boolean(m?.deleted),
+    deletedBy: m?.deletedBy || null,
+    moderatorID: m?.moderatorID || null,
+    editedBefore: Boolean(m?.editedBefore),
+    eventTs: toIsoStringOrNull(m?.eventTs)
+  }
+}
+
+function applyAvatarPerceptualSignal (heuristic, avatarSim, { candidateProfile = null, suspectProfile = null } = {}) {
+  if (!heuristic || !heuristic.metrics || heuristic.metrics.avatarHashMatch || !avatarSim) return heuristic
+  const sim = Number(avatarSim.similarity)
+  if (!Number.isFinite(sim) || sim < 0.88) return heuristic
+
+  const metrics = heuristic.metrics
+  metrics.avatarPerceptualSimilarity = Number(sim.toFixed(3))
+  const dSim = Number(avatarSim.dhashSimilarity)
+  if (Number.isFinite(dSim)) metrics.avatarDhashSimilarity = Number(dSim.toFixed(3))
+  const pSim = Number(avatarSim.phashSimilarity)
+  if (Number.isFinite(pSim)) metrics.avatarPhashSimilarity = Number(pSim.toFixed(3))
+
+  const bonus = sim >= 0.93 ? 22 : 14
+  heuristic.score = Math.max(0, Math.min(100, Math.round((heuristic.score || 0) + bonus)))
+  const sig = `カスタムアバター画像が視覚的に酷似（知覚ハッシュ類似度 ${Math.round(sim * 100)}%・再保存/加工の可能性）`
+  if (!heuristic.signals.includes(sig)) heuristic.signals.push(sig)
+
+  const isCrossGuild = Boolean(
+    metrics.crossGuild ||
+    candidateProfile?.crossGuild ||
+    suspectProfile?.crossGuild ||
+    (suspectProfile?.guildID && candidateProfile?.guildID && suspectProfile.guildID !== candidateProfile.guildID)
+  )
+  if (isCrossGuild && sim >= 0.90 && heuristic.score >= 25) {
+    const srcGuildName = candidateProfile?.guildName || candidateProfile?.guildID || suspectProfile?.guildName || suspectProfile?.guildID || '他サーバー'
+    const crossSig = `他サーバー「${srcGuildName}」でBAN済みのアカウントとの類似一致`
+    if (!heuristic.signals.includes(crossSig)) heuristic.signals.push(crossSig)
+  }
+  return heuristic
+}
+
+function isValidWorkerHeuristic (r) {
+  return Boolean(
+    r &&
+    typeof r === 'object' &&
+    typeof r.score === 'number' &&
+    Number.isFinite(r.score) &&
+    Array.isArray(r.signals) &&
+    Array.isArray(r.counterSignals) &&
+    r.metrics &&
+    typeof r.metrics === 'object'
+  )
+}
+
+async function scorePairsWithWorker (pairRequests = [], { now = new Date() } = {}) {
+  if (!pairRequests.length) return []
+  const computeLocal = () => pairRequests.map(req => scorePair({ ...req, now }))
+
+  if (!zenoh.isWorkerEnabled()) return computeLocal()
+
+  const payload = {
+    nowMs: (now instanceof Date ? now : new Date(now)).getTime(),
+    items: pairRequests.map((req, idx) => ({
+      id: req.id != null ? String(req.id) : String(idx),
+      suspectProfile: serializeProfileForWorker(req.suspectProfile),
+      candidateProfile: serializeProfileForWorker(req.candidateProfile),
+      suspectMessages: (req.suspectMessages || []).map(serializeMessageForWorker),
+      candidateMessages: (req.candidateMessages || []).map(serializeMessageForWorker),
+      suspectCentroid: Array.isArray(req.suspectCentroid) ? req.suspectCentroid : null,
+      candidateCentroid: Array.isArray(req.candidateCentroid) ? req.candidateCentroid : null,
+      impostorMessages: Array.isArray(req.impostorMessages)
+        ? req.impostorMessages.map(list => (list || []).map(serializeMessageForWorker))
+        : null
+    }))
+  }
+
+  const resp = await zenoh.queryWorker('robopolice/worker/alt/score-batch', payload)
+  if (!Array.isArray(resp?.results) || resp.results.length !== pairRequests.length) {
+    return computeLocal()
+  }
+  const byId = new Map()
+  for (let i = 0; i < resp.results.length; i++) {
+    const item = resp.results[i]
+    if (!isValidWorkerHeuristic(item)) return computeLocal()
+    const key = item.id != null ? String(item.id) : payload.items[i].id
+    byId.set(key, {
+      score: Math.max(0, Math.min(100, Math.round(item.score))),
+      signals: item.signals,
+      counterSignals: item.counterSignals,
+      metrics: item.metrics
+    })
+  }
+  const ordered = payload.items.map(it => byId.get(it.id))
+  if (ordered.some(r => !r)) return computeLocal()
+  return ordered
+}
+
+async function enrichAvatarsWithWorker (suspectProfile, scoredItems = [], { maxCandidates = 15 } = {}) {
+  if (!zenoh.isWorkerEnabled() || !suspectProfile?.avatarURL || !scoredItems.length) {
+    return new Map()
+  }
+  const eligible = scoredItems.filter(item => {
+    const cp = item?.candidateProfile
+    if (!cp?.avatarURL) return false
+    if (item.heuristic?.metrics?.avatarHashMatch) return false
+    if (suspectProfile.avatarHash && cp.avatarHash && suspectProfile.avatarHash === cp.avatarHash) return false
+    return true
+  })
+  if (!eligible.length) return new Map()
+
+  const prioritized = eligible.slice().sort((a, b) => {
+    const aPri = (MOD_STATUSES.has(a.candidateProfile?.status) || a.candidateProfile?.crossGuild) ? 1 : 0
+    const bPri = (MOD_STATUSES.has(b.candidateProfile?.status) || b.candidateProfile?.crossGuild) ? 1 : 0
+    if (bPri !== aPri) return bPri - aPri
+    return (b.heuristic?.score || 0) - (a.heuristic?.score || 0)
+  }).slice(0, maxCandidates)
+
+  const resp = await zenoh.queryWorker('robopolice/worker/avatar/similarity', {
+    suspectAvatarUrl: suspectProfile.avatarURL,
+    suspectAvatarHash: suspectProfile.avatarHash || null,
+    candidates: prioritized.map(item => ({
+      id: item.candidateProfile.userID,
+      avatarUrl: item.candidateProfile.avatarURL,
+      avatarHash: item.candidateProfile.avatarHash || null
+    }))
+  })
+  if (!Array.isArray(resp?.results)) return new Map()
+
+  const simById = new Map()
+  for (const r of resp.results) {
+    if (r?.id && Number.isFinite(Number(r.similarity))) {
+      simById.set(String(r.id), r)
+    }
+  }
+  for (const item of prioritized) {
+    const sim = simById.get(String(item.candidateProfile.userID))
+    if (sim) {
+      applyAvatarPerceptualSignal(item.heuristic, sim, {
+        candidateProfile: item.candidateProfile,
+        suspectProfile
+      })
+    }
+  }
+  return simById
+}
+
 async function findCandidates (guild, suspectProfile, suspectMessages = [], {
   trigger = 'manual',
   now = new Date(),
@@ -2046,7 +2225,8 @@ async function findCandidates (guild, suspectProfile, suspectMessages = [], {
       altDB.getRecentAuthorsMessages(guild.id, suspectProfile.userID, {
         authorLimit: 60,
         perAuthor: 30,
-        days: 30
+        days: 30,
+        now
       }).catch(() => new Map()),
       includeCrossGuild && isCrossGuildAltEnabled() && typeof altDB.getOtherGuildBannedMessages === 'function'
         ? altDB.getOtherGuildBannedMessages(guild.id, suspectProfile.userID, {
@@ -2236,36 +2416,45 @@ async function findCandidates (guild, suspectProfile, suspectMessages = [], {
     }
   }
 
-  // First pass: score every candidate using profiles, messages, and any already-fetched centroids.
-  const scored = []
-  for (const [candidateID, candidateProfile] of candidateMap) {
-    if (offendersOnly && !MOD_STATUSES.has(candidateProfile?.status) && !candidateProfile?.crossGuild) continue
-    const msgs = recentMsgsByAuthor.get(candidateID) || []
-    const candCentroid = centroidByAuthor.get(candidateID) || null
-    const heuristic = scorePair({
-      suspectProfile,
-      candidateProfile,
-      suspectMessages,
-      candidateMessages: msgs,
-      suspectCentroid: candCentroid ? suspectCentroid : null,
-      candidateCentroid: candCentroid,
-      now
-    })
-    scored.push({ candidateProfile, candidateMessages: msgs, heuristic })
-  }
-
-  scored.sort((a, b) => {
+  const sortScored = list => list.sort((a, b) => {
     if (b.heuristic.score !== a.heuristic.score) return b.heuristic.score - a.heuristic.score
     const aMod = MOD_STATUSES.has(a.candidateProfile.status) ? 1 : 0
     const bMod = MOD_STATUSES.has(b.candidateProfile.status) ? 1 : 0
     return bMod - aMod
   })
 
+  // First pass: score every candidate (offloaded to Rust worker in 1 batch when active).
+  const firstPassReqs = []
+  for (const [candidateID, candidateProfile] of candidateMap) {
+    if (offendersOnly && !MOD_STATUSES.has(candidateProfile?.status) && !candidateProfile?.crossGuild) continue
+    const msgs = recentMsgsByAuthor.get(candidateID) || []
+    const candCentroid = centroidByAuthor.get(candidateID) || null
+    firstPassReqs.push({
+      id: candidateID,
+      suspectProfile,
+      candidateProfile,
+      suspectMessages,
+      candidateMessages: msgs,
+      suspectCentroid: candCentroid ? suspectCentroid : null,
+      candidateCentroid: candCentroid
+    })
+  }
+  const firstHeuristics = await scorePairsWithWorker(firstPassReqs, { now })
+  const scored = firstPassReqs.map((req, idx) => ({
+    candidateProfile: req.candidateProfile,
+    candidateMessages: req.candidateMessages,
+    heuristic: firstHeuristics[idx]
+  }))
+
+  sortScored(scored)
+  const avatarSims = await enrichAvatarsWithWorker(suspectProfile, scored)
+  if (avatarSims.size > 0) sortScored(scored)
+
   // Optional pgvector semantic centroid boost + in-domain General Impostors statistical
   // calibration for top candidates (controls for server-specific slang/memes).
   const top = scored.slice(0, Math.max(limit, 8))
   if (suspectMessages.length >= 3) {
-    let rescored = false
+    const rescoreTargets = []
     for (const item of top.slice(0, 8)) {
       if (item.candidateMessages.length < 3) continue
       let candCentroid = centroidByAuthor.get(item.candidateProfile.userID) || null
@@ -2275,26 +2464,35 @@ async function findCandidates (guild, suspectProfile, suspectMessages = [], {
       }
       const impostors = pickImpostorMessages(recentMsgsByAuthor, [suspectProfile.userID, item.candidateProfile.userID])
       if (candCentroid || impostors.length >= 3) {
-        item.heuristic = scorePair({
-          suspectProfile,
-          candidateProfile: item.candidateProfile,
-          suspectMessages,
-          candidateMessages: item.candidateMessages,
-          suspectCentroid: candCentroid ? suspectCentroid : null,
-          candidateCentroid: candCentroid,
-          impostorMessages: impostors.length >= 3 ? impostors : null,
-          now
+        rescoreTargets.push({
+          item,
+          req: {
+            id: item.candidateProfile.userID,
+            suspectProfile,
+            candidateProfile: item.candidateProfile,
+            suspectMessages,
+            candidateMessages: item.candidateMessages,
+            suspectCentroid: candCentroid ? suspectCentroid : null,
+            candidateCentroid: candCentroid,
+            impostorMessages: impostors.length >= 3 ? impostors : null
+          }
         })
-        rescored = true
       }
     }
-    if (rescored) {
-      top.sort((a, b) => {
-        if (b.heuristic.score !== a.heuristic.score) return b.heuristic.score - a.heuristic.score
-        const aMod = MOD_STATUSES.has(a.candidateProfile.status) ? 1 : 0
-        const bMod = MOD_STATUSES.has(b.candidateProfile.status) ? 1 : 0
-        return bMod - aMod
-      })
+    if (rescoreTargets.length > 0) {
+      const updatedHeuristics = await scorePairsWithWorker(rescoreTargets.map(t => t.req), { now })
+      for (let i = 0; i < rescoreTargets.length; i++) {
+        const target = rescoreTargets[i]
+        target.item.heuristic = updatedHeuristics[i]
+        const avSim = avatarSims.get(String(target.item.candidateProfile.userID))
+        if (avSim) {
+          applyAvatarPerceptualSignal(target.item.heuristic, avSim, {
+            candidateProfile: target.item.candidateProfile,
+            suspectProfile
+          })
+        }
+      }
+      sortScored(top)
     }
   }
 
@@ -2388,6 +2586,7 @@ function formatHeuristicBlock (heuristic) {
   if (m.ietKsSimilarity != null) statLines.push(`投稿間隔分布(IET) KS類似度: ${Math.round(m.ietKsSimilarity * 100)}%`)
   if (m.hourSimilarity != null) statLines.push(`活動時間帯(JST) JSD類似度: ${Math.round(m.hourSimilarity * 100)}%`)
   if (m.embeddingSimilarity != null) statLines.push(`意味ベクトル重心コサイン類似度: ${Math.round(m.embeddingSimilarity * 100)}%`)
+  if (m.avatarPerceptualSimilarity != null) statLines.push(`アバター知覚ハッシュ類似度: ${Math.round(m.avatarPerceptualSimilarity * 100)}%`)
   if (statLines.length) {
     lines.push('計量文体・行動統計サマリー（話題・アバター・名前に非依存）:')
     for (const s of statLines) lines.push(`- ${s}`)
@@ -2519,6 +2718,7 @@ function buildDecisionScreenInput ({
 function hasHardNonStyleAnchor (heuristic, candidateProfile, suspectProfile, screen = null) {
   const m = heuristic?.metrics || {}
   if (m.avatarHashMatch) return true
+  if (m.avatarPerceptualSimilarity != null && m.avatarPerceptualSimilarity >= 0.90) return true
   if (m.nameSimilarity != null && m.nameSimilarity >= 0.65) return true
   if (m.crossAccountDeleteReposts > 0) return true
   if (m.inviteMatch) return true
@@ -3046,7 +3246,32 @@ async function sendAltAlert (guild, { suspectProfile, candidateProfile, heuristi
   }).catch(e => global.logger?.warn(`[ALT]: Failed to record alert in guild ${guild.id}: ${e.message}`))
 
   const embed = buildAlertEmbed({ suspectProfile, candidateProfile, heuristic, ai, trigger, lang: 'ja' })
-  return postModeratorAlert(guild, embed)
+  const delivery = await postModeratorAlert(guild, embed)
+  if (zenoh.isEnabled()) {
+    const suspName = suspectProfile.globalName || suspectProfile.username || suspectProfile.userID
+    const candName = candidateProfile.globalName || candidateProfile.username || candidateProfile.userID
+    const isCross = Boolean(candidateProfile?.crossGuild || heuristic?.metrics?.crossGuild)
+    zenoh.publishEvent({
+      guildId: guild.id,
+      kind: 'alt-alert',
+      severity: verdict === 'likely_alt' ? 'high' : 'warn',
+      title: isCross ? `他鯖BAN類似別垢検知: ${suspName}` : `別垢検知アラート: ${suspName}`,
+      summary: summary || `一致候補: ${candName} (スコア ${heuristic.score}/100)`,
+      meta: {
+        verdict,
+        confidence: ai ? ai.confidence : null,
+        score: heuristic.score,
+        trigger,
+        suspectUserId: suspectProfile.userID,
+        suspectName: suspName,
+        candidateUserId: candidateProfile.userID,
+        candidateName: candName,
+        crossGuild: isCross,
+        avatarPerceptualSimilarity: heuristic?.metrics?.avatarPerceptualSimilarity ?? null
+      }
+    })
+  }
+  return delivery
 }
 
 function shouldAlertFromResult ({ ai, heuristic, candidateProfile, suspectProfile } = {}) {
@@ -3084,6 +3309,17 @@ async function onMemberBan (guild, user, { reason = null, at = new Date() } = {}
     at,
     profile: enriched
   })
+  if (zenoh.isEnabled()) {
+    const uname = enriched.globalName || enriched.username || user.id
+    zenoh.publishEvent({
+      guildId: guild.id,
+      kind: 'member',
+      severity: 'warn',
+      title: `メンバーBAN: ${uname}`,
+      summary: reason ? `理由: ${String(reason).slice(0, 200)}` : '',
+      meta: { action: 'ban', userId: user.id, username: uname }
+    })
+  }
 }
 
 async function onMemberUnban (guild, user, { reason = null, at = new Date() } = {}) {
@@ -3104,11 +3340,23 @@ async function onMemberLeave (guild, member, { kicked = false, reason = null, at
   const restricted = hasOffenderRole(member)
   const status = kicked ? 'kicked' : (restricted ? 'restricted' : 'left')
   const effectiveReason = reason || (status === 'restricted' ? '違反者ロール付与のまま退出' : null)
+  const prof = profileFromMember(member) || { userID }
   await altDB.markMemberStatus(guild.id, userID, status, {
     reason: effectiveReason,
     at,
-    profile: profileFromMember(member) || { userID }
+    profile: prof
   })
+  if (zenoh.isEnabled() && (kicked || restricted)) {
+    const uname = prof.globalName || prof.username || userID
+    zenoh.publishEvent({
+      guildId: guild.id,
+      kind: 'member',
+      severity: 'warn',
+      title: kicked ? `メンバーキック: ${uname}` : `制限対象メンバー退出: ${uname}`,
+      summary: effectiveReason || '',
+      meta: { action: status, userId: userID, username: uname }
+    })
+  }
 }
 
 async function onMemberUpdate (guild, member, oldMember, { at = new Date() } = {}) {
@@ -3123,11 +3371,23 @@ async function onMemberUpdate (guild, member, oldMember, { at = new Date() } = {
       const existing = await altDB.getMemberProfile(guild.id, userID).catch(() => null)
       if (existing?.status === 'restricted') return { updated: false }
     }
+    const prof = profileFromMember(member, { status: 'restricted' }) || { userID }
     await altDB.markMemberStatus(guild.id, userID, 'restricted', {
       reason: '違反者ロール付与',
       at,
-      profile: profileFromMember(member, { status: 'restricted' }) || { userID }
+      profile: prof
     })
+    if (zenoh.isEnabled()) {
+      const uname = prof.globalName || prof.username || userID
+      zenoh.publishEvent({
+        guildId: guild.id,
+        kind: 'member',
+        severity: 'warn',
+        title: `違反者ロール付与: ${uname}`,
+        summary: '制限ステータスとして記録しました',
+        meta: { action: 'restricted', userId: userID, username: uname }
+      })
+    }
     return { updated: true, status: 'restricted' }
   }
 
@@ -3730,7 +3990,7 @@ async function compareUsers (guild, userID1, userID2, { now = new Date(), fetchL
     const [cA, cB, dbRecent] = await Promise.all([
       altDB.getAuthorEmbeddingCentroid(suspectProfile.guildID || guild.id, userID1).catch(() => null),
       altDB.getAuthorEmbeddingCentroid(candidateProfile.guildID || guild.id, userID2).catch(() => null),
-      altDB.getRecentAuthorsMessages(guild.id, '', { authorLimit: 20, perAuthor: 25, days: 30 }).catch(() => new Map())
+      altDB.getRecentAuthorsMessages(guild.id, '', { authorLimit: 20, perAuthor: 25, days: 30, now }).catch(() => new Map())
     ])
     suspectCentroid = cA
     candidateCentroid = cB
@@ -3743,16 +4003,18 @@ async function compareUsers (guild, userID1, userID2, { now = new Date(), fetchL
     const picked = pickImpostorMessages(impostorMap, [userID1, userID2])
     if (picked.length >= 3) impostors = picked
   }
-  const heuristic = scorePair({
+  const [heuristic] = await scorePairsWithWorker([{
+    id: `${userID1}:${userID2}`,
     suspectProfile,
     candidateProfile,
     suspectMessages,
     candidateMessages,
     suspectCentroid,
     candidateCentroid,
-    impostorMessages: impostors,
-    now
-  })
+    impostorMessages: impostors
+  }], { now })
+  const tempWrap = [{ candidateProfile, heuristic }]
+  await enrichAvatarsWithWorker(suspectProfile, tempWrap, { maxCandidates: 1 })
   const ai = await analyzeWithGemini({
     guildID: guild.id,
     suspectProfile,
@@ -3805,7 +4067,8 @@ async function scanServer (guild, { scope = 'all', limit = 5, aiVerifyTop = 2, m
     altDB.getRecentAuthorsMessages(guild.id, '', {
       authorLimit: 60,
       perAuthor: 30,
-      days: 30
+      days: 30,
+      now
     }).catch(() => new Map()),
     includeCross && typeof altDB.getOtherGuildBannedMessages === 'function'
       ? altDB.getOtherGuildBannedMessages(guild.id, '', { authorLimit: 40, perAuthor: 30 }).catch(() => new Map())
@@ -3920,7 +4183,7 @@ async function scanServer (guild, { scope = 'all', limit = 5, aiVerifyTop = 2, m
   }
 
   const seenPairs = new Set()
-  const pairs = []
+  const queuedPairs = []
 
   const evalPair = (profileA, profileB) => {
     if (!profileA?.userID || !profileB?.userID || profileA.userID === profileB.userID) return
@@ -3930,25 +4193,13 @@ async function scanServer (guild, { scope = 'all', limit = 5, aiVerifyTop = 2, m
     if (seenPairs.has(key)) return
     seenPairs.add(key)
 
-    const msgsA = msgsByUser.get(profileA.userID) || []
-    const msgsB = msgsByUser.get(profileB.userID) || []
-    const heuristic = scorePair({
+    queuedPairs.push({
+      id: key,
       suspectProfile: profileA,
       candidateProfile: profileB,
-      suspectMessages: msgsA,
-      candidateMessages: msgsB,
-      now
+      suspectMessages: msgsByUser.get(profileA.userID) || [],
+      candidateMessages: msgsByUser.get(profileB.userID) || []
     })
-    if (heuristic.score >= minScore) {
-      pairs.push({
-        suspectProfile: profileA,
-        candidateProfile: profileB,
-        suspectMessages: msgsA,
-        candidateMessages: msgsB,
-        heuristic,
-        ai: null
-      })
-    }
   }
 
   // 1. BAN/kick/offender/leave evasion (local + cross-server banned accounts) via O(A + F)
@@ -4050,6 +4301,26 @@ async function scanServer (guild, { scope = 'all', limit = 5, aiVerifyTop = 2, m
     }
   }
 
+  const pairs = []
+  const BATCH_SIZE = 250
+  for (let start = 0; start < queuedPairs.length; start += BATCH_SIZE) {
+    const chunk = queuedPairs.slice(start, start + BATCH_SIZE)
+    const heuristics = await scorePairsWithWorker(chunk, { now })
+    for (let i = 0; i < chunk.length; i++) {
+      const heuristic = heuristics[i]
+      if (heuristic.score >= minScore) {
+        pairs.push({
+          suspectProfile: chunk[i].suspectProfile,
+          candidateProfile: chunk[i].candidateProfile,
+          suspectMessages: chunk[i].suspectMessages,
+          candidateMessages: chunk[i].candidateMessages,
+          heuristic,
+          ai: null
+        })
+      }
+    }
+  }
+
   pairs.sort((a, b) => {
     if (b.heuristic.score !== a.heuristic.score) return b.heuristic.score - a.heuristic.score
     const aMod = MOD_STATUSES.has(a.candidateProfile.status) ? 1 : 0
@@ -4059,7 +4330,7 @@ async function scanServer (guild, { scope = 'all', limit = 5, aiVerifyTop = 2, m
 
   const topPairs = pairs.slice(0, Math.max(1, Math.min(10, limit)))
 
-  // Calibrate top pairs with pgvector centroids + in-domain General Impostors, then run Stage 2 AI.
+  // Calibrate top pairs with pgvector centroids + in-domain General Impostors + perceptual avatar check, then run Stage 2 AI.
   const centroidCache = new Map()
   const getCentroid = async (targetGuildID, userID) => {
     const cKey = `${targetGuildID}:${userID}`
@@ -4069,10 +4340,9 @@ async function scanServer (guild, { scope = 'all', limit = 5, aiVerifyTop = 2, m
     return vec
   }
 
-  let verified = 0
+  const calTargets = []
   for (const item of topPairs) {
-    if (verified >= aiVerifyTop) break
-    if (item.heuristic.score < 30) break
+    if (item.heuristic.score < 30) continue
     if (item.suspectMessages.length >= 3 && item.candidateMessages.length >= 3) {
       const [cA, cB] = await Promise.all([
         getCentroid(item.suspectProfile.guildID || guild.id, item.suspectProfile.userID),
@@ -4080,18 +4350,40 @@ async function scanServer (guild, { scope = 'all', limit = 5, aiVerifyTop = 2, m
       ])
       const impostors = pickImpostorMessages(msgsByUser, [item.suspectProfile.userID, item.candidateProfile.userID])
       if ((cA && cB) || impostors.length >= 3) {
-        item.heuristic = scorePair({
-          suspectProfile: item.suspectProfile,
-          candidateProfile: item.candidateProfile,
-          suspectMessages: item.suspectMessages,
-          candidateMessages: item.candidateMessages,
-          suspectCentroid: cA && cB ? cA : null,
-          candidateCentroid: cA && cB ? cB : null,
-          impostorMessages: impostors.length >= 3 ? impostors : null,
-          now
+        calTargets.push({
+          item,
+          req: {
+            id: `${item.suspectProfile.userID}:${item.candidateProfile.userID}`,
+            suspectProfile: item.suspectProfile,
+            candidateProfile: item.candidateProfile,
+            suspectMessages: item.suspectMessages,
+            candidateMessages: item.candidateMessages,
+            suspectCentroid: cA && cB ? cA : null,
+            candidateCentroid: cA && cB ? cB : null,
+            impostorMessages: impostors.length >= 3 ? impostors : null
+          }
         })
       }
     }
+  }
+  if (calTargets.length > 0) {
+    const calHeuristics = await scorePairsWithWorker(calTargets.map(t => t.req), { now })
+    for (let i = 0; i < calTargets.length; i++) {
+      calTargets[i].item.heuristic = calHeuristics[i]
+    }
+  }
+
+  if (zenoh.isWorkerEnabled()) {
+    for (const item of topPairs.slice(0, 5)) {
+      if (item.heuristic.score < 30) continue
+      await enrichAvatarsWithWorker(item.suspectProfile, [item], { maxCandidates: 1 })
+    }
+  }
+
+  let verified = 0
+  for (const item of topPairs) {
+    if (verified >= aiVerifyTop) break
+    if (item.heuristic.score < 30) break
     item.ai = await analyzeWithGemini({
       guildID: guild.id,
       suspectProfile: item.suspectProfile,
@@ -4172,6 +4464,9 @@ module.exports = {
   detectCrossAccountDeleteRepost,
   analyzeSelfDeleteBehavior,
   scorePair,
+  applyAvatarPerceptualSignal,
+  scorePairsWithWorker,
+  enrichAvatarsWithWorker,
   resolveProfile,
   readableChannelsOf,
   mergeMessageLists,

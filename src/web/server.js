@@ -8,7 +8,9 @@
 const http = require('http')
 const fs = require('fs')
 const path = require('path')
+const cluster = require('cluster')
 const websub = require('../miscellaneous/websub')
+const zenoh = require('../miscellaneous/zenoh')
 const { createApiHandler, sendJson } = require('./api')
 
 const PUBLIC_DIR = path.resolve(__dirname, 'public')
@@ -67,7 +69,19 @@ function serveFile (res, filePath, method = 'GET') {
   res.end(method === 'HEAD' ? undefined : buf)
 }
 
-function createHandler ({ apiHandler = null, websubStore = null, websubRelay = undefined, publicDir = PUBLIC_DIR } = {}) {
+function disabledZenohStatus () {
+  return {
+    enabled: zenoh.isEnabled(),
+    connected: false,
+    workerOnline: false,
+    bot: null,
+    worker: null,
+    recentCount: 0,
+    clientCount: 0
+  }
+}
+
+function createHandler ({ apiHandler = null, websubStore = null, websubRelay = undefined, zenohHub = null, disabledStreams = null, publicDir = PUBLIC_DIR } = {}) {
   const handleApi = apiHandler || createApiHandler()
   let cachedYoutubeStore = websubStore
   const getYoutubeStore = () => {
@@ -89,7 +103,8 @@ function createHandler ({ apiHandler = null, websubStore = null, websubRelay = u
         ok: true,
         webDashboard: isEnabled(),
         websub: websub.enabled(),
-        uptimeSec: Math.floor(process.uptime())
+        uptimeSec: Math.floor(process.uptime()),
+        zenoh: zenohHub ? zenohHub.getStatus() : disabledZenohStatus()
       })
     }
 
@@ -107,6 +122,36 @@ function createHandler ({ apiHandler = null, websubStore = null, websubRelay = u
     if (!isEnabled()) {
       res.writeHead(404, SECURITY_HEADERS).end()
       return
+    }
+
+    if (pathname === '/api/events/stream') {
+      if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+      if (zenohHub) {
+        zenohHub.attachClient(req, res, { guildId: url.searchParams.get('guildId') || null })
+      } else {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no'
+        })
+        res.flushHeaders?.()
+        res.write(`retry: 30000\nevent: snapshot\ndata: ${JSON.stringify({ enabled: false, connected: false, statuses: { bot: null, worker: null }, feed: [] })}\n\n`)
+        if (disabledStreams) {
+          disabledStreams.add(res)
+          const cleanup = () => disabledStreams.delete(res)
+          req.on?.('close', cleanup)
+          res.on?.('close', cleanup)
+        } else {
+          res.end()
+        }
+      }
+      return
+    }
+
+    if (pathname === '/api/realtime/status') {
+      if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+      return sendJson(res, 200, zenohHub ? zenohHub.getStatus() : disabledZenohStatus())
     }
 
     if (pathname === '/api' || pathname.startsWith('/api/')) {
@@ -139,13 +184,32 @@ function createHandler ({ apiHandler = null, websubStore = null, websubRelay = u
 }
 
 function createServer (options = {}) {
-  const handler = createHandler(options)
-  return http.createServer((req, res) => {
+  const disabledStreams = new Set()
+  const handler = createHandler({ ...options, disabledStreams })
+  const server = http.createServer((req, res) => {
     handler(req, res).catch(e => {
       global.logger?.warn?.(`[WEB]: Unhandled HTTP error: ${e.message}`)
       if (!res.headersSent) res.writeHead(500, SECURITY_HEADERS).end('Internal Server Error')
     })
   })
+  server.on('close', () => {
+    for (const r of disabledStreams) {
+      try { r.end() } catch (_) {}
+    }
+    disabledStreams.clear()
+  })
+  return server
+}
+
+function currentBotStatus () {
+  return {
+    online: true,
+    uptimeSec: Math.floor(process.uptime()),
+    memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+    workers: Object.keys(cluster.workers || {}).length,
+    pid: process.pid,
+    workerEnabled: zenoh.isWorkerEnabled()
+  }
 }
 
 function start (options = {}) {
@@ -153,15 +217,41 @@ function start (options = {}) {
   const websubOn = websub.enabled()
   if (!dashboardOn && !websubOn) return null
 
-  const server = createServer(options)
+  const ownedHub = dashboardOn && !options.zenohHub && zenoh.isEnabled()
+    ? zenoh.createEventHub()
+    : null
+  const zenohHub = options.zenohHub || ownedHub
+
+  const server = createServer({ ...options, zenohHub })
   const port = options.port ?? portOf()
   const host = options.host ?? '0.0.0.0'
+  let statusTimer = null
+
   server.listen(port, host, () => {
     const features = []
     if (dashboardOn) features.push('Web Dashboard')
     if (websubOn) features.push(`YouTube WebSub (${websub.callbackURL()})`)
+    if (zenohHub) features.push('Zenoh Realtime Hub')
     global.logger?.startup?.(`[WEB]: Listening on http://${host}:${port} [${features.join(' + ')}]`)
+
+    if (ownedHub) ownedHub.start()
+    if (dashboardOn && zenoh.isEnabled()) {
+      zenoh.publishBotStatus(currentBotStatus())
+      statusTimer = setInterval(() => {
+        zenoh.publishBotStatus(currentBotStatus())
+      }, 30 * 1000)
+      statusTimer.unref?.()
+    }
   })
+
+  server.on('close', () => {
+    if (statusTimer) {
+      clearInterval(statusTimer)
+      statusTimer = null
+    }
+    if (ownedHub) ownedHub.stop()
+  })
+
   if (websubOn) websub.startRenewLoop(options.websubStore || null)
   return server
 }

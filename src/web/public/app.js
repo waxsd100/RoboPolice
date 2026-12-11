@@ -4,11 +4,20 @@
 
   const ROUTES = {
     overview: { title: '概要', subtitle: 'モデレーション状況・AI利用状況・知識ベースのリアルタイム概要' },
+    live: { title: 'ライブ司令室', subtitle: 'Zenoh イベントストリームと Rust 解析ワーカー稼働状況のリアルタイム監視' },
     alerts: { title: '別垢・BAN検知アラート', subtitle: 'AI・ルールによる別垢/BAN回避検知の精査、証拠確認、Wick処罰コマンド発行' },
     bans: { title: '他鯖BAN・要注意ユーザー', subtitle: 'サーバー横断のBANリスト・プロフィール・メッセージ＆削除スナップショット検索' },
     mentions: { title: 'AIメンションログ・コスト', subtitle: 'メンション返信履歴、プロンプト・ツール実行履歴、トークン消費・推定コスト集計' },
     knowledge: { title: '知識ベース', subtitle: 'Wiki・X・Discord・Web知識ファクト、サーバー内輪ネタ、YouTube動画要約、カスタム絵文字' },
     settings: { title: 'サーバー設定・AIモデル', subtitle: 'タスク別AIモデル、モデレーション・安全設定、トークン上限、監査ログ出力先の管理' }
+  }
+
+  const LIVE_KIND_LABEL = {
+    'alt-alert': ['別垢検知', 'badge-danger'],
+    'cross-ban': ['他鯖BAN', 'badge-danger'],
+    'ai-log': ['AIログ', 'badge-info'],
+    member: ['メンバー', 'badge-warn'],
+    live: ['配信', 'badge-ok']
   }
 
   const VERDICT_LABEL = {
@@ -57,7 +66,16 @@
     knowledgeTab: 'facts',
     knowledgeFilter: { source: '', hasSummary: '', q: '', offset: 0 },
     settingsGuildId: '',
-    settingsData: null
+    settingsData: null,
+    live: {
+      enabled: false,
+      connected: false,
+      paused: false,
+      filterKind: '',
+      feed: [],
+      statuses: { bot: null, worker: null },
+      eventSource: null
+    }
   }
 
   const $ = id => document.getElementById(id)
@@ -288,6 +306,7 @@
     root.innerHTML = '<div class="loading-state">データを読み込んでいます…</div>'
     try {
       if (state.route === 'overview') await renderOverview(root)
+      else if (state.route === 'live') await renderLive(root)
       else if (state.route === 'alerts') await renderAlerts(root)
       else if (state.route === 'bans') await renderBans(root)
       else if (state.route === 'mentions') await renderMentions(root)
@@ -377,6 +396,7 @@
       : '<div class="empty-state">直近のエラー・拒否はありません</div>'
 
     root.innerHTML = `
+      <div id="overview-live-ticker" class="live-ticker-bar"></div>
       <section class="kpi-grid">
         <div class="kpi-card">
           <div class="kpi-label">未確認アラート</div>
@@ -435,6 +455,7 @@
     `
 
     bindCommonClicks(root)
+    updateOverviewTicker()
   }
 
   // ==================== 2. ALERTS ====================
@@ -1750,11 +1771,344 @@
     renderGuildSelector()
   }
 
+  function isStatusFresh (st, maxAgeMs = 60000) {
+    if (!st || typeof st !== 'object' || st.online === false) return false
+    if (!st.ts) return true
+    const age = Date.now() - Date.parse(st.ts)
+    return Number.isFinite(age) && age <= maxAgeMs
+  }
+
+  function matchesCurrentGuild (ev) {
+    if (!state.guildId) return true
+    if (!ev || !ev.guildId || ev.guildId === 'global') return true
+    return ev.guildId === state.guildId
+  }
+
+  function updateRealtimeIndicators () {
+    const zDot = $('zenoh-dot')
+    const zLabel = $('zenoh-label')
+    const wDot = $('worker-dot')
+    const wLabel = $('worker-label')
+    const navDot = $('nav-live-dot')
+
+    if (!state.live.enabled) {
+      if (zDot) zDot.className = 'status-dot'
+      if (zLabel) zLabel.textContent = 'Zenoh: 無効'
+      if (navDot) navDot.className = 'live-nav-dot'
+      if (wDot) wDot.className = 'status-dot'
+      if (wLabel) wLabel.textContent = 'Rust Worker: 無効'
+      return
+    }
+
+    if (state.live.connected) {
+      if (zDot) zDot.className = 'status-dot online'
+      if (zLabel) zLabel.textContent = 'Zenoh: ライブ接続中'
+      if (navDot) navDot.className = 'live-nav-dot online'
+    } else {
+      if (zDot) zDot.className = 'status-dot warn'
+      if (zLabel) zLabel.textContent = 'Zenoh: 再接続待ち'
+      if (navDot) navDot.className = 'live-nav-dot warn'
+    }
+
+    const workerOk = isStatusFresh(state.live.statuses.worker)
+    if (wDot) wDot.className = workerOk ? 'status-dot online' : 'status-dot warn'
+    if (wLabel) wLabel.textContent = workerOk ? 'Rust Worker: 稼働中' : 'Rust Worker: JSフォールバック'
+  }
+
+  function updateOverviewTicker () {
+    const el = $('overview-live-ticker')
+    if (!el) return
+    const items = state.live.feed.filter(matchesCurrentGuild)
+    if (!state.live.enabled) {
+      el.innerHTML = `
+        <div class="live-ticker-inner muted">
+          <span>Zenoh リアルタイム配信は未設定です（<code>ZENOH_REST_URL</code> 未設定）</span>
+          <button type="button" class="btn btn-sm btn-ghost" data-live-nav="live">司令室を見る</button>
+        </div>
+      `
+    } else if (items.length > 0) {
+      const latest = items[0]
+      const [kindLabel, kindCls] = LIVE_KIND_LABEL[latest.kind] || [latest.kind || 'イベント', 'badge-neutral']
+      const statusCls = state.live.connected ? 'badge-ok' : 'badge-warn'
+      const statusText = state.live.connected ? 'LIVE' : '再接続中'
+      el.innerHTML = `
+        <div class="live-ticker-inner">
+          <span class="badge ${statusCls}">${statusText}</span>
+          ${badge(kindLabel, kindCls)}
+          <strong class="live-ticker-title">${escapeHtml(latest.title || '')}</strong>
+          <span class="muted live-ticker-time">${escapeHtml(fmtDate(latest.ts))}</span>
+          <button type="button" class="btn btn-sm btn-ghost" data-live-nav="live">ライブ司令室へ</button>
+        </div>
+      `
+    } else {
+      const statusCls = state.live.connected ? 'badge-ok' : 'badge-warn'
+      const statusText = state.live.connected ? 'LIVE' : '待機中'
+      el.innerHTML = `
+        <div class="live-ticker-inner">
+          <span class="badge ${statusCls}">${statusText}</span>
+          <span class="muted">Zenoh イベントストリーム接続済み — 新着イベントはここに即時表示されます</span>
+          <button type="button" class="btn btn-sm btn-ghost" data-live-nav="live">ライブ司令室へ</button>
+        </div>
+      `
+    }
+    const navBtn = el.querySelector('[data-live-nav]')
+    if (navBtn) navBtn.addEventListener('click', () => navigate('live'))
+  }
+
+  function formatMetaChips (meta) {
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return ''
+    const chips = []
+    for (const [k, v] of Object.entries(meta)) {
+      if (v === null || v === undefined || v === '' || typeof v === 'object') continue
+      chips.push(`<span class="live-meta-chip">${escapeHtml(k)}: ${escapeHtml(String(v))}</span>`)
+      if (chips.length >= 6) break
+    }
+    return chips.join('')
+  }
+
+  function liveItemHtml (ev) {
+    const [kindLabel, kindCls] = LIVE_KIND_LABEL[ev.kind] || [ev.kind || 'イベント', 'badge-neutral']
+    const sevCls = ev.severity === 'high'
+      ? 'sev-high'
+      : ev.severity === 'warn'
+        ? 'sev-warn'
+        : ev.severity === 'ok'
+          ? 'sev-ok'
+          : 'sev-info'
+    const guildObj = state.guilds.find(g => g.id === ev.guildId)
+    const guildLabel = ev.guildId === 'global' ? '全体' : (guildObj?.name || ev.guildId || '不明')
+    const metaHtml = formatMetaChips(ev.meta)
+    let targetRoute = ''
+    let targetLabel = ''
+    if (ev.kind === 'alt-alert') {
+      targetRoute = 'alerts'
+      targetLabel = 'アラート確認'
+    } else if (ev.kind === 'cross-ban') {
+      targetRoute = 'bans'
+      targetLabel = 'BAN一覧'
+    } else if (ev.kind === 'ai-log') {
+      targetRoute = 'mentions'
+      targetLabel = 'AIログ'
+    }
+
+    return `
+      <div class="live-item ${sevCls}">
+        <div class="live-item-head">
+          <div class="live-item-badges">
+            ${badge(kindLabel, kindCls)}
+            <span class="muted">${escapeHtml(guildLabel)}</span>
+          </div>
+          <span class="muted mono">${escapeHtml(fmtDate(ev.ts))}</span>
+        </div>
+        <div class="live-item-title">${escapeHtml(ev.title || kindLabel)}</div>
+        ${ev.summary ? `<div class="live-item-summary">${escapeHtml(ev.summary)}</div>` : ''}
+        <div class="live-item-foot">
+          <div class="live-item-meta">${metaHtml}</div>
+          ${targetRoute ? `<button type="button" class="btn btn-sm btn-ghost" data-live-route="${targetRoute}">${escapeHtml(targetLabel)}</button>` : ''}
+        </div>
+      </div>
+    `
+  }
+
+  function updateLiveStatusSummary () {
+    const el = $('live-status-summary')
+    if (!el) return
+    const worker = state.live.statuses.worker
+    const bot = state.live.statuses.bot
+    const workerOk = isStatusFresh(worker)
+    const botOk = isStatusFresh(bot)
+    el.innerHTML = `
+      <div class="live-status-cards">
+        <div class="kpi-card">
+          <div class="kpi-label">Zenoh ブローカー</div>
+          <div class="kpi-value">${state.live.enabled ? (state.live.connected ? '接続中' : '再接続待ち') : '無効'}</div>
+          <div class="kpi-sub">Master SSE ストリーム (${state.live.paused ? '一時停止中' : '自動更新'})</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Rust 解析ワーカー</div>
+          <div class="kpi-value">${state.live.enabled ? (workerOk ? 'オンライン' : 'オフライン') : '無効'}</div>
+          <div class="kpi-sub">${workerOk ? `v${escapeHtml(worker?.version || '0.1.0')} / threads=${escapeHtml(String(worker?.threads ?? '—'))}` : 'JS フォールバックで継続'}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Discord Bot ハートビート</div>
+          <div class="kpi-value">${state.live.enabled ? (botOk ? 'オンライン' : '待機中') : 'N/A'}</div>
+          <div class="kpi-sub">${bot?.ts ? `最終: ${escapeHtml(fmtDate(bot.ts))}` : 'ステータス未受信'}</div>
+        </div>
+      </div>
+    `
+  }
+
+  function updateLiveDom () {
+    updateLiveStatusSummary()
+    const timeline = $('live-timeline')
+    if (!timeline) return
+    const filtered = state.live.feed.filter(ev => {
+      if (!matchesCurrentGuild(ev)) return false
+      if (state.live.filterKind && ev.kind !== state.live.filterKind) return false
+      return true
+    })
+    if (filtered.length === 0) {
+      timeline.innerHTML = `
+        <div class="empty-state">
+          ${state.live.enabled ? '一致するリアルタイムイベントはまだありません。イベント発生時に自動追加されます。' : '<code>ZENOH_REST_URL</code> が未設定のため Zenoh ストリームは無効です。'}
+        </div>
+      `
+      return
+    }
+    timeline.innerHTML = filtered.map(liveItemHtml).join('')
+    timeline.querySelectorAll('[data-live-route]').forEach(btn => {
+      btn.addEventListener('click', () => navigate(btn.dataset.liveRoute))
+    })
+  }
+
+  async function renderLive (root) {
+    try {
+      const rt = await api('/api/realtime/status')
+      state.live.enabled = Boolean(rt.enabled)
+      state.live.connected = Boolean(rt.enabled && rt.connected)
+      if (rt.bot) state.live.statuses.bot = rt.bot
+      if (rt.worker) state.live.statuses.worker = rt.worker
+      updateRealtimeIndicators()
+    } catch (_) {}
+
+    const kinds = [
+      ['', 'すべて'],
+      ['alt-alert', '別垢検知'],
+      ['cross-ban', '他鯖BAN'],
+      ['ai-log', 'AIログ'],
+      ['member', 'メンバー'],
+      ['live', '配信']
+    ]
+
+    root.innerHTML = `
+      <div id="live-status-summary"></div>
+      <section class="panel" style="margin-top:16px">
+        <div class="panel-header live-controls">
+          <div class="live-filter-pills">
+            ${kinds.map(([k, label]) => `
+              <button type="button" class="btn btn-sm ${state.live.filterKind === k ? 'btn-primary' : 'btn-ghost'}" data-live-kind="${escapeHtml(k)}">${escapeHtml(label)}</button>
+            `).join('')}
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" id="live-pause-btn" class="btn btn-sm btn-ghost">${state.live.paused ? '受信再開' : '一時停止'}</button>
+            <button type="button" id="live-clear-btn" class="btn btn-sm btn-ghost">表示クリア</button>
+            <button type="button" id="live-reconnect-btn" class="btn btn-sm btn-ghost">再接続</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div id="live-timeline" class="live-timeline"></div>
+        </div>
+      </section>
+    `
+
+    root.querySelectorAll('[data-live-kind]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.live.filterKind = btn.dataset.liveKind || ''
+        root.querySelectorAll('[data-live-kind]').forEach(b => {
+          b.className = `btn btn-sm ${state.live.filterKind === (b.dataset.liveKind || '') ? 'btn-primary' : 'btn-ghost'}`
+        })
+        updateLiveDom()
+      })
+    })
+    $('live-pause-btn').addEventListener('click', () => {
+      state.live.paused = !state.live.paused
+      $('live-pause-btn').textContent = state.live.paused ? '受信再開' : '一時停止'
+      updateLiveStatusSummary()
+    })
+    $('live-clear-btn').addEventListener('click', () => {
+      state.live.feed = []
+      updateOverviewTicker()
+      updateLiveDom()
+    })
+    $('live-reconnect-btn').addEventListener('click', () => {
+      startLiveStream()
+    })
+
+    updateLiveDom()
+  }
+
+  function startLiveStream () {
+    if (state.live.eventSource) {
+      try { state.live.eventSource.close() } catch (_) {}
+      state.live.eventSource = null
+    }
+    if (typeof window.EventSource !== 'function') return
+
+    const url = `/api/events/stream${qs({ guildId: state.guildId })}`
+    const es = new window.EventSource(url)
+    state.live.eventSource = es
+
+    es.addEventListener('snapshot', e => {
+      let data
+      try { data = JSON.parse(e.data) } catch (_) { return }
+      state.live.enabled = Boolean(data.enabled)
+      state.live.connected = Boolean(data.enabled && data.connected)
+      if (data.statuses && typeof data.statuses === 'object') {
+        if (data.statuses.bot) state.live.statuses.bot = data.statuses.bot
+        if (data.statuses.worker) state.live.statuses.worker = data.statuses.worker
+      }
+      if (Array.isArray(data.feed)) {
+        state.live.feed = data.feed.slice(0, 100)
+      }
+      updateRealtimeIndicators()
+      updateOverviewTicker()
+      updateLiveDom()
+      if (!data.enabled) {
+        try { es.close() } catch (_) {}
+        if (state.live.eventSource === es) state.live.eventSource = null
+      }
+    })
+
+    es.addEventListener('rp-event', e => {
+      let ev
+      try { ev = JSON.parse(e.data) } catch (_) { return }
+      state.live.enabled = true
+      state.live.connected = true
+      if (!state.live.paused) {
+        const key = ev.id || `${ev.ts}:${ev.kind}:${ev.title}`
+        const deduped = state.live.feed.filter(x => (x.id || `${x.ts}:${x.kind}:${x.title}`) !== key)
+        state.live.feed = [ev, ...deduped].slice(0, 100)
+      }
+      updateRealtimeIndicators()
+      updateOverviewTicker()
+      updateLiveDom()
+      if (ev.kind === 'alt-alert') loadGuilds().catch(() => {})
+    })
+
+    es.addEventListener('status', e => {
+      let data
+      try { data = JSON.parse(e.data) } catch (_) { return }
+      state.live.enabled = true
+      state.live.connected = true
+      if (data.statuses && typeof data.statuses === 'object') {
+        if (data.statuses.bot) state.live.statuses.bot = data.statuses.bot
+        if (data.statuses.worker) state.live.statuses.worker = data.statuses.worker
+      } else if (data.name && data.status) {
+        state.live.statuses[data.name] = data.status
+      }
+      updateRealtimeIndicators()
+      updateLiveStatusSummary()
+    })
+
+    es.onerror = () => {
+      state.live.connected = false
+      updateRealtimeIndicators()
+      updateLiveStatusSummary()
+    }
+  }
+
   async function checkHealth () {
     try {
       const h = await api('/healthz')
       $('health-dot').className = 'status-dot online'
       $('health-label').textContent = h.websub ? '稼働中 (WebSub有効)' : '稼働中'
+      if (h.zenoh && typeof h.zenoh === 'object') {
+        state.live.enabled = Boolean(h.zenoh.enabled)
+        state.live.connected = Boolean(h.zenoh.connected)
+        if (h.zenoh.bot) state.live.statuses.bot = h.zenoh.bot
+        if (h.zenoh.worker) state.live.statuses.worker = h.zenoh.worker
+        updateRealtimeIndicators()
+      }
     } catch (_) {
       $('health-dot').className = 'status-dot error'
       $('health-label').textContent = '接続エラー'
@@ -1775,6 +2129,7 @@
       state.mentionsFilter.offset = 0
       state.knowledgeFilter.offset = 0
       updateAlertBadge()
+      startLiveStream()
       renderCurrentView()
     })
     $('refresh-btn').addEventListener('click', async () => {
@@ -1802,6 +2157,8 @@
     } catch (e) {
       toast(`初期データの取得に失敗しました: ${e.message}`, 'error')
     }
+    updateRealtimeIndicators()
+    startLiveStream()
     navigate(state.route, { push: false })
   }
 

@@ -37,6 +37,11 @@
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><rect x="2.5" y="2.5" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="1.6"/><rect x="11.5" y="2.5" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="1.6"/><rect x="2.5" y="11.5" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="1.6"/><rect x="11.5" y="11.5" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="1.6"/></svg>
           <span>概要</span>
         </button>
+        <button class="nav-item" data-route="live" id="nav-live" type="button">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><path d="M2.5 10.5H5.5L7.5 5.5L10.5 14.5L13 8.5L14.5 10.5H17.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>ライブ司令室</span>
+          <span id="nav-live-dot" class="live-nav-dot hidden" title="Zenohストリーム受信中"></span>
+        </button>
         <button class="nav-item" data-route="alerts" id="nav-alerts" type="button">
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><path d="M10 2.5L17.5 16H2.5L10 2.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M10 8V11.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="10" cy="14" r="0.9" fill="currentColor"/></svg>
           <span>別垢・BAN検知</span>
@@ -61,9 +66,19 @@
       </nav>
 
       <div class="sidebar-footer">
-        <div class="status-line">
-          <span class="status-dot" id="health-dot"></span>
-          <span id="health-label">接続確認中…</span>
+        <div class="status-stack">
+          <div class="status-line">
+            <span class="status-dot" id="health-dot"></span>
+            <span id="health-label">接続確認中…</span>
+          </div>
+          <div class="status-line small">
+            <span class="status-dot" id="zenoh-dot"></span>
+            <span id="zenoh-label">Zenoh: 確認中</span>
+          </div>
+          <div class="status-line small">
+            <span class="status-dot" id="worker-dot"></span>
+            <span id="worker-label">Worker: 確認中</span>
+          </div>
         </div>
         <button id="theme-toggle-btn" class="ghost-btn small" type="button" aria-label="テーマ切替">ライト表示</button>
       </div>

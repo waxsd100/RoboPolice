@@ -9,6 +9,7 @@
 const http = require('http')
 const crypto = require('crypto')
 const cluster = require('cluster')
+const zenoh = require('./zenoh')
 
 const HUB = 'https://pubsubhubbub.appspot.com/subscribe'
 const PATH = '/youtube/websub'
@@ -104,7 +105,23 @@ async function handle (req, res, { store, relay = n => broadcast({ type: 'youtub
     // 2xx as the WebSub spec asks, so a forger learns nothing.
     if (validSignature(body, req.headers['x-hub-signature'])) {
       const notification = parseNotification(body.toString('utf8'))
-      if (notification) relay(notification)
+      if (notification) {
+        relay(notification)
+        if (zenoh.isEnabled()) {
+          zenoh.publishEvent({
+            guildId: 'global',
+            kind: 'live',
+            severity: 'info',
+            title: `YouTube WebSub プッシュ受信 (${notification.channelID})`,
+            summary: notification.videoID ? `videoId: ${notification.videoID}` : 'チャンネル更新通知',
+            meta: {
+              source: 'websub',
+              channelId: notification.channelID,
+              videoId: notification.videoID || null
+            }
+          })
+        }
+      }
     }
     res.writeHead(204).end()
     return
