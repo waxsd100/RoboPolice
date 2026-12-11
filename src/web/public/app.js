@@ -1794,7 +1794,7 @@
     if (!state.live.enabled) {
       if (zDot) zDot.className = 'status-dot'
       if (zLabel) zLabel.textContent = 'Zenoh: 無効'
-      if (navDot) navDot.className = 'live-nav-dot'
+      if (navDot) navDot.className = 'live-nav-dot hidden'
       if (wDot) wDot.className = 'status-dot'
       if (wLabel) wLabel.textContent = 'Rust Worker: 無効'
       return
@@ -1823,7 +1823,7 @@
       el.innerHTML = `
         <div class="live-ticker-inner muted">
           <span>Zenoh リアルタイム配信は未設定です（<code>ZENOH_REST_URL</code> 未設定）</span>
-          <button type="button" class="btn btn-sm btn-ghost" data-live-nav="live">司令室を見る</button>
+          <button type="button" class="secondary-btn btn-sm live-ticker-btn" data-live-nav="live">司令室を見る</button>
         </div>
       `
     } else if (items.length > 0) {
@@ -1837,7 +1837,7 @@
           ${badge(kindLabel, kindCls)}
           <strong class="live-ticker-title">${escapeHtml(latest.title || '')}</strong>
           <span class="muted live-ticker-time">${escapeHtml(fmtDate(latest.ts))}</span>
-          <button type="button" class="btn btn-sm btn-ghost" data-live-nav="live">ライブ司令室へ</button>
+          <button type="button" class="secondary-btn btn-sm live-ticker-btn" data-live-nav="live">ライブ司令室へ</button>
         </div>
       `
     } else {
@@ -1847,7 +1847,7 @@
         <div class="live-ticker-inner">
           <span class="badge ${statusCls}">${statusText}</span>
           <span class="muted">Zenoh イベントストリーム接続済み — 新着イベントはここに即時表示されます</span>
-          <button type="button" class="btn btn-sm btn-ghost" data-live-nav="live">ライブ司令室へ</button>
+          <button type="button" class="secondary-btn btn-sm live-ticker-btn" data-live-nav="live">ライブ司令室へ</button>
         </div>
       `
     }
@@ -1904,7 +1904,7 @@
         ${ev.summary ? `<div class="live-item-summary">${escapeHtml(ev.summary)}</div>` : ''}
         <div class="live-item-foot">
           <div class="live-item-meta">${metaHtml}</div>
-          ${targetRoute ? `<button type="button" class="btn btn-sm btn-ghost" data-live-route="${targetRoute}">${escapeHtml(targetLabel)}</button>` : ''}
+          ${targetRoute ? `<button type="button" class="ghost-btn btn-sm" data-live-route="${targetRoute}">${escapeHtml(targetLabel)}</button>` : ''}
         </div>
       </div>
     `
@@ -1921,18 +1921,18 @@
       <div class="live-status-cards">
         <div class="kpi-card">
           <div class="kpi-label">Zenoh ブローカー</div>
-          <div class="kpi-value">${state.live.enabled ? (state.live.connected ? '接続中' : '再接続待ち') : '無効'}</div>
-          <div class="kpi-sub">Master SSE ストリーム (${state.live.paused ? '一時停止中' : '自動更新'})</div>
+          <div class="kpi-value ${state.live.enabled ? (state.live.connected ? 'live-val-ok' : 'live-val-warn') : 'muted'}">${state.live.enabled ? (state.live.connected ? '接続中' : '再接続待ち') : '無効'}</div>
+          <div class="kpi-meta">Master SSE ストリーム (${state.live.paused ? '一時停止中' : '自動更新'})</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">Rust 解析ワーカー</div>
-          <div class="kpi-value">${state.live.enabled ? (workerOk ? 'オンライン' : 'オフライン') : '無効'}</div>
-          <div class="kpi-sub">${workerOk ? `v${escapeHtml(worker?.version || '0.1.0')} / threads=${escapeHtml(String(worker?.threads ?? '—'))}` : 'JS フォールバックで継続'}</div>
+          <div class="kpi-value ${state.live.enabled ? (workerOk ? 'live-val-ok' : 'live-val-warn') : 'muted'}">${state.live.enabled ? (workerOk ? 'オンライン' : 'オフライン') : '無効'}</div>
+          <div class="kpi-meta">${workerOk ? `v${escapeHtml(worker?.version || '0.1.0')} / threads=${escapeHtml(String(worker?.threads ?? '—'))}` : 'JS フォールバックで継続'}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">Discord Bot ハートビート</div>
-          <div class="kpi-value">${state.live.enabled ? (botOk ? 'オンライン' : '待機中') : 'N/A'}</div>
-          <div class="kpi-sub">${bot?.ts ? `最終: ${escapeHtml(fmtDate(bot.ts))}` : 'ステータス未受信'}</div>
+          <div class="kpi-value ${state.live.enabled ? (botOk ? 'live-val-ok' : 'live-val-warn') : 'muted'}">${state.live.enabled ? (botOk ? 'オンライン' : '待機中') : 'N/A'}</div>
+          <div class="kpi-meta">${bot?.ts ? `最終: ${escapeHtml(fmtDate(bot.ts))}` : 'ステータス未受信'}</div>
         </div>
       </div>
     `
@@ -1986,13 +1986,13 @@
         <div class="panel-header live-controls">
           <div class="live-filter-pills">
             ${kinds.map(([k, label]) => `
-              <button type="button" class="btn btn-sm ${state.live.filterKind === k ? 'btn-primary' : 'btn-ghost'}" data-live-kind="${escapeHtml(k)}">${escapeHtml(label)}</button>
+              <button type="button" class="${state.live.filterKind === k ? 'primary-btn' : 'ghost-btn'} btn-sm" data-live-kind="${escapeHtml(k)}">${escapeHtml(label)}</button>
             `).join('')}
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" id="live-pause-btn" class="btn btn-sm btn-ghost">${state.live.paused ? '受信再開' : '一時停止'}</button>
-            <button type="button" id="live-clear-btn" class="btn btn-sm btn-ghost">表示クリア</button>
-            <button type="button" id="live-reconnect-btn" class="btn btn-sm btn-ghost">再接続</button>
+            <button type="button" id="live-pause-btn" class="secondary-btn btn-sm">${state.live.paused ? '受信再開' : '一時停止'}</button>
+            <button type="button" id="live-clear-btn" class="secondary-btn btn-sm">表示クリア</button>
+            <button type="button" id="live-reconnect-btn" class="secondary-btn btn-sm">再接続</button>
           </div>
         </div>
         <div class="panel-body">
@@ -2005,7 +2005,7 @@
       btn.addEventListener('click', () => {
         state.live.filterKind = btn.dataset.liveKind || ''
         root.querySelectorAll('[data-live-kind]').forEach(b => {
-          b.className = `btn btn-sm ${state.live.filterKind === (b.dataset.liveKind || '') ? 'btn-primary' : 'btn-ghost'}`
+          b.className = `${state.live.filterKind === (b.dataset.liveKind || '') ? 'primary-btn' : 'ghost-btn'} btn-sm`
         })
         updateLiveDom()
       })

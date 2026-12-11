@@ -1042,9 +1042,24 @@ a:hover { text-decoration: underline; }
   width: 8px;
   height: 8px;
   border-radius: 50%;
+  background: var(--text-muted);
+}
+.live-nav-dot.online {
   background: var(--ok);
   box-shadow: 0 0 0 3px var(--ok-soft);
 }
+.live-nav-dot.warn {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px var(--warn-soft);
+}
+
+.live-status-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+.live-val-ok { color: var(--ok); }
+.live-val-warn { color: var(--warn); }
 
 .live-ticker-bar {
   display: flex;
@@ -1063,20 +1078,29 @@ a:hover { text-decoration: underline; }
   border-color: var(--accent);
   background: var(--bg-elevated);
 }
-.live-ticker-left {
+.live-ticker-inner {
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
-  flex: 1;
+  width: 100%;
+  flex-wrap: wrap;
 }
-.live-ticker-text {
+.live-ticker-title {
   font-size: 13px;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
 }
+.live-ticker-time {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.live-ticker-btn { margin-left: auto; }
 
 .live-controls {
   display: flex;
@@ -1131,6 +1155,14 @@ a:hover { text-decoration: underline; }
   color: var(--text-secondary);
   word-break: break-word;
 }
+.live-item-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
 .live-item-meta {
   display: flex;
   flex-wrap: wrap;
@@ -1160,5 +1192,6 @@ a:hover { text-decoration: underline; }
   .topbar { padding: 12px 16px; }
   .view-root { padding: 16px 14px 40px; }
   .compare-grid, .task-fields { grid-template-columns: 1fr; }
+  .live-status-cards { grid-template-columns: 1fr; }
   .wick-row { flex-wrap: wrap; }
 }
