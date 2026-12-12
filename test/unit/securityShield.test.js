@@ -159,6 +159,13 @@ describe('securityShield (slimmed defenses + Gemini Decision AI moderation)', ()
       webhooks: [{ id: '444444444444444401', name: 'GitHub Hook', channel_id: '333333333333333310', type: 1 }]
     })
 
+    // Real Eris Permission (BigInt bitfield): Eris 0.16 has no `useExternalApps` constant and
+    // `Permission#has('useExternalApps')` throws, which used to leave /altcheck audit "thinking" forever.
+    const ErisPermission = require('eris').Permission
+    const erisEveryone = new ErisPermission(String((1n << 50n) | (1n << 15n) | (1n << 17n)))
+    assert.throws(() => erisEveryone.has('useExternalApps'), TypeError)
+    guild.roles.get(GUILD_ID).permissions = erisEveryone
+
     const audit = await securityShield.auditGuildSecurity(guild)
     assert.deepEqual(audit.everyoneRisks, ['useExternalApps', 'attachFiles', 'mentionEveryone'])
     assert.equal(audit.channelFindings.length, 1)

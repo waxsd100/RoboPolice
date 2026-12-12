@@ -16,6 +16,30 @@ let slashCommands = fs.readdirSync(path.resolve('src', 'bot', 'slashcommands')).
 const waitingCustomIDs = new Map()
 const waitingTimeouts = new Map()
 
+const LOADING_FLAG = 1 << 7 // a deferred reply still showing "thinking…"
+
+// When a slash command throws, make sure the user is not left on "thinking…" forever: answer an
+// unanswered interaction, or replace a still-loading deferred reply. A real reply that was already
+// sent is never overwritten.
+async function replyCommandFailure (interaction) {
+  const content = pick(interaction, {
+    ja: '⚠️ コマンドの実行中にエラーが発生しました。時間をおいて再度お試しください。',
+    en: '⚠️ Something went wrong while running this command. Please try again later.'
+  })
+  try {
+    if (!interaction.acknowledged) {
+      await interaction.createMessage({ content, flags: 64 })
+      return
+    }
+    const original = typeof interaction.getOriginalMessage === 'function'
+      ? await interaction.getOriginalMessage().catch(() => null)
+      : null
+    if (original && (Number(original.flags) & LOADING_FLAG) && typeof interaction.editOriginalMessage === 'function') {
+      await interaction.editOriginalMessage({ content, embeds: [], components: [] })
+    }
+  } catch (_) {}
+}
+
 function safePermissionsOf (channel, memberOrId) {
   if (typeof channel?.permissionsOf !== 'function') return null
   const id = typeof memberOrId === 'string'
@@ -42,6 +66,7 @@ function replyComponentNotice (interaction, content) {
 }
 
 module.exports = {
+  replyCommandFailure,
   name: 'interactionCreate',
   type: 'on',
   safePermissionsOf,
@@ -220,7 +245,10 @@ module.exports = {
           }
           Promise.resolve()
             .then(() => command.func(interaction))
-            .catch(commandError => global.logger.error(commandError))
+            .catch(async commandError => {
+              global.logger.error(commandError)
+              await replyCommandFailure(interaction)
+            })
             .finally(() => resolve())
         } else {
           resolve()
