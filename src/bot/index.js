@@ -73,6 +73,7 @@ async function init () {
       require('../db/interfaces/postgres/altDetection').resetCache(msg.guildID)
       require('../db/interfaces/postgres/serverTagRules').resetCache(msg.guildID)
       require('../db/interfaces/postgres/tokenBombSettings').resetCache(msg.guildID)
+      require('../db/interfaces/postgres/securityShieldSettings').resetCache(msg.guildID)
     }
   })
 

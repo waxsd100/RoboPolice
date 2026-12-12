@@ -3,6 +3,7 @@ const mentionEvent = require('../modules/mentionEvent')
 const discordKnowledge = require('../modules/discordKnowledge')
 const altDetector = require('../modules/altDetector')
 const tokenBombGuard = require('../modules/tokenBombGuard')
+const securityShield = require('../modules/securityShield')
 const wickModeration = require('../modules/wickModeration')
 const cacheMessage = require('../../db/interfaces/postgres/create').cacheMessage
 const cacheGuild = require('../utils/cacheGuild')
@@ -18,6 +19,11 @@ module.exports = {
         return null
       })
       if (tokenHit?.detected) return // never cache or re-emit messages containing raw Discord tokens
+      const shieldHit = await securityShield.onMessage(message).catch(e => {
+        global.logger?.warn?.(`[SHIELD]: ${e.message}`)
+        return null
+      })
+      if (shieldHit?.handled) return
     }
     if (message.channel?.guild?.id && wickModeration.isWickMessage(message)) {
       wickModeration.onWickMessage(message).catch(e => global.logger.warn(`[WICK]: ${e.message}`))

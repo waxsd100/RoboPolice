@@ -224,5 +224,25 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
     assert.equal(updatedTb.settings.roleId, '888888888888888888')
     assert.equal(updatedTb.settings.burstThreshold, 4)
     assert.equal(updatedTb.data.tokenBombSettings.burstAction, 'timeout')
+
+    const defaultShield = await queries.getGuildSecurityShieldSettings(gId)
+    assert.equal(defaultShield.settings.redactDeleteLogImages, true)
+    assert.equal(defaultShield.settings.crossChannelAction, 'delete_timeout')
+    assert.equal(defaultShield.settings.trustRoleEnabled, false)
+
+    const updatedShield = await queries.updateGuildSecurityShieldSettings(gId, {
+      crossChannelAction: 'delete_role',
+      punishRoleId: '888888888888888888',
+      trustRoleEnabled: true,
+      trustRoleId: '777777777777777777',
+      trustMinMessages: 15,
+      webhookAutoDelete: true
+    })
+    assert.equal(updatedShield.settings.crossChannelAction, 'delete_role')
+    assert.equal(updatedShield.settings.punishRoleId, '888888888888888888')
+    assert.equal(updatedShield.settings.trustRoleEnabled, true)
+    assert.equal(updatedShield.settings.trustRoleId, '777777777777777777')
+    assert.equal(updatedShield.settings.trustMinMessages, 15)
+    assert.equal(updatedShield.data.securityShieldSettings.webhookAutoDelete, true)
   })
 })

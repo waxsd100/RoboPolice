@@ -3,9 +3,11 @@ const altDetector = require('../modules/altDetector')
 const crossServerBan = require('../modules/crossServerBan')
 const serverTagGuard = require('../modules/serverTagGuard')
 const tokenBombGuard = require('../modules/tokenBombGuard')
+const securityShield = require('../modules/securityShield')
 const altDB = require('../../db/interfaces/postgres/altDetection')
 const serverTagRules = require('../../db/interfaces/postgres/serverTagRules')
 const tokenBombSettings = require('../../db/interfaces/postgres/tokenBombSettings')
+const securityShieldSettings = require('../../db/interfaces/postgres/securityShieldSettings')
 const { EMBED_COLORS } = require('../utils/constants')
 const { getEmbedFooter } = require('../utils/embeds')
 const { isGatewayConfigured } = require('../utils/aiGateway')
@@ -361,6 +363,23 @@ async function handleConfig (interaction, guild, sub) {
           : `✅ **有効**（${tokenBombGuard.actionLabelJa(tokenCfg.action)}／バースト ${tokenCfg.burstThreshold}件・${tokenCfg.burstWindowSec}秒／AutoMod: ${tokenCfg.automodRuleId ? '連携済' : '未設定'}）`)
       : (lang === 'en' ? '⬜ Disabled (`/altcheck tokenguard config enabled:True`)' : '⬜ 無効（`/altcheck tokenguard config enabled:True` で有効化）')
 
+  const shieldCfg = await securityShieldSettings.getSettings(guild.id)
+  const shieldActiveCount = [
+    shieldCfg.redactDeleteLogImages,
+    shieldCfg.crossChannelSpamEnabled,
+    shieldCfg.dangerousAttachmentEnabled,
+    shieldCfg.externalAppGuardEnabled,
+    shieldCfg.editTrapAlertEnabled,
+    shieldCfg.joinRaidEnabled,
+    shieldCfg.webhookGuardEnabled,
+    shieldCfg.threadPollGuardEnabled
+  ].filter(Boolean).length
+  const shieldSummary = !securityShield.isGloballyEnabled()
+    ? (lang === 'en' ? '⬜ Globally disabled (`SECURITY_SHIELD=false`)' : '⬜ グローバル無効（`SECURITY_SHIELD=false`）')
+    : (lang === 'en'
+        ? `✅ **${shieldActiveCount}/8 defenses active** (Trust Role: ${shieldCfg.trustRoleEnabled ? `<@&${shieldCfg.trustRoleId}>` : 'off'} — \`/altcheck shield status\`)`
+        : `✅ **${shieldActiveCount}/8 防御有効**（信頼ロール: ${shieldCfg.trustRoleEnabled ? `<@&${shieldCfg.trustRoleId}>` : '未設定'} ／ 詳細は \`/altcheck shield status\`）`)
+
   const lines = [
     lang === 'en' ? `Automatic alt-account detection: ${statusText}` : `自動サブ垢検知: ${statusText}`,
     lang === 'en'
@@ -376,11 +395,14 @@ async function handleConfig (interaction, guild, sub) {
       ? `Token Bombing Raid Guard: ${tokenGuardSummary}`
       : `トークン爆撃荒らし対策: ${tokenGuardSummary}`,
     lang === 'en'
+      ? `Security Shield: ${shieldSummary}`
+      : `総合荒らし防御シールド: ${shieldSummary}`,
+    lang === 'en'
       ? `AI precision review: ${isGatewayConfigured() ? `Available (2-stage hybrid — Stage 1 is 0 AI cost; auto AI cap: ${dailyCap === 0 ? 'unlimited' : `${dailyCap}/day`})` : 'Unavailable (heuristic-only fallback)'}`
       : `AI 精密判定: ${isGatewayConfigured() ? `利用可能（2段階方式: 第1段階はAIコスト0・自動AI上限 ${dailyCap === 0 ? '無制限' : `1日${dailyCap}回`}）` : '未接続（ルール判定フォールバックのみ）'}`,
     lang === 'en'
-      ? 'Action on alt detection: **Alert only to moderator channel** (no automatic ban/kick/timeout; Server Tag & Token Bombing Guards follow per-server settings).'
-      : '検知時の動作: サブ垢検知は **モデレーター専用チャンネルへの通知のみ**（サーバータグ監視・トークン爆撃対策はサーバー別設定に従って動作）'
+      ? 'Action on alt detection: **Alert only to moderator channel** (no automatic ban/kick/timeout; Server Tag, Token Bombing & Security Shield follow per-server settings).'
+      : '検知時の動作: サブ垢検知は **モデレーター専用チャンネルへの通知のみ**（タグ監視・トークン爆撃対策・総合シールドはサーバー別設定に従って動作・自動BAN/Kickなし）'
   ]
   if (globalOff) {
     lines.push(lang === 'en'
@@ -405,6 +427,8 @@ async function handleConfig (interaction, guild, sub) {
           '・`/altcheck tagrule add|list|remove` — Manage Server Tag watch rules for this server',
           '・`/altcheck tagscan [enforce:True/False]` — Scan members matching Server Tag rules',
           '・`/altcheck tokenguard status|config|automod` — Configure Token Bombing Raid defense & AutoMod',
+          '・`/altcheck audit` — Audit risky @everyone perms, blind-spot channels, NSFW & webhooks',
+          '・`/altcheck shield status|config|trustrole` — Configure comprehensive Anti-Raid Shield & Trust Role',
           '・`/altcheck alerts` — View recent alert history',
           '・`/altcheck config enabled:<True/False>` — Toggle automatic alt detection'
         ].join('\n')
@@ -415,6 +439,8 @@ async function handleConfig (interaction, guild, sub) {
           '・`/altcheck tagrule add|list|remove` — このサーバーのサーバータグ監視ルールを追加・一覧・削除する',
           '・`/altcheck tagscan [enforce:True/False]` — サーバータグ監視ルールに一致する在籍メンバーを一括スキャンする',
           '・`/altcheck tokenguard status|config|automod` — トークン爆撃荒らし対策の設定・Discord AutoMod 連携',
+          '・`/altcheck audit` — 危険な権限・死角チャンネル・NSFW・Webhook のセキュリティ診断',
+          '・`/altcheck shield status|config|trustrole` — 総合荒らし防御シールド＆信頼ロール自動付与の設定',
           '・`/altcheck alerts` — 最近のアラート履歴を表示する',
           '・`/altcheck config enabled:<True/False>` — 自動サブ垢検知のオン／オフを切り替える'
         ].join('\n')
@@ -868,13 +894,171 @@ async function handleTokenGuard (interaction, guild, group) {
   }).catch(() => {})
 }
 
+function shieldActionLabelJa (action) {
+  return {
+    delete_only: '一括削除＋通知のみ',
+    delete_timeout: '一括削除＋タイムアウト',
+    delete_role: '一括削除＋処罰ロール付与'
+  }[action] || action
+}
+
+function buildShieldStatusEmbed (guild, cfg, lang) {
+  const on = lang === 'en' ? '✅ ON' : '✅ 有効'
+  const off = lang === 'en' ? '⬜ OFF' : '⬜ 無効'
+  const rolePart = cfg.punishRoleId ? ` (<@&${cfg.punishRoleId}>)` : ''
+  const trustLine = cfg.trustRoleEnabled
+    ? (lang === 'en'
+        ? `✅ **Enabled** → <@&${cfg.trustRoleId}> (member >= ${cfg.trustMinMemberDays}d, account >= ${cfg.trustMinAccountDays}d, msgs >= ${cfg.trustMinMessages})`
+        : `✅ **有効** → <@&${cfg.trustRoleId}>（参加 ${cfg.trustMinMemberDays}日以上／アカウント作成 ${cfg.trustMinAccountDays}日以上／発言 ${cfg.trustMinMessages}回以上）`)
+    : (lang === 'en'
+        ? '⬜ Disabled — set up via `/altcheck shield trustrole enabled:True role:@Member`'
+        : '⬜ 未設定 — `/altcheck shield trustrole enabled:True role:@信頼メンバー` で有効化可能')
+
+  const lines = lang === 'en'
+    ? [
+        `Delete-log image redaction (anti secondary suspension): ${cfg.redactDeleteLogImages ? on : off}`,
+        `Cross-channel spam guard: ${cfg.crossChannelSpamEnabled ? on : off} (>= ${cfg.crossChannelThreshold} ch / ${cfg.crossChannelWindowSec}s → \`${cfg.crossChannelAction}\`${rolePart})`,
+        `Dangerous executable attachment block (.exe/.scr/.bat/etc.): ${cfg.dangerousAttachmentEnabled ? on : off}`,
+        `User-installed External App burst guard: ${cfg.externalAppGuardEnabled ? on : off} (>= ${cfg.externalAppThreshold} / ${cfg.externalAppWindowSec}s → delete + timeout invoker)`,
+        `Edit-to-Ban entrapment alert: ${cfg.editTrapAlertEnabled ? on : off} (edits to messages >= ${cfg.editTrapMinAgeSec}s old, alert only)`,
+        `Mass-join raid burst guard: ${cfg.joinRaidEnabled ? on : off} (>= ${cfg.joinRaidThreshold} joins / ${cfg.joinRaidWindowSec}s, auto-pause invites: ${cfg.joinRaidPauseInvites ? 'ON' : 'OFF'})`,
+        `Third-party Webhook burst guard: ${cfg.webhookGuardEnabled ? on : off} (>= ${cfg.webhookBurstThreshold} / ${cfg.webhookBurstWindowSec}s, auto-delete webhook: ${cfg.webhookAutoDelete ? 'ON' : 'OFF'})`,
+        `Thread / Forum / Poll flood guard: ${cfg.threadPollGuardEnabled ? on : off} (>= ${cfg.threadPollThreshold} / ${cfg.threadPollWindowSec}s → timeout)`,
+        `Containment timeout duration: **${cfg.timeoutSec}s** (No automatic Kick/Ban)`,
+        `Graduated Trust Role auto-promotion: ${trustLine}`
+      ]
+    : [
+        `1. 削除ログ画像プレビュー遮断（二次凍結防止）: ${cfg.redactDeleteLogImages ? on : off}`,
+        `2. 複数チャンネル連投スパム（乗っ取り対策）: ${cfg.crossChannelSpamEnabled ? on : off}（${cfg.crossChannelWindowSec}秒で ${cfg.crossChannelThreshold}ch以上 → **${shieldActionLabelJa(cfg.crossChannelAction)}**${rolePart}）`,
+        `3. 危険な実行ファイル添付ブロック（.exe/.scr等）: ${cfg.dangerousAttachmentEnabled ? on : off}`,
+        `4. ユーザー導入型外部アプリ連投防御（Wick貫通対策）: ${cfg.externalAppGuardEnabled ? on : off}（${cfg.externalAppWindowSec}秒で ${cfg.externalAppThreshold}件以上 → 削除＋実行者タイムアウト）`,
+        `5. 過去メッセージ編集罠（Edit-to-Ban）検知: ${cfg.editTrapAlertEnabled ? on : off}（投稿から ${cfg.editTrapMinAgeSec}秒以上の編集・通知のみ）`,
+        `6. 短時間一斉参加（Mass-Join）レイド防御: ${cfg.joinRaidEnabled ? on : off}（${cfg.joinRaidWindowSec}秒で ${cfg.joinRaidThreshold}人以上／招待自動停止: ${cfg.joinRaidPauseInvites ? '有効' : '無効'}）`,
+        `7. 外部Webhook 乗っ取り・暴走監視: ${cfg.webhookGuardEnabled ? on : off}（${cfg.webhookBurstWindowSec}秒で ${cfg.webhookBurstThreshold}件以上／Webhook自動削除: ${cfg.webhookAutoDelete ? '有効' : '無効'}）`,
+        `8. スレッド・フォーラム・投票フラッド防御: ${cfg.threadPollGuardEnabled ? on : off}（${cfg.threadPollWindowSec}秒で ${cfg.threadPollThreshold}件以上 → タイムアウト）`,
+        `処置タイムアウト時間: **${tokenBombGuard.formatDurationJa(cfg.timeoutSec)}**（自動BAN・Kickは一切行いません）`,
+        `信頼ロール自動付与: ${trustLine}`
+      ]
+  if (!securityShield.isGloballyEnabled()) {
+    lines.push(lang === 'en'
+      ? '⚠️ Global `SECURITY_SHIELD=false` is set by the bot operator.'
+      : '⚠️ BOT 運営側で `SECURITY_SHIELD=false` が設定されているため停止中です。')
+  }
+
+  return {
+    title: lang === 'en' ? '🛡️ Comprehensive Security Shield Settings' : '🛡️ 総合荒らし防御シールド設定',
+    color: EMBED_COLORS.GREEN,
+    description: clamp(lines.join('\n'), 4000),
+    footer: getEmbedFooter(global.bot.user),
+    timestamp: new Date()
+  }
+}
+
+async function handleAudit (interaction, guild) {
+  const lang = langOf(interaction)
+  let deferred = false
+  if (typeof interaction.defer === 'function') {
+    await interaction.defer().catch(() => {})
+    deferred = true
+  }
+  const audit = await securityShield.auditGuildSecurity(guild)
+  const embed = securityShield.buildSecurityAuditEmbed(audit, lang)
+  return sendReply(interaction, { embeds: [embed] }, deferred)
+}
+
+async function handleShield (interaction, guild, group) {
+  const lang = langOf(interaction)
+  const sub = group?.options?.[0]
+  if (!sub || sub.name === 'status') {
+    const cfg = await securityShieldSettings.getSettings(guild.id)
+    return interaction.createMessage({
+      embeds: [buildShieldStatusEmbed(guild, cfg, lang)],
+      allowedMentions: NO_PINGS
+    }).catch(() => {})
+  }
+
+  const actorId = interaction.member?.user?.id || interaction.member?.id || interaction.user?.id || null
+
+  if (sub.name === 'config') {
+    const patch = { updatedBy: actorId ? `discord:${actorId}` : null }
+    const mapping = [
+      ['redact_delete_images', 'redactDeleteLogImages'],
+      ['cross_channel_spam', 'crossChannelSpamEnabled'],
+      ['cross_channel_action', 'crossChannelAction'],
+      ['punish_role', 'punishRoleId'],
+      ['dangerous_files', 'dangerousAttachmentEnabled'],
+      ['external_apps', 'externalAppGuardEnabled'],
+      ['edit_trap', 'editTrapAlertEnabled'],
+      ['join_raid', 'joinRaidEnabled'],
+      ['join_raid_pause', 'joinRaidPauseInvites'],
+      ['webhook_guard', 'webhookGuardEnabled'],
+      ['webhook_auto_delete', 'webhookAutoDelete'],
+      ['thread_poll', 'threadPollGuardEnabled'],
+      ['timeout_sec', 'timeoutSec']
+    ]
+    for (const [optName, key] of mapping) {
+      const val = getOption(sub, optName)
+      if (val !== undefined) patch[key] = val
+    }
+    try {
+      const saved = await securityShieldSettings.upsertSettings(guild.id, patch)
+      const embed = buildShieldStatusEmbed(guild, saved, lang)
+      embed.title = lang === 'en' ? '✅ Security Shield Settings Updated' : '✅ 総合荒らし防御シールド設定を保存しました'
+      return interaction.createMessage({ embeds: [embed], allowedMentions: NO_PINGS }).catch(() => {})
+    } catch (err) {
+      return interaction.createMessage({
+        content: lang === 'en' ? `❌ Invalid setting: ${err.message}` : `❌ 設定エラー: ${err.message}`,
+        flags: EPHEMERAL
+      }).catch(() => {})
+    }
+  }
+
+  if (sub.name === 'trustrole') {
+    const patch = { updatedBy: actorId ? `discord:${actorId}` : null }
+    const enabled = getOption(sub, 'enabled')
+    const role = getOption(sub, 'role')
+    const minMemberDays = getOption(sub, 'min_member_days')
+    const minAccountDays = getOption(sub, 'min_account_days')
+    const minMessages = getOption(sub, 'min_messages')
+
+    if (typeof enabled === 'boolean') patch.trustRoleEnabled = enabled
+    else if (role !== undefined) patch.trustRoleEnabled = true
+    if (role !== undefined) patch.trustRoleId = role
+    if (minMemberDays !== undefined) patch.trustMinMemberDays = minMemberDays
+    if (minAccountDays !== undefined) patch.trustMinAccountDays = minAccountDays
+    if (minMessages !== undefined) patch.trustMinMessages = minMessages
+
+    try {
+      const saved = await securityShieldSettings.upsertSettings(guild.id, patch)
+      const embed = buildShieldStatusEmbed(guild, saved, lang)
+      embed.title = lang === 'en' ? '✅ Trust Role Auto-Promotion Updated' : '✅ 信頼ロール自動付与の設定を保存しました'
+      return interaction.createMessage({ embeds: [embed], allowedMentions: NO_PINGS }).catch(() => {})
+    } catch (err) {
+      return interaction.createMessage({
+        content: lang === 'en' ? `❌ Invalid Trust Role setting: ${err.message}` : `❌ 信頼ロール設定エラー: ${err.message}`,
+        flags: EPHEMERAL
+      }).catch(() => {})
+    }
+  }
+
+  return interaction.createMessage({
+    content: pick(interaction, {
+      ja: '不明なサブコマンドです。`status`・`config`・`trustrole` のいずれかを指定してください。',
+      en: 'Unknown subcommand. Please use `status`, `config`, or `trustrole`.'
+    }),
+    flags: EPHEMERAL
+  }).catch(() => {})
+}
+
 module.exports = {
   name: 'altcheck',
   userPerms: ['banMembers'],
   subcommandPerms: {
     config: { userPerms: ['manageGuild'] },
     tagrule: { userPerms: ['manageGuild'] },
-    tokenguard: { userPerms: ['manageGuild'] }
+    tokenguard: { userPerms: ['manageGuild'] },
+    audit: { userPerms: ['manageGuild'] },
+    shield: { userPerms: ['manageGuild'] }
   },
   parseUserID,
   func: async interaction => {
@@ -906,6 +1090,10 @@ module.exports = {
         return handleTagScan(interaction, guild, sub)
       case 'tokenguard':
         return handleTokenGuard(interaction, guild, sub)
+      case 'audit':
+        return handleAudit(interaction, guild)
+      case 'shield':
+        return handleShield(interaction, guild, sub)
       default:
         return handleConfig(interaction, guild, sub)
     }

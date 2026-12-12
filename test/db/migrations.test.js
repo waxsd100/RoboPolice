@@ -158,7 +158,7 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       assert.equal((await q('SELECT to_regclass($1) AS t', [old]))[0].t, null, old)
     }
     const tableCount = (await q("SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'"))[0].n
-    assert.equal(tableCount, 31)
+    assert.equal(tableCount, 32)
   })
 
   test('lists in columns stay ordered on their parent rows; names are kept once; IDs refer to their rows', async () => {
@@ -456,16 +456,20 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
     await assert.rejects(q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action, delay_min_sec, delay_max_sec) VALUES ('g1', 'tag_text', 'bad', 'alert', 100, 50)"), /check/)
     await q("INSERT INTO guild_token_bomb_settings (guild_id, enabled, action, timeout_sec) VALUES ('g1', true, 'delete_timeout', 86400)")
     await assert.rejects(q("INSERT INTO guild_token_bomb_settings (guild_id, action, role_id) VALUES ('g2', 'delete_role', NULL)"), /check/)
+    await q("INSERT INTO guild_security_shield_settings (guild_id, redact_delete_log_images, trust_role_enabled, trust_role_id) VALUES ('g1', true, true, '777777777777777777')")
+    await assert.rejects(q("INSERT INTO guild_security_shield_settings (guild_id, trust_role_enabled, trust_role_id) VALUES ('g2', true, NULL)"), /check/)
     assert.deepEqual((await q('SELECT id FROM messages ORDER BY id')).map(r => r.id), ['m1', 'm2', 'm4'], 'm3 was of a server with no settings; m4 has no server recorded')
     await q("DELETE FROM guilds WHERE id = 'g1'")
     assert.deepEqual((await q("SELECT id FROM messages WHERE guild_id = 'g1'")), [])
     assert.deepEqual((await q("SELECT guild_id FROM guild_server_tag_rules WHERE guild_id = 'g1'")), [])
     assert.deepEqual((await q("SELECT guild_id FROM guild_token_bomb_settings WHERE guild_id = 'g1'")), [])
+    assert.deepEqual((await q("SELECT guild_id FROM guild_security_shield_settings WHERE guild_id = 'g1'")), [])
     assert.deepEqual((await q("SELECT guild_id FROM youtube_live_events WHERE guild_id = 'g1'")), [])
     assert.deepEqual((await q("SELECT guild_id FROM gemini_batches WHERE guild_id = 'g1'")), [])
     assert.deepEqual((await q('SELECT video_id FROM youtube_videos WHERE summary_batch IS NOT NULL')), [])
     await assert.rejects(q("INSERT INTO youtube_live_events (guild_id, video_id, event_id, status) VALUES ('nowhere', 'v1', 'e', 'scheduled')"), /foreign key/)
     await assert.rejects(q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action) VALUES ('nowhere', 'tag_text', 'abc', 'alert')"), /foreign key/)
     await assert.rejects(q("INSERT INTO guild_token_bomb_settings (guild_id) VALUES ('nowhere')"), /foreign key/)
+    await assert.rejects(q("INSERT INTO guild_security_shield_settings (guild_id) VALUES ('nowhere')"), /foreign key/)
   })
 })

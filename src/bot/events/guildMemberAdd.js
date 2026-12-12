@@ -3,6 +3,7 @@ const inviteCache = require('../modules/invitecache')
 const altDetector = require('../modules/altDetector')
 const crossServerBan = require('../modules/crossServerBan')
 const serverTagGuard = require('../modules/serverTagGuard')
+const securityShield = require('../modules/securityShield')
 
 module.exports = {
   name: 'guildMemberAdd',
@@ -95,6 +96,9 @@ module.exports = {
     })
     serverTagGuard.onMemberJoin(guild, member).catch(e => {
       global.logger?.warn(`[TAG-GUARD]: onMemberJoin failed in ${guild.id}: ${e.message}`)
+    })
+    securityShield.onMemberJoin(guild, member).catch(e => {
+      global.logger?.warn(`[SHIELD]: onMemberJoin failed in ${guild.id}: ${e.message}`)
     })
   }
 }

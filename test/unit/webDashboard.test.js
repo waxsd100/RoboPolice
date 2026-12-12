@@ -191,6 +191,19 @@ describe('webDashboard HTTP server & API', () => {
         if (body.action === 'bogus') return { error: 'Invalid action', status: 400 }
         const settings = { guildID: gId, enabled: body.enabled !== false, action: body.action || 'delete_timeout' }
         return { settings, data: { guild: { id: gId }, tokenBombSettings: settings } }
+      },
+      async getGuildSecurityShieldSettings (gId) {
+        calls.push(['getGuildSecurityShieldSettings', gId])
+        return gId === '100'
+          ? { settings: { guildID: '100', redactDeleteLogImages: true, crossChannelAction: 'delete_timeout', trustRoleEnabled: false } }
+          : { error: 'Guild not found', status: 404 }
+      },
+      async updateGuildSecurityShieldSettings (gId, body) {
+        calls.push(['updateGuildSecurityShieldSettings', gId, body])
+        if (gId !== '100') return { error: 'Guild not found', status: 404 }
+        if (body.crossChannelAction === 'bogus') return { error: 'Invalid crossChannelAction', status: 400 }
+        const settings = { guildID: gId, redactDeleteLogImages: body.redactDeleteLogImages !== false, crossChannelAction: body.crossChannelAction || 'delete_timeout', trustRoleEnabled: !!body.trustRoleEnabled }
+        return { settings, data: { guild: { id: gId }, securityShieldSettings: settings } }
       }
     }
 
@@ -386,7 +399,28 @@ describe('webDashboard HTTP server & API', () => {
     })
     assert.equal(badTbRes.status, 400)
 
+    const getShieldRes = await rawRequest(baseUrl, '/api/guilds/100/security-shield')
+    assert.equal(getShieldRes.status, 200)
+    assert.equal(getShieldRes.json.settings.redactDeleteLogImages, true)
+
+    const patchShieldRes = await rawRequest(baseUrl, '/api/guilds/100/security-shield', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ crossChannelAction: 'delete_role', trustRoleEnabled: true })
+    })
+    assert.equal(patchShieldRes.status, 200)
+    assert.equal(patchShieldRes.json.settings.crossChannelAction, 'delete_role')
+    assert.equal(patchShieldRes.json.settings.trustRoleEnabled, true)
+
+    const badShieldRes = await rawRequest(baseUrl, '/api/guilds/100/security-shield', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ crossChannelAction: 'bogus' })
+    })
+    assert.equal(badShieldRes.status, 400)
+
     assert.deepEqual(broadcasted, [
+      { type: 'guildSettingsUpdated', guildID: '100' },
       { type: 'guildSettingsUpdated', guildID: '100' },
       { type: 'guildSettingsUpdated', guildID: '100' },
       { type: 'guildSettingsUpdated', guildID: '100' },

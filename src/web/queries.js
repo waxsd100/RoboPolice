@@ -5,6 +5,7 @@ const replySettings = require('../db/interfaces/postgres/replySettings')
 const altDB = require('../db/interfaces/postgres/altDetection')
 const serverTagRules = require('../db/interfaces/postgres/serverTagRules')
 const tokenBombSettings = require('../db/interfaces/postgres/tokenBombSettings')
+const securityShieldSettings = require('../db/interfaces/postgres/securityShieldSettings')
 const dbUpdate = require('../db/interfaces/postgres/update')
 const youtubeDB = require('../db/interfaces/postgres/youtube')
 const mentionLogsDB = require('../db/interfaces/postgres/mentionLogs')
@@ -995,7 +996,7 @@ async function listGuildEmojis ({ guildID = null, q = '', limit = 100, offset = 
 
 async function getGuildSettingsDetail (guildID) {
   if (!guildID) return null
-  const [guildRes, channelsRes, eventLogsRes, replyCfg, tagRules, tokenBombCfg] = await Promise.all([
+  const [guildRes, channelsRes, eventLogsRes, replyCfg, tagRules, tokenBombCfg, shieldCfg] = await Promise.all([
     pool.query('SELECT v.*, g.icon_url FROM v_guilds v JOIN guilds g ON g.id = v.id WHERE v.id = $1', [guildID]),
     pool.query(
       `SELECT id, name, ignored, msg_done, msg_read_count, msg_backfill_at
@@ -1007,7 +1008,8 @@ async function getGuildSettingsDetail (guildID) {
     pool.query('SELECT event, channel_id FROM guild_event_logs WHERE guild_id = $1 ORDER BY event ASC', [guildID]),
     replySettings.getReplySettings(guildID),
     serverTagRules.listRules(guildID),
-    tokenBombSettings.getSettings(guildID)
+    tokenBombSettings.getSettings(guildID),
+    securityShieldSettings.getSettings(guildID)
   ])
   const guild = guildRes.rows[0]
   if (!guild) return null
@@ -1065,7 +1067,8 @@ async function getGuildSettingsDetail (guildID) {
     channels: channelsRes.rows,
     eventLogs,
     serverTagRules: tagRules,
-    tokenBombSettings: tokenBombCfg
+    tokenBombSettings: tokenBombCfg,
+    securityShieldSettings: shieldCfg
   }
 }
 
@@ -1322,6 +1325,28 @@ async function updateGuildTokenBombSettings (guildID, patch = {}) {
   }
 }
 
+async function getGuildSecurityShieldSettings (guildID) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  return { settings: await securityShieldSettings.getSettings(guildID) }
+}
+
+async function updateGuildSecurityShieldSettings (guildID, patch = {}) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  try {
+    const settings = await securityShieldSettings.upsertSettings(guildID, {
+      ...patch,
+      updatedBy: patch?.updatedBy || 'web-console'
+    })
+    return { settings, data: await getGuildSettingsDetail(guildID) }
+  } catch (err) {
+    return { error: err.message || 'Failed to save security shield settings', status: err.status || 400 }
+  }
+}
+
 module.exports = {
   REVIEW_STATUSES,
   PROFILE_STATUSES,
@@ -1356,5 +1381,7 @@ module.exports = {
   updateGuildTagRule,
   deleteGuildTagRule,
   getGuildTokenBombSettings,
-  updateGuildTokenBombSettings
+  updateGuildTokenBombSettings,
+  getGuildSecurityShieldSettings,
+  updateGuildSecurityShieldSettings
 }
