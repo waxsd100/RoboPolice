@@ -52,6 +52,8 @@ module.exports = {
     liveWatcher.startWatcher()
     // Every worker syncs its hosted servers' BAN lists / Audit Log bans into Postgres for cross-server checks.
     require('../modules/crossServerBan').startBanSync()
+    // Every worker scans hosted servers for members wearing watched server tags (with randomized delay before role assignment).
+    require('../modules/serverTagGuard').startStartupScan()
     setInterval(() => {
       if (global.bot.shards.filter(shard => shard.latency === Infinity && shard.status === 'disconnected').length !== 0) {
         failedHealthCheckCount++

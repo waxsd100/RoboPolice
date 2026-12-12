@@ -158,6 +158,52 @@ describe('webDashboard HTTP server & API', () => {
       updateGuildIgnoredChannel: async (gId, body) => {
         calls.push(['updateGuildIgnoredChannel', gId, body])
         return { data: { guild: { id: gId }, channels: [] } }
+      },
+      listGuildTagRules: async gId => {
+        if (gId !== '100') return { error: 'Guild not found', status: 404 }
+        return { items: [{ id: 1, guildID: '100', matchType: 'guild_id', matchValue: '222222222222222222', action: 'role', roleId: '888888888888888888', delayMinSec: 30, delayMaxSec: 300, enabled: true }] }
+      },
+      createGuildTagRule: async (gId, body) => {
+        calls.push(['createGuildTagRule', gId, body])
+        if (gId !== '100') return { error: 'Guild not found', status: 404 }
+        if (!body.matchValue) return { error: 'matchValue is required', status: 400 }
+        const rule = { id: 2, guildID: gId, matchType: body.matchType || 'guild_id', matchValue: body.matchValue, action: body.action || 'alert', roleId: body.roleId || null, enabled: true }
+        return { rule, data: { guild: { id: gId }, serverTagRules: [rule] } }
+      },
+      updateGuildTagRule: async (gId, ruleId, body) => {
+        calls.push(['updateGuildTagRule', gId, ruleId, body])
+        if (ruleId !== 2) return { error: 'Rule not found', status: 404 }
+        const rule = { id: ruleId, guildID: gId, enabled: Boolean(body.enabled) }
+        return { rule, data: { guild: { id: gId }, serverTagRules: [rule] } }
+      },
+      deleteGuildTagRule: async (gId, ruleId) => {
+        calls.push(['deleteGuildTagRule', gId, ruleId])
+        if (ruleId !== 2) return { error: 'Rule not found', status: 404 }
+        return { deleted: { id: ruleId }, data: { guild: { id: gId }, serverTagRules: [] } }
+      },
+      getGuildTokenBombSettings: async gId => {
+        if (gId !== '100') return { error: 'Guild not found', status: 404 }
+        return { settings: { guildID: '100', enabled: true, action: 'delete_timeout', timeoutSec: 86400 } }
+      },
+      updateGuildTokenBombSettings: async (gId, body) => {
+        calls.push(['updateGuildTokenBombSettings', gId, body])
+        if (gId !== '100') return { error: 'Guild not found', status: 404 }
+        if (body.action === 'bogus') return { error: 'Invalid action', status: 400 }
+        const settings = { guildID: gId, enabled: body.enabled !== false, action: body.action || 'delete_timeout' }
+        return { settings, data: { guild: { id: gId }, tokenBombSettings: settings } }
+      },
+      async getGuildSecurityShieldSettings (gId) {
+        calls.push(['getGuildSecurityShieldSettings', gId])
+        return gId === '100'
+          ? { settings: { guildID: '100', dangerousAttachmentEnabled: true, aiModEnabled: true, aiModAction: 'alert_only', aiModThreshold: 75 } }
+          : { error: 'Guild not found', status: 404 }
+      },
+      async updateGuildSecurityShieldSettings (gId, body) {
+        calls.push(['updateGuildSecurityShieldSettings', gId, body])
+        if (gId !== '100') return { error: 'Guild not found', status: 404 }
+        if (body.aiModAction === 'bogus') return { error: 'Invalid aiModAction', status: 400 }
+        const settings = { guildID: gId, aiModEnabled: body.aiModEnabled !== false, aiModAction: body.aiModAction || 'alert_only', aiModThreshold: body.aiModThreshold || 75 }
+        return { settings, data: { guild: { id: gId }, securityShieldSettings: settings } }
       }
     }
 
@@ -302,7 +348,83 @@ describe('webDashboard HTTP server & API', () => {
     })
     assert.equal(ignRes.status, 200)
 
+    const listTagRes = await rawRequest(baseUrl, '/api/guilds/100/tag-rules')
+    assert.equal(listTagRes.status, 200)
+    assert.equal(listTagRes.json.items.length, 1)
+
+    const addTagRes = await rawRequest(baseUrl, '/api/guilds/100/tag-rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ matchType: 'tag_text', matchValue: 'BAD', action: 'alert' })
+    })
+    assert.equal(addTagRes.status, 201)
+    assert.equal(addTagRes.json.rule.id, 2)
+
+    const badTagRes = await rawRequest(baseUrl, '/api/guilds/100/tag-rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ matchType: 'tag_text' })
+    })
+    assert.equal(badTagRes.status, 400)
+
+    const patchTagRes = await rawRequest(baseUrl, '/api/guilds/100/tag-rules/2', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false })
+    })
+    assert.equal(patchTagRes.status, 200)
+    assert.equal(patchTagRes.json.rule.enabled, false)
+
+    const delTagRes = await rawRequest(baseUrl, '/api/guilds/100/tag-rules/2', { method: 'DELETE' })
+    assert.equal(delTagRes.status, 200)
+    assert.equal(delTagRes.json.deleted.id, 2)
+    assert.equal((await rawRequest(baseUrl, '/api/guilds/100/tag-rules/999', { method: 'DELETE' })).status, 404)
+
+    const getTbRes = await rawRequest(baseUrl, '/api/guilds/100/token-bomb-settings')
+    assert.equal(getTbRes.status, 200)
+    assert.equal(getTbRes.json.settings.action, 'delete_timeout')
+
+    const patchTbRes = await rawRequest(baseUrl, '/api/guilds/100/token-bomb-settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true, action: 'delete_role', roleId: '888888888888888888', burstAction: 'timeout' })
+    })
+    assert.equal(patchTbRes.status, 200)
+    assert.equal(patchTbRes.json.settings.action, 'delete_role')
+
+    const badTbRes = await rawRequest(baseUrl, '/api/guilds/100/token-bomb-settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'bogus' })
+    })
+    assert.equal(badTbRes.status, 400)
+
+    const getShieldRes = await rawRequest(baseUrl, '/api/guilds/100/security-shield')
+    assert.equal(getShieldRes.status, 200)
+    assert.equal(getShieldRes.json.settings.aiModEnabled, true)
+
+    const patchShieldRes = await rawRequest(baseUrl, '/api/guilds/100/security-shield', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ aiModAction: 'delete_alert', aiModThreshold: 85 })
+    })
+    assert.equal(patchShieldRes.status, 200)
+    assert.equal(patchShieldRes.json.settings.aiModAction, 'delete_alert')
+    assert.equal(patchShieldRes.json.settings.aiModThreshold, 85)
+
+    const badShieldRes = await rawRequest(baseUrl, '/api/guilds/100/security-shield', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ aiModAction: 'bogus' })
+    })
+    assert.equal(badShieldRes.status, 400)
+
     assert.deepEqual(broadcasted, [
+      { type: 'guildSettingsUpdated', guildID: '100' },
+      { type: 'guildSettingsUpdated', guildID: '100' },
+      { type: 'guildSettingsUpdated', guildID: '100' },
+      { type: 'guildSettingsUpdated', guildID: '100' },
+      { type: 'guildSettingsUpdated', guildID: '100' },
       { type: 'guildSettingsUpdated', guildID: '100' },
       { type: 'guildSettingsUpdated', guildID: '100' },
       { type: 'guildSettingsUpdated', guildID: '100' },

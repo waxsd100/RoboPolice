@@ -167,6 +167,9 @@ async function callGeminiDecision (state, questions, options = {}) {
         decisionState.error = `HTTP ${res.status}`
       }
       global.logger?.debug?.(`[GEMINI-DECISION]: /v1beta/decisions returned HTTP ${res.status}: ${body.slice(0, 200)}`)
+      if (options.returnSafetyBlock && res.status === 400 && /SAFETY|PROHIBITED|BLOCKED|HARM|POLICY/i.test(body)) {
+        return { safetyBlocked: true, status: 400, source: 'gemini-decision-safety' }
+      }
       return null
     }
     const data = await res.json()
@@ -227,6 +230,17 @@ const ALT_QUESTIONS = () => prompts.questions('alt', {
   style_match: { type: 'noul' },
   avatar_motif_match: { type: 'noul' },
   evasion_pattern: { type: 'noul' }
+})
+const MODERATION_CATEGORIES = new Set(['scam_phishing', 'harassment_threat', 'safe', 'nsfw_gore', 'doxxing_illegal'])
+const MODERATION_QUESTIONS = () => prompts.questions('moderation', {
+  category: { type: 'choice', choices: ['scam_phishing', 'harassment_threat', 'safe', 'nsfw_gore', 'doxxing_illegal'] },
+  is_violation: { type: 'noul' },
+  severity: { type: 'score', levels: 3 }
+})
+const EDIT_TRAP_INTENTS = new Set(['malicious_trap', 'benign_edit', 'ambiguous'])
+const EDIT_TRAP_QUESTIONS = () => prompts.questions('edit_trap', {
+  intent: { type: 'choice', choices: ['malicious_trap', 'benign_edit', 'ambiguous'] },
+  is_entrapment: { type: 'noul' }
 })
 
 // Use Case 1: Pre-routes a mention request in a single forward pass:
@@ -403,6 +417,88 @@ async function screenAltCandidate (input, options = {}) {
   }
 }
 
+// Use Case 5: Multimodal (text + images) content moderation classifier using gemini-decision-1
+// ($0.10/1M input tokens, $0 output tokens). Returns `null` when unavailable.
+async function classifyModerationRisk (input, options = {}) {
+  if (!canDecide()) return null
+  const data = await decideState(input, MODERATION_QUESTIONS(), {
+    maxStateChars: options.maxStateChars || 1600,
+    timeoutMs: options.timeoutMs || Math.max(timeoutMs(), 6000),
+    returnSafetyBlock: true
+  })
+  if (!data) return null
+  if (data.safetyBlocked) {
+    return {
+      category: 'safety_blocked',
+      categoryConfidence: 1,
+      violationProb: 1,
+      severity: 2,
+      isViolation: true,
+      safetyBlocked: true,
+      source: data.source || 'gemini-decision-safety'
+    }
+  }
+  if (!data.answers) return null
+
+  const catAns = data.answers.category
+  const violAns = data.answers.is_violation
+  const sevAns = data.answers.severity
+
+  const rawCat = typeof catAns?.choice === 'string' && MODERATION_CATEGORIES.has(catAns.choice)
+    ? catAns.choice
+    : 'safe'
+  const categoryConfidence = Number.isFinite(catAns?.confidence) ? catAns.confidence : 0
+  const violationProb = Number.isFinite(violAns?.noul) ? violAns.noul : 0
+  const severity = Number.isFinite(sevAns?.score) ? sevAns.score : 0
+  const threshold = Number.isFinite(options.threshold) ? options.threshold : 0.75
+
+  const isViolation = rawCat !== 'safe' && violationProb >= threshold
+  return {
+    category: rawCat,
+    categoryConfidence,
+    violationProb,
+    severity,
+    isViolation,
+    safetyBlocked: false,
+    source: data.source || 'gemini-decision'
+  }
+}
+
+// Use Case 6: Verifies whether an aged message edit introducing entrapment words is a malicious
+// Edit-to-Ban trap vs a benign typo/topic edit. Returns `null` when unavailable.
+async function classifyEditTrap (oldText, newText, options = {}) {
+  if (!canDecide()) return null
+  const oldClean = cleanState(oldText, 500)
+  const newClean = cleanState(newText, 500)
+  if (!oldClean || !newClean) return null
+  const agePart = Number.isFinite(options.ageSec) ? `投稿からの経過時間: ${Math.floor(options.ageSec)}秒\n` : ''
+  const state = `${agePart}編集前:\n${oldClean}\n\n編集後:\n${newClean}`
+
+  const data = await decideState(state, EDIT_TRAP_QUESTIONS(), {
+    maxStateChars: 1400,
+    timeoutMs: options.timeoutMs || timeoutMs()
+  })
+  if (!data?.answers) return null
+
+  const intentAns = data.answers.intent
+  const trapAns = data.answers.is_entrapment
+  const intent = typeof intentAns?.choice === 'string' && EDIT_TRAP_INTENTS.has(intentAns.choice)
+    ? intentAns.choice
+    : 'ambiguous'
+  const intentConfidence = Number.isFinite(intentAns?.confidence) ? intentAns.confidence : 0
+  const entrapmentProb = Number.isFinite(trapAns?.noul) ? trapAns.noul : 0
+  const threshold = Number.isFinite(options.threshold) ? options.threshold : 0.55
+
+  const isEntrapment = intent === 'malicious_trap' || (intent !== 'benign_edit' && entrapmentProb >= threshold)
+  return {
+    intent,
+    intentConfidence,
+    entrapmentProb,
+    isEntrapment,
+    source: data.source || 'gemini-decision'
+  }
+}
+
 module.exports = {
   isConfigured,
   isUsable,
@@ -421,5 +517,7 @@ module.exports = {
   classifyMentionRequest,
   detectRefusalReply,
   detectStiffAiReply,
-  screenAltCandidate
+  screenAltCandidate,
+  classifyModerationRisk,
+  classifyEditTrap
 }

@@ -2,6 +2,8 @@ const commandHandler = require('../modules/commandhandler')
 const mentionEvent = require('../modules/mentionEvent')
 const discordKnowledge = require('../modules/discordKnowledge')
 const altDetector = require('../modules/altDetector')
+const tokenBombGuard = require('../modules/tokenBombGuard')
+const securityShield = require('../modules/securityShield')
 const wickModeration = require('../modules/wickModeration')
 const cacheMessage = require('../../db/interfaces/postgres/create').cacheMessage
 const cacheGuild = require('../utils/cacheGuild')
@@ -11,6 +13,20 @@ module.exports = {
   type: 'on',
   handle: async message => {
     if (message.type === 23 || message.type === 24 || !message.author) return // do not log automod actions
+    if (message.channel?.guild?.id) {
+      // Content/embeds are scanned inline (raw tokens must never be cached); attachment downloads
+      // and the Gemini Decision AI screening run in the background so they never delay this event.
+      const tokenHit = await tokenBombGuard.onMessage(message, { deferAttachments: true }).catch(e => {
+        global.logger?.warn?.(`[TOKEN-GUARD]: ${e.message}`)
+        return null
+      })
+      if (tokenHit?.detected) return // never cache or re-emit messages containing raw Discord tokens
+      const shieldHit = await securityShield.onMessage(message, { deferAi: true }).catch(e => {
+        global.logger?.warn?.(`[SHIELD]: ${e.message}`)
+        return null
+      })
+      if (shieldHit?.handled) return
+    }
     if (message.channel?.guild?.id && wickModeration.isWickMessage(message)) {
       wickModeration.onWickMessage(message).catch(e => global.logger.warn(`[WICK]: ${e.message}`))
     }

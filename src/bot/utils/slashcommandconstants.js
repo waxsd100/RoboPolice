@@ -3,7 +3,7 @@
 // (description_localizations, name_localizations); the replies follow the client's language too
 // (utils/i18n.js).
 const ERIS_CONSTANTS = require('eris').Constants
-const { STRING, INTEGER, BOOLEAN, USER, CHANNEL, SUB_COMMAND } = ERIS_CONSTANTS.ApplicationCommandOptionTypes
+const { STRING, INTEGER, BOOLEAN, USER, CHANNEL, ROLE, SUB_COMMAND, SUB_COMMAND_GROUP } = ERIS_CONSTANTS.ApplicationCommandOptionTypes
 
 // A description in English and Japanese.
 const describe = (en, ja) => ({ description: en, description_localizations: { ja } })
@@ -294,6 +294,296 @@ exports.commands = [
           max_value: 15,
           required: false
         }]
+      },
+      {
+        type: SUB_COMMAND,
+        name: 'tagscan',
+        ...describe('Scan members matching this server\'s Server Tag rules and apply actions', 'このサーバーのサーバータグ監視ルールに一致する在籍メンバーを一括スキャンする'),
+        options: [{
+          type: BOOLEAN,
+          name: 'enforce',
+          ...describe('True to enforce matching rules (default), False for dry-run scan only', 'True でルールに従いロール予約付与・通知（初期値）、False で一覧確認のみ'),
+          required: false
+        }]
+      },
+      {
+        type: SUB_COMMAND_GROUP,
+        name: 'tagrule',
+        ...describe('Manage per-server watched Server Tag rules (add, remove, list)', 'このサーバーの要注意サーバータグ監視ルールを管理する（追加・削除・一覧）'),
+        options: [
+          {
+            type: SUB_COMMAND,
+            name: 'add',
+            ...describe('Add or update a watched Server Tag rule for this server', 'このサーバーに要注意サーバータグ監視ルールを追加・更新する'),
+            options: [
+              {
+                type: STRING,
+                name: 'target',
+                ...describe('Target origin server ID (15-22 digits) or displayed tag text', '監視対象のサーバーID（15〜22桁）または表示タグ文字列'),
+                required: true
+              },
+              {
+                type: STRING,
+                name: 'match_type',
+                ...describe('Match by origin server ID or displayed tag text (auto-detected if omitted)', '照合方式（省略時は数値ならサーバーID、それ以外はタグ文字列として自動判定）'),
+                required: false,
+                choices: [
+                  choice('guild_id', 'Origin Server ID (recommended)', 'タグ元サーバーID一致（推奨）'),
+                  choice('tag_text', 'Displayed Tag Text (case-insensitive)', '表示タグ文字列一致（大文字小文字無視）')
+                ]
+              },
+              {
+                type: STRING,
+                name: 'action',
+                ...describe('Action on match: assign role or alert only (defaults to role if role is given)', '検知時の動作（ロール指定時は自動付与、未指定時は通知のみ）'),
+                required: false,
+                choices: [
+                  choice('role', 'Assign role after random delay + alert', 'ランダム遅延後にロール付与＋通知'),
+                  choice('alert', 'Record restricted + alert only (no role)', '要注意記録＋モデレーター通知のみ')
+                ]
+              },
+              {
+                type: ROLE,
+                name: 'role',
+                ...describe('Role to auto-assign when action is role', '自動付与する処罰ロール（action がロール付与のとき指定）'),
+                required: false
+              },
+              {
+                type: INTEGER,
+                name: 'delay_min',
+                ...describe('Minimum random delay in seconds before assigning role (default 30)', 'ロール付与までのランダム遅延・最小秒数（0〜86400、初期値 30）'),
+                min_value: 0,
+                max_value: 86400,
+                required: false
+              },
+              {
+                type: INTEGER,
+                name: 'delay_max',
+                ...describe('Maximum random delay in seconds before assigning role (default 300)', 'ロール付与までのランダム遅延・最大秒数（0〜86400、初期値 300）'),
+                min_value: 0,
+                max_value: 86400,
+                required: false
+              },
+              {
+                type: STRING,
+                name: 'note',
+                ...describe('Optional staff memo shown in alerts (up to 200 chars)', 'アラートに表示するメモ（任意・最大200文字）'),
+                max_length: 200,
+                required: false
+              }
+            ]
+          },
+          {
+            type: SUB_COMMAND,
+            name: 'remove',
+            ...describe('Remove a watched Server Tag rule by rule ID, server ID, or tag text', 'ルールID・サーバーID・タグ文字列を指定してサーバータグ監視ルールを削除する'),
+            options: [{
+              type: STRING,
+              name: 'target',
+              ...describe('Rule #ID, origin server ID, or tag text to remove', '削除するルールID（例: 1）、サーバーID、またはタグ文字列'),
+              required: true
+            }]
+          },
+          {
+            type: SUB_COMMAND,
+            name: 'list',
+            ...describe('List all configured watched Server Tag rules for this server', 'このサーバーに設定されているサーバータグ監視ルール一覧を表示する')
+          }
+        ]
+      },
+      {
+        type: SUB_COMMAND_GROUP,
+        name: 'tokenguard',
+        ...describe('Configure Token Bombing Raid defense and Discord AutoMod pre-send blocking', 'トークン爆撃荒らし対策（即時削除・処罰・バースト防御・AutoMod連携）を管理する'),
+        options: [
+          {
+            type: SUB_COMMAND,
+            name: 'status',
+            ...describe('Show current Token Bombing Raid defense settings and AutoMod rule status', 'このサーバーのトークン爆撃荒らし対策の設定状況と AutoMod 連携状態を表示する')
+          },
+          {
+            type: SUB_COMMAND,
+            name: 'config',
+            ...describe('Update per-server Token Bombing Raid defense settings', 'このサーバーのトークン爆撃荒らし対策設定を変更する'),
+            options: [
+              {
+                type: BOOLEAN,
+                name: 'enabled',
+                ...describe('Enable or disable real-time Token Bombing Guard', 'トークン爆撃リアルタイム監視のオン／オフ'),
+                required: false
+              },
+              {
+                type: STRING,
+                name: 'action',
+                ...describe('Action when a Discord token is detected', 'トークン検知時のアクション'),
+                required: false,
+                choices: [
+                  choice('delete_only', 'Delete message & alert mods only', '即時削除＋モデレーター通知のみ'),
+                  choice('delete_timeout', 'Delete + timeout sender (recommended)', '即時削除＋タイムアウト（推奨）'),
+                  choice('delete_role', 'Delete + assign punishment role', '即時削除＋処罰ロール付与')
+                ]
+              },
+              {
+                type: ROLE,
+                name: 'role',
+                ...describe('Role to assign when action is delete_role', 'action が処罰ロール付与のときに付与するロール'),
+                required: false
+              },
+              {
+                type: INTEGER,
+                name: 'timeout_sec',
+                ...describe('Timeout duration in seconds (60-2419200, default 86400)', 'タイムアウト秒数（60〜2419200、既定 86400=24時間）'),
+                min_value: 60,
+                max_value: 2419200,
+                required: false
+              },
+              {
+                type: INTEGER,
+                name: 'burst_threshold',
+                ...describe('Detections in window to trigger burst escalation (2-50, default 3)', 'バースト（レイド）判定しきい値件数（2〜50、既定 3）'),
+                min_value: 2,
+                max_value: 50,
+                required: false
+              },
+              {
+                type: INTEGER,
+                name: 'burst_window_sec',
+                ...describe('Sliding window in seconds for burst detection (10-3600, default 60)', 'バースト判定の時間窓（10〜3600秒、既定 60）'),
+                min_value: 10,
+                max_value: 3600,
+                required: false
+              },
+              {
+                type: STRING,
+                name: 'burst_action',
+                ...describe('Escalated containment during an active raid burst', 'バースト検知時の緊急エスカレーション処置'),
+                required: false,
+                choices: [
+                  choice('none', 'No escalation', '昇格なし'),
+                  choice('timeout', 'Escalate to timeout', 'タイムアウトへ昇格')
+                ]
+              },
+              {
+                type: BOOLEAN,
+                name: 'pause_invites',
+                ...describe('Pause invites & DMs for 1h via Discord Incident Actions on burst', 'バースト検知時に招待リンク・DMを1時間自動一時停止する'),
+                required: false
+              },
+              {
+                type: BOOLEAN,
+                name: 'scan_attachments',
+                ...describe('Inspect small text attachments for hidden Discord tokens', 'テキスト系添付ファイル内のトークンも検査する'),
+                required: false
+              }
+            ]
+          },
+          {
+            type: SUB_COMMAND,
+            name: 'automod',
+            ...describe('Create, update, or remove Discord native AutoMod pre-send token filter', 'Discord 公式 AutoMod に送信前トークンブロックルールを自動作成・更新・削除する'),
+            options: [{
+              type: BOOLEAN,
+              name: 'remove',
+              ...describe('True to remove the RoboPolice AutoMod rule (default False: create/update)', 'True で RoboPolice の AutoMod ルールを削除（省略時は作成／更新）'),
+              required: false
+            }]
+          }
+        ]
+      },
+      {
+        type: SUB_COMMAND,
+        name: 'audit',
+        ...describe('Run a read-only server security audit (risky permissions, blind spots, webhooks, safety settings)', 'サーバーの危険権限・死角チャンネル・Webhook・安全設定を診断する（読取専用）')
+      },
+      {
+        type: SUB_COMMAND_GROUP,
+        name: 'shield',
+        ...describe('Configure Security Shield defenses and Gemini Decision AI content moderation', '荒らし防御シールド（外部アプリ・危険添付・編集罠・スレ/投票・Gemini判定AI）を設定する'),
+        options: [
+          {
+            type: SUB_COMMAND,
+            name: 'status',
+            ...describe('Show Security Shield and Gemini Decision AI moderation settings for this server', 'このサーバーの荒らし防御シールドと Gemini 判定AIモデレーション設定を表示する')
+          },
+          {
+            type: SUB_COMMAND,
+            name: 'config',
+            ...describe('Update Security Shield toggles and Gemini Decision AI moderation settings', '荒らし防御シールドの各防御機能と Gemini 判定AI設定を変更する'),
+            options: [
+              {
+                type: BOOLEAN,
+                name: 'dangerous_files',
+                ...describe('Delete dangerous executable attachments (.exe, .scr, .bat, .dll, .apk, etc.)', '危険な実行ファイル添付（.exe/.scr/.bat等）の自動削除オン／オフ'),
+                required: false
+              },
+              {
+                type: BOOLEAN,
+                name: 'external_apps',
+                ...describe('Block user-installed External App spam bursts and timeout the invoking user', 'ユーザー導入型外部アプリ連投スパム防御のオン／オフ'),
+                required: false
+              },
+              {
+                type: BOOLEAN,
+                name: 'edit_trap',
+                ...describe('Alert moderators on Edit-to-Ban bait edits (refined by Gemini Decision AI)', '過去メッセージ編集罠（Edit-to-Ban・Gemini AI精査付）アラートのオン／オフ'),
+                required: false
+              },
+              {
+                type: BOOLEAN,
+                name: 'thread_poll',
+                ...describe('Contain rapid Thread, Forum, and Poll creation floods with timeout', 'スレッド・フォーラム・投票の大量作成フラッド防御のオン／オフ'),
+                required: false
+              },
+              {
+                type: INTEGER,
+                name: 'timeout_sec',
+                ...describe('Timeout duration in seconds for shield containment (60-2419200, default 3600)', 'シールド処置時のタイムアウト秒数（60〜2419200、既定 3600=1時間）'),
+                min_value: 60,
+                max_value: 2419200,
+                required: false
+              },
+              {
+                type: BOOLEAN,
+                name: 'ai_mod',
+                ...describe('Enable Gemini Decision AI (gemini-decision-1) automatic content risk screening', 'Gemini 判定用AI（gemini-decision-1）による自動アウト判定のオン／オフ'),
+                required: false
+              },
+              {
+                type: BOOLEAN,
+                name: 'ai_mod_images',
+                ...describe('Also inspect attached images (multimodal) with Gemini Decision AI', '添付画像も Gemini 判定用AIの審査対象に含める（マルチモーダル）'),
+                required: false
+              },
+              {
+                type: STRING,
+                name: 'ai_mod_action',
+                ...describe('Action when Gemini Decision AI flags a violation (default: alert_only, no kick/ban)', 'Gemini 判定用AIがアウトと判定した際の処置（既定: 通知のみ／自動BAN・Kickなし）'),
+                required: false,
+                choices: [
+                  choice('alert_only', 'Alert moderators only (recommended)', 'モデレーター通知のみ（推奨）'),
+                  choice('delete_alert', 'Delete high-confidence violations + alert', '高確信度のみ即時削除＋モデレーター通知'),
+                  choice('delete_timeout', 'Delete high-confidence violations + timeout', '高確信度のみ即時削除＋タイムアウト')
+                ]
+              },
+              {
+                type: INTEGER,
+                name: 'ai_mod_threshold',
+                ...describe('Minimum violation confidence % for Gemini Decision AI (50-99, default 75)', 'Gemini 判定用AIの違反検知しきい値％（50〜99、既定 75）'),
+                min_value: 50,
+                max_value: 99,
+                required: false
+              },
+              {
+                type: INTEGER,
+                name: 'ai_mod_daily_cap',
+                ...describe('Max Gemini Decision AI checks per UTC day (0-10000, 0=unlimited, default 500)', '1日あたりの Gemini 判定用AI上限回数（0〜10000、0で無制限、既定 500）'),
+                min_value: 0,
+                max_value: 10000,
+                required: false
+              }
+            ]
+          }
+        ]
       }
     ]
   },

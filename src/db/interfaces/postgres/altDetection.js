@@ -95,6 +95,49 @@ async function markMemberStatus (guildID, userID, status, { reason = null, at = 
   })
 }
 
+// Records `restricted` for an automated guard (server tag / token bomb / security shield) in ONE
+// statement, never downgrading a member already recorded as kicked or banned. Returns true when
+// the row was written. Replaces the racy read-then-write (getMemberProfile + markMemberStatus).
+async function markRestrictedUnlessEscalated (guildID, userID, { reason = null, at = new Date(), profile = {} } = {}) {
+  if (!guildID || !userID) return false
+  for (const key of recentOffenderCache.keys()) {
+    if (key.startsWith(`${guildID}:`)) recentOffenderCache.delete(key)
+  }
+  await ensureGuild(guildID)
+  const { rowCount } = await pool.query(
+    `INSERT INTO member_activity_profiles
+       (guild_id, user_id, username, global_name, nick, avatar_hash, avatar_url, account_created_at, joined_at, status, status_at, moderation_reason, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'restricted', $10, $11, now())
+     ON CONFLICT (guild_id, user_id) DO UPDATE SET
+       username = COALESCE(EXCLUDED.username, member_activity_profiles.username),
+       global_name = COALESCE(EXCLUDED.global_name, member_activity_profiles.global_name),
+       nick = COALESCE(EXCLUDED.nick, member_activity_profiles.nick),
+       avatar_hash = COALESCE(EXCLUDED.avatar_hash, member_activity_profiles.avatar_hash),
+       avatar_url = COALESCE(EXCLUDED.avatar_url, member_activity_profiles.avatar_url),
+       account_created_at = COALESCE(EXCLUDED.account_created_at, member_activity_profiles.account_created_at),
+       joined_at = COALESCE(EXCLUDED.joined_at, member_activity_profiles.joined_at),
+       status = 'restricted',
+       status_at = EXCLUDED.status_at,
+       moderation_reason = COALESCE(EXCLUDED.moderation_reason, member_activity_profiles.moderation_reason),
+       updated_at = now()
+     WHERE member_activity_profiles.status NOT IN ('kicked', 'banned')`,
+    [
+      String(guildID),
+      String(userID),
+      profile.username ?? null,
+      profile.globalName ?? null,
+      profile.nick ?? null,
+      profile.avatarHash ?? null,
+      profile.avatarURL ?? null,
+      profile.accountCreatedAt ? new Date(profile.accountCreatedAt) : null,
+      profile.joinedAt ? new Date(profile.joinedAt) : null,
+      at ? new Date(at) : new Date(),
+      reason
+    ]
+  )
+  return rowCount > 0
+}
+
 function rowToProfile (r) {
   if (!r) return null
   return {
@@ -829,6 +872,7 @@ module.exports = {
   resetCache,
   upsertMemberProfile,
   markMemberStatus,
+  markRestrictedUnlessEscalated,
   getMemberProfile,
   getCandidateProfiles,
   getCrossGuildBans,

@@ -185,5 +185,69 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
 
     const unignored = await queries.updateGuildIgnoredChannel(gId, { channelId: chId, ignored: false })
     assert.equal(unignored.data.channels.find(c => c.id === chId).ignored, false)
+
+    const createdRule = await queries.createGuildTagRule(gId, {
+      matchType: 'guild_id',
+      matchValue: '777777777777777777',
+      action: 'role',
+      roleId: '888888888888888888',
+      delayMinSec: 45,
+      delayMaxSec: 180,
+      note: 'PGテストルール'
+    })
+    assert.equal(createdRule.rule.matchValue, '777777777777777777')
+    assert.equal(createdRule.data.serverTagRules.length, 1)
+
+    const listedRules = await queries.listGuildTagRules(gId)
+    assert.equal(listedRules.items.length, 1)
+
+    const toggledRule = await queries.updateGuildTagRule(gId, createdRule.rule.id, { enabled: false, note: '更新メモ' })
+    assert.equal(toggledRule.rule.enabled, false)
+    assert.equal(toggledRule.rule.note, '更新メモ')
+
+    const deletedRule = await queries.deleteGuildTagRule(gId, createdRule.rule.id)
+    assert.equal(deletedRule.deleted.id, createdRule.rule.id)
+    assert.equal(deletedRule.data.serverTagRules.length, 0)
+
+    const defaultTb = await queries.getGuildTokenBombSettings(gId)
+    assert.equal(defaultTb.settings.enabled, true)
+    assert.equal(defaultTb.settings.action, 'delete_timeout')
+
+    const updatedTb = await queries.updateGuildTokenBombSettings(gId, {
+      action: 'delete_role',
+      roleId: '888888888888888888',
+      burstThreshold: 4,
+      burstAction: 'timeout',
+      pauseInvitesOnBurst: true
+    })
+    assert.equal(updatedTb.settings.action, 'delete_role')
+    assert.equal(updatedTb.settings.roleId, '888888888888888888')
+    assert.equal(updatedTb.settings.burstThreshold, 4)
+    assert.equal(updatedTb.data.tokenBombSettings.burstAction, 'timeout')
+
+    const defaultShield = await queries.getGuildSecurityShieldSettings(gId)
+    assert.equal(defaultShield.settings.dangerousAttachmentEnabled, true)
+    assert.equal(defaultShield.settings.aiModEnabled, true)
+    assert.equal(defaultShield.settings.aiModAction, 'alert_only')
+    assert.equal(defaultShield.settings.aiModThreshold, 75)
+
+    const updatedShield = await queries.updateGuildSecurityShieldSettings(gId, {
+      aiModAction: 'delete_alert',
+      aiModThreshold: 85,
+      aiModScanImages: false,
+      aiModDailyCap: 250,
+      externalAppThreshold: 5
+    })
+    assert.equal(updatedShield.settings.aiModAction, 'delete_alert')
+    assert.equal(updatedShield.settings.aiModThreshold, 85)
+    assert.equal(updatedShield.settings.aiModScanImages, false)
+    assert.equal(updatedShield.settings.aiModDailyCap, 250)
+    assert.equal(updatedShield.data.securityShieldSettings.externalAppThreshold, 5)
+
+    // 同一行を共有する2ストア: Shield 側の更新が token_* 列を上書きしないこと
+    const tbAfterShield = await queries.getGuildTokenBombSettings(gId)
+    assert.equal(tbAfterShield.settings.action, 'delete_role')
+    assert.equal(tbAfterShield.settings.roleId, '888888888888888888')
+    assert.equal(tbAfterShield.settings.burstThreshold, 4)
   })
 })

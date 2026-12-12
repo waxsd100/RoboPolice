@@ -14,8 +14,9 @@ const PATTERNS = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]'],
   // Discord webhook URLs carry their own token.
   [/https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d+\/[\w-]+/gi, '[REDACTED:webhook]'],
-  // Discord bot tokens: base64 user ID . timestamp . HMAC
+  // Discord user/bot tokens: base64 user ID . timestamp . HMAC and legacy/MFA tokens
   [/[\w-]{23,28}\.[\w-]{6,7}\.[\w-]{27,}/g, '[REDACTED:discord-token]'],
+  [/\bmfa\.[\w-]{80,}\b/g, '[REDACTED:discord-token]'],
   // Google API keys
   [/AIza[\w-]{35}/g, '[REDACTED:google-api-key]'],
   // Slack tokens
