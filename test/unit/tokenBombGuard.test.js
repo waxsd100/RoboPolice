@@ -160,7 +160,6 @@ describe('tokenBombGuard', () => {
 
   beforeEach(() => {
     delete process.env.TOKEN_BOMB_GUARD
-    delete process.env.TOKEN_BOMB_GUARD_DEFAULT
     tokenBombGuard.resetRuntimeState()
     altDetector.resetRuntimeState()
     altStore = fakes.installAltDetectionStore()
@@ -171,7 +170,6 @@ describe('tokenBombGuard', () => {
     tokenBombGuard.resetRuntimeState()
     altDetector.resetRuntimeState()
     delete process.env.TOKEN_BOMB_GUARD
-    delete process.env.TOKEN_BOMB_GUARD_DEFAULT
   })
 
   test('detects standard, modern, MFA, and obfuscated Discord tokens with zero false positives and rejects kick/ban actions', () => {

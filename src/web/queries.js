@@ -1260,7 +1260,7 @@ async function createGuildTagRule (guildID, payload = {}) {
   }
   const validated = serverTagRules.validateRuleInput({
     ...payload,
-    createdBy: payload?.createdBy || 'web-console'
+    updatedBy: payload?.updatedBy || payload?.createdBy || 'web-console'
   })
   if (validated.error) {
     return { error: validated.error, status: 400 }

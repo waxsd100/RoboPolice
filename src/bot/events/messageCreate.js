@@ -14,12 +14,14 @@ module.exports = {
   handle: async message => {
     if (message.type === 23 || message.type === 24 || !message.author) return // do not log automod actions
     if (message.channel?.guild?.id) {
-      const tokenHit = await tokenBombGuard.onMessage(message).catch(e => {
+      // Content/embeds are scanned inline (raw tokens must never be cached); attachment downloads
+      // and the Gemini Decision AI screening run in the background so they never delay this event.
+      const tokenHit = await tokenBombGuard.onMessage(message, { deferAttachments: true }).catch(e => {
         global.logger?.warn?.(`[TOKEN-GUARD]: ${e.message}`)
         return null
       })
       if (tokenHit?.detected) return // never cache or re-emit messages containing raw Discord tokens
-      const shieldHit = await securityShield.onMessage(message).catch(e => {
+      const shieldHit = await securityShield.onMessage(message, { deferAi: true }).catch(e => {
         global.logger?.warn?.(`[SHIELD]: ${e.message}`)
         return null
       })

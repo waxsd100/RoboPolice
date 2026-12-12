@@ -1019,6 +1019,13 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
     return store.upsertMemberProfile(guildID, { ...profile, userID, status, statusAt: at, moderationReason: reason })
   }
   store.getMemberProfile = async (guildID, userID) => state.profiles.get(`${guildID}:${userID}`) || null
+  store.markRestrictedUnlessEscalated = async (guildID, userID, { reason = null, at = new Date(), profile = {} } = {}) => {
+    if (!guildID || !userID) return false
+    const prev = state.profiles.get(`${guildID}:${userID}`)
+    if (prev && (prev.status === 'kicked' || prev.status === 'banned')) return false
+    await store.upsertMemberProfile(guildID, { ...profile, userID, status: 'restricted', statusAt: at, moderationReason: reason })
+    return true
+  }
   store.getCandidateProfiles = async (guildID, excludeUserID, { limit = 200 } = {}) => {
     const rank = s => (s === 'banned' ? 0 : s === 'kicked' ? 1 : s === 'restricted' ? 2 : s === 'left' ? 3 : 4)
     return [...state.profiles.values()]
@@ -1374,6 +1381,7 @@ function installServerTagRuleStore (initialRules = []) {
     .filter(r => r.guildID === String(guildID) && (!enabledOnly || r.enabled))
     .sort((a, b) => a.id - b.id)
     .map(r => ({ ...r }))
+  store.getRuleIndex = async guildID => store.buildRuleIndex(await store.listRules(guildID))
   store.getRuleById = async (guildID, id) => {
     const numId = Number(id)
     const hit = rules.find(r => r.guildID === String(guildID) && r.id === numId)
@@ -1388,7 +1396,7 @@ function installServerTagRuleStore (initialRules = []) {
     const existing = rules.find(r => r.guildID === gId && r.matchType === v.matchType && r.matchValue === v.matchValue)
     const now = new Date()
     if (existing) {
-      Object.assign(existing, v, { createdBy: v.createdBy || existing.createdBy, updatedAt: now })
+      Object.assign(existing, v, { updatedBy: v.updatedBy || existing.updatedBy, updatedAt: now })
       return { ...existing }
     }
     const row = { id: nextId++, guildID: gId, ...v, createdAt: now, updatedAt: now }
@@ -1410,7 +1418,7 @@ function installServerTagRuleStore (initialRules = []) {
     if (clash) {
       throw Object.assign(new Error('A rule with the same matchType and matchValue already exists in this server'), { status: 409 })
     }
-    Object.assign(existing, v, { createdBy: v.createdBy || existing.createdBy, updatedAt: new Date() })
+    Object.assign(existing, v, { updatedBy: v.updatedBy || existing.updatedBy, updatedAt: new Date() })
     return { ...existing }
   }
   store.deleteRule = async (guildID, id) => {

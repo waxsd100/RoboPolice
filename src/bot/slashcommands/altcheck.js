@@ -507,10 +507,7 @@ async function handleTagRule (interaction, guild, group) {
   }
 
   if (sub.name === 'list') {
-    const dbRules = await serverTagRules.listRules(guild.id)
-    const envRules = serverTagGuard.envFallbackRules(guild.id)
-      .filter(er => !dbRules.some(dr => dr.matchType === er.matchType && dr.matchValue === er.matchValue))
-    const allRules = [...dbRules, ...envRules]
+    const allRules = await serverTagRules.listRules(guild.id)
 
     if (!allRules.length) {
       return interaction.createMessage({
@@ -561,7 +558,7 @@ async function handleTagRule (interaction, guild, group) {
       delayMaxSec,
       note,
       enabled: true,
-      createdBy: actorId ? `discord:${actorId}` : null
+      updatedBy: actorId ? `discord:${actorId}` : null
     })
     if (validated.error) {
       return interaction.createMessage({
@@ -891,10 +888,10 @@ async function handleTokenGuard (interaction, guild, group) {
   }).catch(() => {})
 }
 
-function buildShieldStatusEmbed (guild, cfg, lang) {
+async function buildShieldStatusEmbed (guild, cfg, lang) {
   const on = lang === 'en' ? '✅ ON' : '✅ 有効'
   const off = lang === 'en' ? '⬜ OFF' : '⬜ 無効'
-  const aiUsed = securityShield.getDailyAiUsage(guild.id)
+  const aiUsed = await securityShield.getDailyAiUsage(guild.id)
   const capLabel = cfg.aiModDailyCap === 0
     ? (lang === 'en' ? 'unlimited' : '無制限')
     : `${aiUsed}/${cfg.aiModDailyCap}`
@@ -949,7 +946,7 @@ async function handleShield (interaction, guild, group) {
   if (!sub || sub.name === 'status') {
     const cfg = await securityShieldSettings.getSettings(guild.id)
     return interaction.createMessage({
-      embeds: [buildShieldStatusEmbed(guild, cfg, lang)],
+      embeds: [await buildShieldStatusEmbed(guild, cfg, lang)],
       allowedMentions: NO_PINGS
     }).catch(() => {})
   }
@@ -976,7 +973,7 @@ async function handleShield (interaction, guild, group) {
     }
     try {
       const saved = await securityShieldSettings.upsertSettings(guild.id, patch)
-      const embed = buildShieldStatusEmbed(guild, saved, lang)
+      const embed = await buildShieldStatusEmbed(guild, saved, lang)
       embed.title = lang === 'en' ? '✅ Security Shield Settings Updated' : '✅ 荒らし防御シールド設定を保存しました'
       return interaction.createMessage({ embeds: [embed], allowedMentions: NO_PINGS }).catch(() => {})
     } catch (err) {

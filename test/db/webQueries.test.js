@@ -243,5 +243,11 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
     assert.equal(updatedShield.settings.aiModScanImages, false)
     assert.equal(updatedShield.settings.aiModDailyCap, 250)
     assert.equal(updatedShield.data.securityShieldSettings.externalAppThreshold, 5)
+
+    // 同一行を共有する2ストア: Shield 側の更新が token_* 列を上書きしないこと
+    const tbAfterShield = await queries.getGuildTokenBombSettings(gId)
+    assert.equal(tbAfterShield.settings.action, 'delete_role')
+    assert.equal(tbAfterShield.settings.roleId, '888888888888888888')
+    assert.equal(tbAfterShield.settings.burstThreshold, 4)
   })
 })

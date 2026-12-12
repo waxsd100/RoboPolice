@@ -158,7 +158,7 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       assert.equal((await q('SELECT to_regclass($1) AS t', [old]))[0].t, null, old)
     }
     const tableCount = (await q("SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'"))[0].n
-    assert.equal(tableCount, 32)
+    assert.equal(tableCount, 31)
   })
 
   test('lists in columns stay ordered on their parent rows; names are kept once; IDs refer to their rows', async () => {
@@ -454,22 +454,51 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
     await q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action, role_id, delay_min_sec, delay_max_sec) VALUES ('g1', 'guild_id', '999999999999999999', 'role', '888888888888888888', 30, 300)")
     await assert.rejects(q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action, role_id) VALUES ('g1', 'guild_id', '111111111111111111', 'role', NULL)"), /check/)
     await assert.rejects(q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action, delay_min_sec, delay_max_sec) VALUES ('g1', 'tag_text', 'bad', 'alert', 100, 50)"), /check/)
-    await q("INSERT INTO guild_token_bomb_settings (guild_id, enabled, action, timeout_sec) VALUES ('g1', true, 'delete_timeout', 86400)")
-    await assert.rejects(q("INSERT INTO guild_token_bomb_settings (guild_id, action, role_id) VALUES ('g2', 'delete_role', NULL)"), /check/)
-    await q("INSERT INTO guild_security_shield_settings (guild_id, ai_mod_enabled, ai_mod_action, ai_mod_threshold) VALUES ('g1', true, 'delete_alert', 80)")
-    await assert.rejects(q("INSERT INTO guild_security_shield_settings (guild_id, ai_mod_action) VALUES ('g2', 'ban')"), /check/)
+    await assert.rejects(q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action, role_id) VALUES ('g1', 'tag_text', 'abc', 'alert', '888888888888888888')"), /check/, 'alert rules never carry a role')
+    await assert.rejects(q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action) VALUES ('g1', 'guild_id', 'not-a-snowflake', 'alert')"), /check/)
+    await assert.rejects(q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action) VALUES ('g1', 'tag_text', 'UPPER', 'alert')"), /check/, 'tag_text is stored lowercased')
+    await assert.rejects(q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action) VALUES ('g1', 'tag_text', 'a b', 'alert')"), /check/)
+    await assert.rejects(q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action, role_id) VALUES ('g1', 'guild_id', '999999999999999999', 'role', '777777777777777777')"), /unique|duplicate/)
+    await q("INSERT INTO guild_security_settings (guild_id, token_guard_enabled, token_action, token_timeout_sec) VALUES ('g1', true, 'delete_timeout', 86400)")
+    await assert.rejects(q("INSERT INTO guild_security_settings (guild_id, token_action, token_role_id) VALUES ('g2', 'delete_role', NULL)"), /check/)
+    await assert.rejects(q("INSERT INTO guild_security_settings (guild_id, token_role_id) VALUES ('g2', 'abc')"), /check/)
+    await q("UPDATE guild_security_settings SET ai_mod_enabled = true, ai_mod_action = 'delete_alert', ai_mod_threshold = 80 WHERE guild_id = 'g1'")
+    await assert.rejects(q("INSERT INTO guild_security_settings (guild_id, ai_mod_action) VALUES ('g2', 'ban')"), /check/)
     assert.deepEqual((await q('SELECT id FROM messages ORDER BY id')).map(r => r.id), ['m1', 'm2', 'm4'], 'm3 was of a server with no settings; m4 has no server recorded')
     await q("DELETE FROM guilds WHERE id = 'g1'")
     assert.deepEqual((await q("SELECT id FROM messages WHERE guild_id = 'g1'")), [])
     assert.deepEqual((await q("SELECT guild_id FROM guild_server_tag_rules WHERE guild_id = 'g1'")), [])
-    assert.deepEqual((await q("SELECT guild_id FROM guild_token_bomb_settings WHERE guild_id = 'g1'")), [])
-    assert.deepEqual((await q("SELECT guild_id FROM guild_security_shield_settings WHERE guild_id = 'g1'")), [])
+    assert.deepEqual((await q("SELECT guild_id FROM guild_security_settings WHERE guild_id = 'g1'")), [])
     assert.deepEqual((await q("SELECT guild_id FROM youtube_live_events WHERE guild_id = 'g1'")), [])
     assert.deepEqual((await q("SELECT guild_id FROM gemini_batches WHERE guild_id = 'g1'")), [])
     assert.deepEqual((await q('SELECT video_id FROM youtube_videos WHERE summary_batch IS NOT NULL')), [])
     await assert.rejects(q("INSERT INTO youtube_live_events (guild_id, video_id, event_id, status) VALUES ('nowhere', 'v1', 'e', 'scheduled')"), /foreign key/)
     await assert.rejects(q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action) VALUES ('nowhere', 'tag_text', 'abc', 'alert')"), /foreign key/)
-    await assert.rejects(q("INSERT INTO guild_token_bomb_settings (guild_id) VALUES ('nowhere')"), /foreign key/)
-    await assert.rejects(q("INSERT INTO guild_security_shield_settings (guild_id) VALUES ('nowhere')"), /foreign key/)
+    await assert.rejects(q("INSERT INTO guild_security_settings (guild_id) VALUES ('nowhere')"), /foreign key/)
+  })
+
+  test('security settings: JS field defaults equal the column DEFAULTs and the two stores split the columns', async () => {
+    const stores = [
+      require('../../src/db/interfaces/postgres/tokenBombSettings'),
+      require('../../src/db/interfaces/postgres/securityShieldSettings')
+    ]
+    const cols = await q(`SELECT column_name, column_default FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'guild_security_settings'`)
+    const byName = new Map(cols.map(c => [c.column_name, c.column_default]))
+    const owned = stores.flatMap(s => s.fields.map(f => f.column))
+    assert.equal(new Set(owned).size, owned.length, 'no column is owned by two stores')
+    assert.deepEqual(
+      [...byName.keys()].filter(c => !['guild_id', 'updated_by', 'updated_at'].includes(c)).sort(),
+      [...owned].sort(),
+      'every settings column is declared by exactly one store'
+    )
+    for (const f of stores.flatMap(s => s.fields)) {
+      const raw = byName.get(f.column)
+      const dbDefault = raw === null || raw === undefined
+        ? null
+        : raw.replace(/::[a-z ]+$/, '').replace(/^'(.*)'$/, '$1')
+      const expected = f.default === null ? null : String(f.default)
+      assert.equal(dbDefault, expected, `${f.column} default`)
+    }
   })
 })

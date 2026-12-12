@@ -1601,7 +1601,7 @@
         return `
       <section class="panel">
         <div class="panel-header">
-          <h2 class="panel-title">トークン爆撃荒らし対策（guild_token_bomb_settings）</h2>
+          <h2 class="panel-title">トークン爆撃荒らし対策（guild_security_settings.token_*）</h2>
           <div style="display:flex;gap:8px;align-items:center">
             ${tb.automodRuleId ? badge(`AutoMod連携済 #${tb.automodRuleId}`, 'badge-ok') : badge('AutoMod未設定 (/altcheck tokenguard automod)', 'badge-warn')}
             <button id="save-token-bomb-btn" class="primary-btn btn-sm" type="button">トークン対策を保存</button>
@@ -1672,7 +1672,7 @@
         return `
       <section class="panel">
         <div class="panel-header">
-          <h2 class="panel-title">荒らし防御シールド＆Gemini 判定用AI（guild_security_shield_settings）</h2>
+          <h2 class="panel-title">荒らし防御シールド＆Gemini 判定用AI（guild_security_settings）</h2>
           <div style="display:flex;gap:8px;align-items:center">
             ${sh.aiModEnabled ? badge(`Gemini判定AI ON (${sh.aiModThreshold}%)`, 'badge-ok') : badge('Gemini判定AI OFF', 'badge-neutral')}
             <button id="save-security-shield-btn" class="primary-btn btn-sm" type="button">防御シールドを保存</button>

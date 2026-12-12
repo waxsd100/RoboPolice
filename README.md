@@ -249,20 +249,20 @@ BAN・キック・違反者ロール付与の回避を目的とした再参加�
   - **サーバー別 DB ルール管理（ハードコードゼロ）**: 各サーバーごとに `/altcheck tagrule add|list|remove` または Web 運用コンソール（「サーバー設定」画面）から任意の監視ルールを追加・ON/OFF・削除できます（全ワーカーへ即時反映）。照合方式は **タグ元サーバーID一致（`guild_id`）** と **表示タグ文字列一致（`tag_text`・大文字小文字無視）** の両方に対応し、アクションは **ランダム遅延後に指定ロール自動付与（`role`）** または **要注意記録＋モデレーター通知のみ（`alert`）** をルールごとに指定できます。
   - 該当タグを検知すると即座に DB へ `restricted`（要注意）として記録した上で、`role` アクションの場合はルールごとの**ランダムな遅延時間（既定 30〜300 秒）を空けてから**指定ロールを自動付与し、モデレーターチャンネルへコピペ用 Wick V5 スラッシュコマンド付きで通知します。
   - タグを外して一度退室・再参加しても DB 記録と一致する有効な `role` ルールから処罰ロールを再付与（Role Persistence）し、モデレーターが手動で外した場合はタグ未変更での再付与ループを起こしません。Wick 導入サーバーでは Anti-Nuke 誤検知を防ぐため Wick の Anti-Nuke Whitelist に RoboPolice を登録してください（`SERVER_TAG_GUARD=false` で全体無効化可）。
-- **トークン爆撃荒らし（サーバー凍結荒らし）防御（`src/bot/modules/tokenBombGuard.js`・`guild_token_bomb_settings`）**:
+- **トークン爆撃荒らし（サーバー凍結荒らし）防御（`src/bot/modules/tokenBombGuard.js`・`guild_security_settings` の `token_*` 列）**:
   - 第三者が Discord 認証トークンを大量投下し通報することでサーバー本体・オーナーアカウントを凍結させる「トークン爆撃荒らし」を多層防御します（AIコストゼロ・サーバー別 DB 設定）。
   - **第1層（送信前ブロック・Discord 公式 AutoMod 連携）**: `/altcheck tokenguard automod` 1コマンドで、Rust 正規表現互換の最新トークン検出ルール（`RoboPolice: Token Bombing Shield`）を Discord 公式 AutoMod へ自動作成・更新・削除できます。
   - **第2層（AutoMod の死角を塞ぐリアルタイム検知）**: `messageCreate` / `messageUpdate` で本文・Embed・256KB以下のテキスト系添付ファイル（Discord CDN のみ・SSRF 対策済）・ゼロ幅文字／スポイラー難読化を監視します。先頭 Base64 部の Discord Snowflake デコード検証＋エントロピー検証により JWT や通常テキストでの誤検知を排除します。
   - **生トークン完全遮断**: 検知したメッセージは即座に削除し、PostgreSQL のメッセージログ・スナップショット・監査ログ（`messageDelete` / `messageUpdate`）・モデレーター通知のいずれにも生トークンを残さず完全マスクします。
-  - **バースト（レイド）エスカレーション＆招待自動停止**: 誤検知による誤BAN・誤Kickを避けるため自動 BAN／Kick は行わず、サーバー別に検知時アクション（即時削除＋タイムアウト／処罰ロール付与／通知のみ）および短時間多発時のタイムアウト昇格・**Discord 公式 Incident Actions（`PUT /guilds/:id/incident-actions`）による招待リンク＆DMの1時間自動一時停止**を `/altcheck tokenguard config` または Web 運用コンソールから設定できます。
-- **荒らし防御シールド＆Gemini 判定用 AI モデレーション（`src/bot/modules/securityShield.js`・`guild_security_shield_settings`）**:
+  - **バースト（レイド）エスカレーション＆招待自動停止**: 誤検知による誤BAN・誤Kickを避けるため自動 BAN／Kick は行わず（「通知のみ」設定では本人を要注意記録もしません）、サーバー別に検知時アクション（即時削除＋タイムアウト／処罰ロール付与／通知のみ）および短時間多発時のタイムアウト昇格・**Discord 公式 Incident Actions（`PUT /guilds/:id/incident-actions`）による招待リンク＆DMの1時間自動一時停止**を `/altcheck tokenguard config` または Web 運用コンソールから設定できます。
+- **荒らし防御シールド＆Gemini 判定用 AI モデレーション（`src/bot/modules/securityShield.js`・`guild_security_settings`）**:
   - Wick や Discord 公式機能と重複しない死角対策に特化し、サーバー単位で DB 管理されます（ハードコードゼロ・自動 BAN／Kick なし）。`/altcheck shield status|config`・`/altcheck audit` および Web 運用コンソール（「サーバー設定」画面）から全ワーカーへ即時反映できます（`SECURITY_SHIELD=false` で全体無効化可）。
   - **サーバーセキュリティ診断（`/altcheck audit`・読取専用）**: `@everyone` の危険権限（外部アプリ使用・ファイル添付・埋め込みリンク・`@everyone` メンション・公開スレッド作成）、VC 内テキストチャット／フォーラム／ステージ等の死角チャンネル権限漏れ、Explicit Content Filter 対象外の NSFW 公開チャンネル、認証レベル、Webhook 棚卸し、AutoMod／Gemini 判定 AI 連携状態を一括診断します。
   - **ユーザー導入型外部アプリ（User-Installed Apps）連投防御**: Wick 等を貫通する外部アプリ経由のスパム連投を `rawWS` の `interaction_metadata.authorizing_integration_owners['1']` から捕捉し、連投メッセージを削除した上で**コマンドを実行した人間ユーザー本人**をタイムアウトします。
   - **危険な実行ファイル添付ブロック**: Discord 公式 AutoMod では検査できない `.exe`・`.scr`・`.bat`・`.cmd`・`.msi`・`.vbs`・`.hta`・`.lnk`・`.dll`・`.apk`・`.dmg`・`.iso` 等の添付ファイルを即時削除＋モデレーター通知します（自動処罰なし）。
   - **過去メッセージ編集罠（Edit-to-Ban）アラート（Gemini 判定 AI 精査付）**: 投稿から一定時間以上経過したメッセージが未成年・児童安全関連の誘導文言へ編集された際、`gemini-decision-1` で文脈を精査して誤検知を抑えた上で Before/After 差分をモデレーターチャンネルへ通知します（通知のみ・自動処罰なし）。
   - **スレッド／フォーラム／投票フラッド防御**: `rawWS` の `THREAD_CREATE`／`MESSAGE_CREATE`（`poll`）の短時間大量作成をタイムアウトで封じ込めます。
-  - **Gemini 判定用 AI（`gemini-decision-1`）マルチモーダル自動審査**: テキストと添付画像（Discord CDN 限定・SSRF 対策済・低解像度）を軽量・超低コストな判定専用モデルで分類（詐欺・フィッシング／誹謗中傷・脅迫／晒し・違法教唆／非 NSFW チャンネルの露骨な性的・グロ画像／Google セーフティ遮断）します。既定は **モデレーター専用チャンネルへの通知のみ（`alert_only`）** で、サーバー設定により高確信度のみ即時削除（`delete_alert`）または削除＋タイムアウト（`delete_timeout`）へ切り替え可能です（1日の上限キャップ付き）。
+  - **Gemini 判定用 AI（`gemini-decision-1`）マルチモーダル自動審査**: テキストと添付画像（Discord CDN 限定・SSRF 対策済・低解像度）を軽量・超低コストな判定専用モデルで分類（詐欺・フィッシング／誹謗中傷・脅迫／晒し・違法教唆／非 NSFW チャンネルの露骨な性的・グロ画像／Google セーフティ遮断）します。既定は **モデレーター専用チャンネルへの通知のみ（`alert_only`）** で、サーバー設定により高確信度のみ即時削除（`delete_alert`）または削除＋タイムアウト（`delete_timeout`）へ切り替え可能です（サーバーごとの1日（日本時間）上限キャップ付き・Redis で全ワーカー共有）。判定はメッセージ処理をブロックしないようバックグラウンドで実行されます。
 
 ## 動作要件
 

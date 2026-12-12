@@ -537,17 +537,12 @@ describe('serverTagGuard (generic per-guild rules)', () => {
     assert.equal(serverTagGuard._pendingCount(), 0)
   })
 
-  test('supports optional env fallback only when WATCHED_SERVER_TAG_GUILD_IDS is explicitly set', async () => {
+  test('ignores legacy env vars (rules are DB-only, per guild) and indexes rules for lookup', async () => {
     process.env.WATCHED_SERVER_TAG_GUILD_IDS = WATCHED_TAG_GUILD_2
     process.env.SERVER_TAG_PUNISH_ROLE_ID = ROLE_A
     const rules = await serverTagGuard.getActiveRules(GUILD_A)
-    assert.equal(rules.length, 1)
-    assert.equal(rules[0].source, 'env')
-    assert.equal(rules[0].matchValue, WATCHED_TAG_GUILD_2)
-    assert.equal(rules[0].action, 'role')
-    assert.equal(rules[0].roleId, ROLE_A)
+    assert.equal(rules.length, 0)
 
-    // DB rule with same matchValue overrides env fallback
     await serverTagRules.upsertRule(GUILD_A, {
       matchType: 'guild_id',
       matchValue: WATCHED_TAG_GUILD_2,
@@ -556,8 +551,12 @@ describe('serverTagGuard (generic per-guild rules)', () => {
     })
     const merged = await serverTagGuard.getActiveRules(GUILD_A)
     assert.equal(merged.length, 1)
-    assert.equal(merged[0].source, 'db')
     assert.equal(merged[0].action, 'alert')
+
+    const index = await serverTagGuard.getRuleIndex(GUILD_A)
+    assert.equal(index.enabled.length, 1)
+    assert.equal(serverTagGuard.findMatchingRule(index, { guildID: WATCHED_TAG_GUILD_2, enabled: true, tag: 'x' })?.action, 'alert')
+    assert.equal(serverTagGuard.findMatchingRule(index, { guildID: '999999999999999999', enabled: true, tag: 'x' }), null)
   })
 
   test('/altcheck tagrule add|list|remove, /altcheck config, /altcheck tagscan, and rawWS event work end-to-end', async () => {

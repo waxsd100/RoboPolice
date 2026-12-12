@@ -7,17 +7,16 @@
 //   5. Thread / Forum / Poll flood containment (`onRawPacket` THREAD_CREATE / MESSAGE_CREATE poll)
 //   6. Gemini Decision AI (`gemini-decision-1`) multimodal (text + image) content moderation (`onMessage`)
 
-const altDB = require('../../db/interfaces/postgres/altDetection')
 const securityShieldSettings = require('../../db/interfaces/postgres/securityShieldSettings')
 const tokenBombSettings = require('../../db/interfaces/postgres/tokenBombSettings')
 const altDetector = require('./altDetector')
 const tokenBombGuard = require('./tokenBombGuard')
 const wickModeration = require('./wickModeration')
 const sokudan = require('../utils/sokudan')
+const moderation = require('../utils/moderationActions')
 const { EMBED_COLORS } = require('../utils/constants')
 const zenoh = require('../../miscellaneous/zenoh')
 
-const DISCORD_EPOCH = 1420070400000
 const MAX_TRACKED_KEYS = 5000
 const ALERT_COOLDOWN_MS = 2 * 60 * 1000
 const AI_MOD_MAX_IMAGE_BYTES = 4 * 1024 * 1024
@@ -46,23 +45,18 @@ const ENTRAPMENT_PATTERNS = [
 
 const externalAppHistory = new Map() // `${guildID}:${invokingUserID}` -> [{ ts, channelID, messageID, appID }]
 const threadPollHistory = new Map() // `${guildID}:${userID}` -> [{ ts, kind, refID }]
-const alertCooldowns = new Map() // key -> expiresAt
-const aiDailyCounts = new Map() // `${guildID}:${YYYY-MM-DD}` -> number
+const alertCooldowns = moderation.createCooldowns(MAX_TRACKED_KEYS)
+const { clamp, botHasPerm, formatDurationJa } = moderation
 
-function setBounded (map, key, value, max = MAX_TRACKED_KEYS) {
-  if (map.has(key)) map.delete(key)
-  if (map.size >= max) {
-    const oldest = map.keys().next().value
-    map.delete(oldest)
-  }
-  map.set(key, value)
+function setBounded (map, key, value) {
+  moderation.setBounded(map, key, value, MAX_TRACKED_KEYS)
 }
 
 function resetRuntimeState () {
   externalAppHistory.clear()
   threadPollHistory.clear()
   alertCooldowns.clear()
-  aiDailyCounts.clear()
+  aiQuota.memory.clear()
 }
 
 function isGloballyEnabled () {
@@ -70,123 +64,19 @@ function isGloballyEnabled () {
 }
 
 function isOnCooldown (key, now = Date.now()) {
-  const exp = alertCooldowns.get(key)
-  if (!exp) return false
-  if (exp <= now) {
-    alertCooldowns.delete(key)
-    return false
-  }
-  return true
+  return alertCooldowns.isOn(key, now)
 }
 
 function markCooldown (key, ms = ALERT_COOLDOWN_MS, now = Date.now()) {
-  setBounded(alertCooldowns, key, now + ms)
+  alertCooldowns.mark(key, ms, now)
 }
 
-function clamp (str, max) {
-  const s = String(str ?? '')
-  return s.length <= max ? s : `${s.slice(0, max - 1)}…`
+function applyTimeout (guild, member, userID, { timeoutSec, reason }) {
+  return moderation.timeoutMember(guild, member, userID, { timeoutSec, reason })
 }
 
-function snowflakeTimestamp (id) {
-  if (!id || !/^\d{15,22}$/.test(String(id))) return null
-  try {
-    return Number((BigInt(String(id)) >> 22n) + BigInt(DISCORD_EPOCH))
-  } catch (_) {
-    return null
-  }
-}
-
-function botHasPerm (guild, permName) {
-  const botID = global.bot?.user?.id
-  if (!guild?.id || !botID) return false
-  const me = guild.members?.get?.(botID)
-  if (!me?.permissions) return false
-  if (typeof me.permissions.has === 'function') {
-    return me.permissions.has('administrator') || me.permissions.has(permName)
-  }
-  return Boolean(me.permissions.json?.administrator || me.permissions.json?.[permName])
-}
-
-function highestRolePosition (guild, member) {
-  if (!guild?.roles || !member?.roles?.length) return -1
-  let max = -1
-  for (const rId of member.roles) {
-    const pos = guild.roles.get?.(rId)?.position
-    if (typeof pos === 'number' && pos > max) max = pos
-  }
-  return max
-}
-
-function canModerateTarget (guild, member) {
-  if (!guild?.id || !member?.id) return false
-  if (guild.ownerID && String(guild.ownerID) === String(member.id)) return false
-  if (global.bot?.user?.id && String(global.bot.user.id) === String(member.id)) return false
-  const me = guild.members?.get?.(global.bot?.user?.id)
-  const botPos = highestRolePosition(guild, me)
-  const targetPos = highestRolePosition(guild, member)
-  if (botPos >= 0 && targetPos >= 0 && botPos <= targetPos) return false
-  return true
-}
-
-async function deleteMessageByIds (channelID, messageID, reason = 'RoboPolice Security Shield') {
-  if (!channelID || !messageID) return false
-  try {
-    if (typeof global.bot?.deleteMessage === 'function') {
-      await global.bot.deleteMessage(channelID, messageID, reason)
-      return true
-    }
-    if (typeof global.bot?.requestHandler?.request === 'function') {
-      await global.bot.requestHandler.request('DELETE', `/channels/${channelID}/messages/${messageID}`, true, { reason })
-      return true
-    }
-  } catch (_) {}
-  return false
-}
-
-// Strictly reversible timeout helper — NEVER kicks or bans.
-async function applyTimeout (guild, member, userID, { timeoutSec, reason }) {
-  if (!botHasPerm(guild, 'moderateMembers')) {
-    return { applied: false, status: 'missing_permission' }
-  }
-  if (member && !canModerateTarget(guild, member)) {
-    return { applied: false, status: 'role_hierarchy' }
-  }
-  const until = new Date(Date.now() + Math.max(60, Number(timeoutSec || 3600)) * 1000).toISOString()
-  try {
-    if (typeof guild.editMember === 'function') {
-      await guild.editMember(userID, { communicationDisabledUntil: until }, reason)
-    } else if (typeof global.bot?.requestHandler?.request === 'function') {
-      await global.bot.requestHandler.request('PATCH', `/guilds/${guild.id}/members/${userID}`, true, {
-        communication_disabled_until: until,
-        reason
-      })
-    } else {
-      return { applied: false, status: 'no_api' }
-    }
-    return { applied: true, status: 'timed_out', until, timeoutSec }
-  } catch (err) {
-    return { applied: false, status: 'api_error', error: String(err?.message || '') }
-  }
-}
-
-async function markRestrictedSafe (guildID, userID, reason, userObj, now = Date.now()) {
-  if (!guildID || !userID) return
-  try {
-    const existing = await altDB.getMemberProfile(guildID, userID).catch(() => null)
-    const rank = { active: 0, left: 1, restricted: 2, kicked: 3, banned: 4 }
-    if ((rank[existing?.status] ?? 0) > rank.restricted) return
-    await altDB.markMemberStatus(guildID, userID, 'restricted', {
-      reason,
-      at: new Date(now),
-      profile: {
-        userID: String(userID),
-        username: userObj?.username || null,
-        globalName: userObj?.globalName || userObj?.global_name || null,
-        accountCreatedAt: wickModeration.snowflakeToDate(userID)
-      }
-    })
-  } catch (_) {}
+function markRestrictedSafe (guildID, userID, reason, userObj, now = Date.now()) {
+  return moderation.markRestricted(guildID, userID, reason, { user: userObj || { id: userID }, at: new Date(now), tag: 'SHIELD' })
 }
 
 // ==================== 3B. DANGEROUS EXECUTABLE ATTACHMENTS ====================
@@ -204,22 +94,56 @@ function findDangerousAttachments (attachments) {
 }
 
 // ==================== GEMINI DECISION AI MULTIMODAL MODERATION ====================
-function utcDayKey (guildID, now = Date.now()) {
-  const d = new Date(now).toISOString().slice(0, 10)
-  return `${guildID}:${d}`
+// Per-guild daily (Japan time, like mentionQuota) Gemini Decision AI budget. Counted in Redis when
+// the bot's shared client is available (survives restarts, shared by every worker), falling back
+// to process memory if Redis is unreachable: the cap limits cost and must never block moderation.
+const AI_QUOTA_TTL_SECONDS = 2 * 24 * 60 * 60
+
+function jstDay (now = Date.now()) {
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Tokyo' }).format(new Date(now))
 }
 
-function consumeDailyAiQuota (guildID, cap, now = Date.now()) {
-  if (!cap || cap <= 0) return true
-  const key = utcDayKey(guildID, now)
-  const used = aiDailyCounts.get(key) || 0
-  if (used >= cap) return false
-  setBounded(aiDailyCounts, key, used + 1)
-  return true
+const aiQuota = {
+  memory: new Map(), // `${guildID}:${YYYY-MM-DD}` -> number
+  redis () {
+    return global.redis && typeof global.redis.multi === 'function' ? global.redis : null
+  },
+  key (guildID, now) {
+    return `shield-ai:${guildID}:${jstDay(now)}`
+  },
+  async increment (guildID, now) {
+    const key = this.key(guildID, now)
+    const redis = this.redis()
+    if (redis) {
+      try {
+        const [[, count]] = await redis.multi().incr(key).expire(key, AI_QUOTA_TTL_SECONDS).exec()
+        return Number(count) || 0
+      } catch (_) {}
+    }
+    const next = (this.memory.get(key) || 0) + 1
+    setBounded(this.memory, key, next)
+    return next
+  },
+  async usage (guildID, now) {
+    const key = this.key(guildID, now)
+    const redis = this.redis()
+    if (redis) {
+      try {
+        return Number(await redis.get(key)) || 0
+      } catch (_) {}
+    }
+    return this.memory.get(key) || 0
+  }
 }
 
-function getDailyAiUsage (guildID, now = Date.now()) {
-  return aiDailyCounts.get(utcDayKey(guildID, now)) || 0
+// Counts one check and reports whether it is within `cap` (0 = unlimited, still counted).
+async function consumeDailyAiQuota (guildID, cap, now = Date.now()) {
+  const used = await aiQuota.increment(guildID, now)
+  return !cap || cap <= 0 || used <= cap
+}
+
+async function getDailyAiUsage (guildID, now = Date.now()) {
+  return aiQuota.usage(guildID, now)
 }
 
 function inferImageMime (att) {
@@ -297,7 +221,7 @@ async function screenMessageWithDecisionAi (message, settings, now = Date.now())
     return { flagged: false, skipped: 'trivial' }
   }
 
-  if (!consumeDailyAiQuota(guild.id, settings.aiModDailyCap, now)) {
+  if (!(await consumeDailyAiQuota(guild.id, settings.aiModDailyCap, now))) {
     return { flagged: false, skipped: 'daily_cap' }
   }
 
@@ -314,14 +238,9 @@ async function screenMessageWithDecisionAi (message, settings, now = Date.now())
     text: `${headerLines.join('\n')}\n\n投稿本文:\n${safeText || '（テキストなし・画像のみ）'}`
   }]
 
-  let scannedImages = 0
-  for (const att of imageAtts) {
-    const imgBlock = await fetchDiscordImageBase64(att)
-    if (imgBlock) {
-      blocks.push(imgBlock)
-      scannedImages++
-    }
-  }
+  const imageBlocks = (await Promise.all(imageAtts.map(fetchDiscordImageBase64))).filter(Boolean)
+  blocks.push(...imageBlocks)
+  const scannedImages = imageBlocks.length
   if (!safeText && scannedImages === 0) return { flagged: false, skipped: 'no_content' }
 
   const threshold = Math.max(0.5, Math.min(0.99, Number(settings.aiModThreshold || 75) / 100))
@@ -341,14 +260,7 @@ async function screenMessageWithDecisionAi (message, settings, now = Date.now())
   let timeoutResult = { applied: false, status: 'alert_only' }
 
   if (highConfidence && (settings.aiModAction === 'delete_alert' || settings.aiModAction === 'delete_timeout')) {
-    try {
-      if (typeof message.delete === 'function') {
-        await message.delete(`Gemini Decision AI moderation: ${verdict.category}`)
-        deleted = true
-      } else {
-        deleted = await deleteMessageByIds(message.channel.id, message.id, `Gemini Decision AI moderation: ${verdict.category}`)
-      }
-    } catch (_) {}
+    deleted = (await moderation.deleteMessage(message, `Gemini Decision AI moderation: ${verdict.category}`)).deleted
 
     if (settings.aiModAction === 'delete_timeout') {
       const reason = `Gemini 判定AI モデレーション検知（${aiCategoryLabelJa(verdict.category)}）`
@@ -364,7 +276,7 @@ async function screenMessageWithDecisionAi (message, settings, now = Date.now())
     const wickReason = `AI判定アラート: ${verdict.category}`
     const actionSummary = deleted
       ? (timeoutResult.status === 'timed_out'
-          ? `✅ 高確信度のためメッセージを削除し、送信者を **${tokenBombGuard.formatDurationJa(settings.timeoutSec)}** タイムアウトしました（自動BAN/Kickなし）。`
+          ? `✅ 高確信度のためメッセージを削除し、送信者を **${formatDurationJa(settings.timeoutSec)}** タイムアウトしました（自動BAN/Kickなし）。`
           : '✅ 高確信度のためメッセージを削除しました（自動処罰なし）。')
       : 'ℹ️ 自動削除・自動処罰は行っていません。内容を確認して必要に応じ対応してください。'
 
@@ -414,7 +326,10 @@ async function screenMessageWithDecisionAi (message, settings, now = Date.now())
 }
 
 // ==================== MAIN MESSAGE HOOK ====================
-async function onMessage (message, { now = Date.now() } = {}) {
+// `deferAi: true` (used by the live messageCreate hook) runs the Gemini Decision AI screening in
+// the background so a 1s+ model call never delays caching, commands, or mention replies; the
+// promise is returned as `deferred`. Dangerous attachments are always handled inline.
+async function onMessage (message, { now = Date.now(), deferAi = false } = {}) {
   if (!isGloballyEnabled()) return { handled: false }
   const guild = message?.channel?.guild
   if (!guild?.id || !message?.author || message.author.bot || message.webhookID) return { handled: false }
@@ -428,15 +343,7 @@ async function onMessage (message, { now = Date.now() } = {}) {
   if (settings.dangerousAttachmentEnabled) {
     const dangerous = findDangerousAttachments(message.attachments)
     if (dangerous.length > 0) {
-      let deleted = false
-      try {
-        if (typeof message.delete === 'function') {
-          await message.delete('Dangerous executable attachment blocked')
-          deleted = true
-        } else {
-          deleted = await deleteMessageByIds(message.channel.id, message.id, 'Dangerous executable attachment blocked')
-        }
-      } catch (_) {}
+      const { deleted } = await moderation.deleteMessage(message, 'Dangerous executable attachment blocked')
 
       const userID = String(message.author.id)
       await altDetector.postModeratorAlert(guild, {
@@ -457,7 +364,14 @@ async function onMessage (message, { now = Date.now() } = {}) {
   }
 
   // Gemini Decision AI multimodal content moderation
-  if (settings.aiModEnabled) {
+  if (settings.aiModEnabled && sokudan.canDecide()) {
+    if (deferAi) {
+      const deferred = screenMessageWithDecisionAi(message, settings, now).catch(e => {
+        global.logger?.warn?.(`[SHIELD]: Gemini Decision AI screening failed for ${message.id}: ${e.message}`)
+        return { flagged: false }
+      })
+      return { handled: false, deferred }
+    }
     const aiRes = await screenMessageWithDecisionAi(message, settings, now)
     if (aiRes.flagged) return { handled: true, type: 'ai_moderation', ...aiRes }
   }
@@ -484,7 +398,7 @@ async function onMessageEdit (newMessage, oldMessage, { now = Date.now() } = {})
   const newText = String(newMessage?.content || '').trim()
   if (!oldText || !newText || oldText === newText) return { detected: false }
 
-  const origTs = snowflakeTimestamp(newMessage.id)
+  const origTs = moderation.snowflakeToMs(newMessage.id)
   if (!origTs) return { detected: false }
   const ageSec = Math.floor((now - origTs) / 1000)
   if (ageSec < settings.editTrapMinAgeSec) return { detected: false }
@@ -515,7 +429,7 @@ async function onMessageEdit (newMessage, oldMessage, { now = Date.now() } = {})
     title: '⚠️ 冤罪通報トラップ（過去メッセージの危険編集）の可能性を検知',
     color: EMBED_COLORS.YELLOW_ORANGE,
     description: [
-      `投稿から **${tokenBombGuard.formatDurationJa(ageSec)}** 経過後に、年齢詐称／児童安全違反の冤罪通報（Edit-to-Ban）に悪用されうる語句へ書き換えられました。${aiNote}`,
+      `投稿から **${formatDurationJa(ageSec)}** 経過後に、年齢詐称／児童安全違反の冤罪通報（Edit-to-Ban）に悪用されうる語句へ書き換えられました。${aiNote}`,
       '自動処罰・自動削除は行っていません。前後の会話（特に他の人の短い返信）を確認し、悪質な場合は削除・対応してください。'
     ].join('\n'),
     fields: [
@@ -566,12 +480,11 @@ async function handleExternalAppPacket (guild, d, settings, now) {
   const batch = [...list]
   externalAppHistory.delete(key)
 
-  let deletedCount = 0
-  for (const item of batch) {
-    if (await deleteMessageByIds(item.channelID, item.messageID, 'External user-installed app spam burst')) {
-      deletedCount++
-    }
-  }
+  const deletions = await Promise.all(batch.map(item => moderation.deleteMessage(
+    { channelID: item.channelID, messageID: item.messageID },
+    'External user-installed app spam burst'
+  )))
+  const deletedCount = deletions.filter(d => d.deleted).length
 
   const reason = `外部アプリ（ユーザーインストール型）連投荒らし検知（${settings.externalAppWindowSec}秒以内に${batch.length}件）`
   const member = guild.members?.get?.(invokingUserID) || { id: invokingUserID, roles: [] }
@@ -589,7 +502,7 @@ async function handleExternalAppPacket (guild, d, settings, now) {
     description: [
       `サーバー未導入の外部アプリによる連投（**${batch.length}件**）を検知し、**${deletedCount}件**を削除しました。`,
       actionResult.status === 'timed_out'
-        ? `🔇 コマンド実行者の本人アカウント <@${invokingUserID}> を **${tokenBombGuard.formatDurationJa(settings.timeoutSec)}** タイムアウトしました。`
+        ? `🔇 コマンド実行者の本人アカウント <@${invokingUserID}> を **${formatDurationJa(settings.timeoutSec)}** タイムアウトしました。`
         : '⚠️ コマンド実行者へのタイムアウトを実行できませんでした（権限／ロール順位を確認してください）。',
       '💡 根本対策として `@everyone` ロールの **「外部のアプリを使用（Use External Apps）」** をオフにすることを推奨します（`/altcheck audit` で確認可）。'
     ].join('\n'),
@@ -643,7 +556,7 @@ async function handleThreadOrPoll (guild, userID, kind, refID, settings, now) {
       description: [
         `<@${userID}> が **${settings.threadPollWindowSec}秒** 以内に **${batch.length}件** のスレッド／投票を連続作成しました。`,
         actionResult.status === 'timed_out'
-          ? `🔇 送信者を **${tokenBombGuard.formatDurationJa(settings.timeoutSec)}** タイムアウトしました。`
+          ? `🔇 送信者を **${formatDurationJa(settings.timeoutSec)}** タイムアウトしました。`
           : 'ℹ️ 自動タイムアウト不可のためモデレーター通知のみ行いました。'
       ].join('\n'),
       fields: [
@@ -663,17 +576,14 @@ async function onRawPacket (packet, { now = Date.now() } = {}) {
   const d = packet.d
 
   if (packet.t === 'MESSAGE_CREATE' && d.guild_id) {
+    const isAppMessage = Boolean(d.author?.bot && (d.interaction_metadata || d.interaction))
+    const isPoll = Boolean(d.poll && d.author?.id && !d.author.bot)
+    if (!isAppMessage && !isPoll) return { handled: false }
     const guild = global.bot?.guilds?.get?.(String(d.guild_id))
     if (!guild) return { handled: false }
     const settings = await securityShieldSettings.getSettings(guild.id)
-
-    if (d.author?.bot && (d.interaction_metadata || d.interaction)) {
-      return handleExternalAppPacket(guild, d, settings, now)
-    }
-    if (d.poll && d.author?.id && !d.author.bot) {
-      return handleThreadOrPoll(guild, String(d.author.id), 'poll', d.id || d.channel_id, settings, now)
-    }
-    return { handled: false }
+    if (isAppMessage) return handleExternalAppPacket(guild, d, settings, now)
+    return handleThreadOrPoll(guild, String(d.author.id), 'poll', d.id || d.channel_id, settings, now)
   }
 
   if (packet.t === 'THREAD_CREATE' && d.guild_id && d.owner_id) {

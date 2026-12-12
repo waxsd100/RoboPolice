@@ -15,15 +15,15 @@
 //                 escalation + Discord Incident Actions invite/DM pause, and 100% token-redacted
 //                 moderator alerts with copy-pasteable Wick Bot V5 slash commands.
 
-const altDB = require('../../db/interfaces/postgres/altDetection')
 const tokenBombSettings = require('../../db/interfaces/postgres/tokenBombSettings')
 const altDetector = require('./altDetector')
 const wickModeration = require('./wickModeration')
+const moderation = require('../utils/moderationActions')
 const { EMBED_COLORS } = require('../utils/constants')
 const { formatJstDate } = require('../utils/youtube')
 const zenoh = require('../../miscellaneous/zenoh')
 
-const DISCORD_EPOCH = 1420070400000
+const { DISCORD_EPOCH } = moderation
 const TOKEN_BOMB_REASON_PREFIX = 'トークン爆撃検知'
 const AUTOMOD_RULE_NAME = 'RoboPolice: Token Bombing Shield'
 
@@ -70,6 +70,7 @@ const MAX_BURST_HISTORY = 200
 const burstEvents = new Map() // guildID -> [{ ts, userID, channelID }]
 const pauseCooldowns = new Map() // guildID -> expiresAt
 const processedMessages = new Set() // `${guildID}:${messageID}:${phase}`
+const MAX_PROCESSED_MESSAGES = 5000
 
 function resetRuntimeState () {
   burstEvents.clear()
@@ -242,6 +243,17 @@ function extractEmbedTexts (embeds) {
   return parts
 }
 
+async function scanAttachmentsForTokens (message, { fetchFn = global.fetch, now = Date.now() } = {}) {
+  if (!Array.isArray(message?.attachments) || !message.attachments.length) return []
+  const inspectable = message.attachments.filter(isInspectableTextAttachment).slice(0, MAX_ATTACHMENTS_PER_MSG)
+  const bodies = await Promise.all(inspectable.map(att => fetchAttachmentText(att, fetchFn)))
+  const hits = []
+  bodies.forEach((body, i) => {
+    if (body) hits.push(...detectDiscordTokens(body, { source: 'attachment', filename: inspectable[i].filename || 'file', now }))
+  })
+  return hits
+}
+
 async function scanMessageForTokens (message, { scanAttachments = true, fetchFn = global.fetch, now = Date.now() } = {}) {
   const hits = []
   if (message?.content) {
@@ -250,50 +262,13 @@ async function scanMessageForTokens (message, { scanAttachments = true, fetchFn 
   for (const text of extractEmbedTexts(message?.embeds)) {
     hits.push(...detectDiscordTokens(text, { source: 'embed', now }))
   }
-  if (scanAttachments && Array.isArray(message?.attachments) && message.attachments.length > 0) {
-    const inspectable = message.attachments.filter(isInspectableTextAttachment).slice(0, MAX_ATTACHMENTS_PER_MSG)
-    for (const att of inspectable) {
-      const body = await fetchAttachmentText(att, fetchFn)
-      if (body) {
-        hits.push(...detectDiscordTokens(body, { source: 'attachment', filename: att.filename || 'file', now }))
-      }
-    }
+  if (scanAttachments) {
+    hits.push(...await scanAttachmentsForTokens(message, { fetchFn, now }))
   }
   return hits
 }
 
-function botHasPerm (guild, permName) {
-  const botID = global.bot?.user?.id
-  if (!guild?.id || !botID) return false
-  const botMember = guild.members?.get?.(botID)
-  if (!botMember?.permissions) return false
-  if (typeof botMember.permissions.has === 'function') {
-    return Boolean(botMember.permissions.has(permName) || botMember.permissions.has('administrator'))
-  }
-  return Boolean(botMember.permissions.json?.[permName] || botMember.permissions.json?.administrator)
-}
-
-function highestRolePosition (guild, member) {
-  if (!guild?.roles || !member || !Array.isArray(member.roles) || !member.roles.length) return -1
-  let highest = -1
-  for (const rID of member.roles) {
-    const r = guild.roles.get?.(rID)
-    if (r && typeof r.position === 'number' && r.position > highest) highest = r.position
-  }
-  return highest
-}
-
-function botOutranksMember (guild, member) {
-  const botID = global.bot?.user?.id
-  if (!guild?.id || !botID) return false
-  if (guild.ownerID && String(member?.id || member?.user?.id) === String(guild.ownerID)) return false
-  const botMember = guild.members?.get?.(botID)
-  if (!botMember) return false
-  const botPos = highestRolePosition(guild, botMember)
-  const targetPos = highestRolePosition(guild, member)
-  if (botPos < 0 && targetPos < 0) return true
-  return botPos > targetPos
-}
+const { botHasPerm, clamp, formatDurationJa } = moderation
 
 function recordBurstEvent (guildID, userID, channelID, { windowSec, threshold, now = Date.now() }) {
   const gId = String(guildID)
@@ -333,31 +308,7 @@ function resolveEffectiveAction (baseAction, burstInfo, burstAction) {
   return (ACTION_RANK.delete_timeout) > (ACTION_RANK[baseAction] ?? 0) ? 'delete_timeout' : baseAction
 }
 
-async function deleteOffendingMessage (message) {
-  try {
-    if (typeof message.delete === 'function') {
-      await message.delete('Token bombing protection: Discord authentication token detected')
-      return { deleted: true, status: 'deleted' }
-    }
-    if (typeof global.bot?.deleteMessage === 'function' && message.channel?.id && message.id) {
-      await global.bot.deleteMessage(message.channel.id, message.id, 'Token bombing protection: Discord authentication token detected')
-      return { deleted: true, status: 'deleted' }
-    }
-    if (typeof global.bot?.requestHandler?.request === 'function' && message.channel?.id && message.id) {
-      await global.bot.requestHandler.request('DELETE', `/channels/${message.channel.id}/messages/${message.id}`, true, {
-        reason: 'Token bombing protection: Discord authentication token detected'
-      })
-      return { deleted: true, status: 'deleted' }
-    }
-    return { deleted: false, status: 'no_api' }
-  } catch (err) {
-    if (err?.code === 10008 || err?.status === 404 || /unknown message/i.test(String(err?.message || ''))) {
-      return { deleted: true, status: 'already_deleted' }
-    }
-    global.logger?.warn?.(`[TOKEN-GUARD]: Failed to delete message ${message?.id}: ${err?.message}`)
-    return { deleted: false, status: 'api_error', error: String(err?.message || '') }
-  }
-}
+const DELETE_REASON = 'Token bombing protection: Discord authentication token detected'
 
 async function applyMemberAction (guild, member, userID, action, settings, auditReason) {
   if (!userID || action === 'delete_only') {
@@ -367,52 +318,15 @@ async function applyMemberAction (guild, member, userID, action, settings, audit
   if (!liveMember || liveMember.bot || liveMember.user?.bot) {
     return { applied: false, action, status: 'not_human_member' }
   }
-  const reason = String(auditReason || TOKEN_BOMB_REASON_PREFIX).slice(0, 500)
-
+  const reason = auditReason || TOKEN_BOMB_REASON_PREFIX
   if (action === 'delete_role') {
-    const roleID = settings.roleId
-    const role = roleID ? guild.roles?.get?.(roleID) : null
-    if (!roleID || !role) return { applied: false, action, status: 'role_not_found', roleID }
-    if (role.managed) return { applied: false, action, status: 'managed_role', roleID }
-    if (!botHasPerm(guild, 'manageRoles')) return { applied: false, action, status: 'missing_permission', roleID }
-    const botMember = guild.members?.get?.(global.bot?.user?.id)
-    const botPos = highestRolePosition(guild, botMember)
-    if (botPos >= 0 && typeof role.position === 'number' && botPos <= role.position) {
-      return { applied: false, action, status: 'role_hierarchy', roleID }
-    }
-    try {
-      if (typeof guild.addMemberRole === 'function') {
-        await guild.addMemberRole(userID, roleID, reason)
-      } else {
-        await global.bot.requestHandler.request('PUT', `/guilds/${guild.id}/members/${userID}/roles/${roleID}`, true, { reason })
-      }
-      return { applied: true, action, status: 'role_assigned', roleID }
-    } catch (err) {
-      return { applied: false, action, status: 'api_error', roleID, error: String(err?.message || '') }
-    }
+    const res = await moderation.addRole(guild, liveMember, userID, settings.roleId, reason)
+    return { ...res, action, status: res.status === 'applied' ? 'role_assigned' : res.status }
   }
-
   if (action === 'delete_timeout') {
-    if (!botHasPerm(guild, 'moderateMembers')) return { applied: false, action, status: 'missing_permission' }
-    if (!botOutranksMember(guild, liveMember)) return { applied: false, action, status: 'role_hierarchy' }
-    const until = new Date(Date.now() + settings.timeoutSec * 1000).toISOString()
-    try {
-      if (typeof guild.editMember === 'function') {
-        await guild.editMember(userID, { communicationDisabledUntil: until }, reason)
-      } else if (typeof global.bot?.requestHandler?.request === 'function') {
-        await global.bot.requestHandler.request('PATCH', `/guilds/${guild.id}/members/${userID}`, true, {
-          communication_disabled_until: until,
-          reason
-        })
-      } else {
-        return { applied: false, action, status: 'no_api' }
-      }
-      return { applied: true, action, status: 'timed_out', until, timeoutSec: settings.timeoutSec }
-    } catch (err) {
-      return { applied: false, action, status: 'api_error', error: String(err?.message || '') }
-    }
+    const res = await moderation.timeoutMember(guild, liveMember, userID, { timeoutSec: settings.timeoutSec, reason })
+    return { ...res, action }
   }
-
   return { applied: false, action, status: 'unknown_action' }
 }
 
@@ -439,11 +353,6 @@ async function pauseGuildInvites (guild, { durationMs = BURST_PAUSE_DURATION_MS,
   }
 }
 
-function clamp (str, max) {
-  const s = String(str ?? '')
-  return s.length <= max ? s : `${s.slice(0, max - 1)}…`
-}
-
 function actionLabelJa (action) {
   switch (action) {
     case 'delete_only': return '即時削除＋通知のみ'
@@ -459,14 +368,6 @@ function burstActionLabelJa (action) {
     case 'timeout': return 'タイムアウトへ昇格'
     default: return action
   }
-}
-
-function formatDurationJa (sec) {
-  const s = Math.max(0, Math.floor(Number(sec) || 0))
-  if (s < 60) return `${s}秒`
-  if (s < 3600) return `${Math.round(s / 60)}分`
-  if (s < 86400) return `${Math.round(s / 3600)}時間`
-  return `${Math.round(s / 86400)}日`
 }
 
 function buildTokenBombAlertEmbed ({
@@ -574,57 +475,19 @@ function buildTokenBombAlertEmbed ({
   }
 }
 
-async function persistOffenderStatus (guildID, message, reason, nowDate) {
-  const userID = message?.author?.id
-  if (!guildID || !userID || message?.author?.bot || message?.webhookID) return
-  try {
-    const existing = await altDB.getMemberProfile(guildID, userID).catch(() => null)
-    const rank = { active: 0, left: 1, restricted: 2, kicked: 3, banned: 4 }
-    if ((rank[existing?.status] ?? 0) > rank.restricted) return
-    await altDB.markMemberStatus(guildID, userID, 'restricted', {
-      reason,
-      at: nowDate,
-      profile: {
-        userID: String(userID),
-        username: message.author.username || null,
-        globalName: message.author.globalName || message.author.global_name || null,
-        nick: message.member?.nick || null,
-        accountCreatedAt: wickModeration.snowflakeToDate(userID)
-      }
-    })
-  } catch (e) {
-    global.logger?.warn?.(`[TOKEN-GUARD]: Failed to persist offender status for ${userID}: ${e.message}`)
+function markProcessed (dedupKey) {
+  processedMessages.add(dedupKey)
+  if (processedMessages.size > MAX_PROCESSED_MESSAGES) {
+    processedMessages.delete(processedMessages.values().next().value)
   }
 }
 
-async function onMessage (message, { isEdit = false, fetchFn = global.fetch, now = Date.now() } = {}) {
-  if (!isGloballyEnabled()) return { detected: false }
-  const guild = message?.channel?.guild
-  if (!guild?.id || !message?.author) return { detected: false }
-  if (global.bot?.user?.id && String(message.author.id) === String(global.bot.user.id)) {
-    return { detected: false }
-  }
-
-  const settings = await tokenBombSettings.getSettings(guild.id)
-  if (!settings.enabled) return { detected: false }
-
-  const hits = await scanMessageForTokens(message, {
-    scanAttachments: settings.scanAttachments,
-    fetchFn,
-    now
-  })
-  if (!hits.length) return { detected: false }
-
-  const dedupKey = `${guild.id}:${message.id || 'noid'}:${isEdit ? 'edit' : 'create'}`
-  if (processedMessages.has(dedupKey)) return { detected: true, duplicate: true, hits }
-  processedMessages.add(dedupKey)
-  if (processedMessages.size > 5000) {
-    const oldest = processedMessages.values().next().value
-    processedMessages.delete(oldest)
-  }
-
+// Deletes the offending message, applies the configured (non-destructive) containment, records
+// `restricted` only when a containment action was actually applied (delete_only never marks the
+// author, to avoid flagging single accidental pastes), and alerts moderators.
+async function handleDetection (guild, message, settings, hits, { isEdit, now }) {
   const userID = String(message.author.id)
-  const deleteResult = await deleteOffendingMessage(message)
+  const deleteResult = await moderation.deleteMessage(message, DELETE_REASON)
   const burstInfo = recordBurstEvent(guild.id, userID, message.channel.id, {
     windowSec: settings.burstWindowSec,
     threshold: settings.burstThreshold,
@@ -635,12 +498,14 @@ async function onMessage (message, { isEdit = false, fetchFn = global.fetch, now
   const auditReason = `${TOKEN_BOMB_REASON_PREFIX} (${hits.length} token(s)${burstInfo.active ? ` / BURST ${burstInfo.count}` : ''})`
   const actionResult = await applyMemberAction(guild, message.member, userID, effectiveAction, settings, auditReason)
 
-  let invitePauseResult = { paused: false, status: 'not_triggered' }
-  if (burstInfo.active && settings.pauseInvitesOnBurst) {
-    invitePauseResult = await pauseGuildInvites(guild, { now })
-  }
-
-  await persistOffenderStatus(guild.id, message, auditReason, new Date(now))
+  const [invitePauseResult] = await Promise.all([
+    burstInfo.active && settings.pauseInvitesOnBurst
+      ? pauseGuildInvites(guild, { now })
+      : { paused: false, status: 'not_triggered' },
+    actionResult.applied && !message.webhookID && !message.author.bot
+      ? moderation.markRestricted(guild.id, userID, auditReason, { member: message.member, user: message.author, at: new Date(now), tag: 'TOKEN-GUARD' })
+      : false
+  ])
 
   const embed = buildTokenBombAlertEmbed({
     guild,
@@ -684,6 +549,48 @@ async function onMessage (message, { isEdit = false, fetchFn = global.fetch, now
     invitePauseResult,
     alerted: Boolean(delivery?.sent)
   }
+}
+
+// `deferAttachments: true` (used by the live messageCreate/messageUpdate hooks) scans content and
+// embeds inline — so raw tokens are never cached or re-logged — while attachment downloads (up to
+// 3 x 3s) run in the background instead of delaying every message's normal processing. The
+// background result is exposed as `deferred` (a Promise) for callers/tests that want to await it.
+async function onMessage (message, { isEdit = false, fetchFn = global.fetch, now = Date.now(), deferAttachments = false } = {}) {
+  if (!isGloballyEnabled()) return { detected: false }
+  const guild = message?.channel?.guild
+  if (!guild?.id || !message?.author) return { detected: false }
+  if (global.bot?.user?.id && String(message.author.id) === String(global.bot.user.id)) {
+    return { detected: false }
+  }
+
+  const dedupKey = `${guild.id}:${message.id || 'noid'}:${isEdit ? 'edit' : 'create'}`
+  if (processedMessages.has(dedupKey)) return { detected: true, duplicate: true, hits: [] }
+
+  const settings = await tokenBombSettings.getSettings(guild.id)
+  if (!settings.enabled) return { detected: false }
+
+  const scanAttachments = settings.scanAttachments && !deferAttachments
+  const hits = await scanMessageForTokens(message, { scanAttachments, fetchFn, now })
+  if (hits.length) {
+    if (processedMessages.has(dedupKey)) return { detected: true, duplicate: true, hits }
+    markProcessed(dedupKey)
+    return handleDetection(guild, message, settings, hits, { isEdit, now })
+  }
+
+  if (deferAttachments && settings.scanAttachments && message.attachments?.some?.(isInspectableTextAttachment)) {
+    const deferred = scanAttachmentsForTokens(message, { fetchFn, now })
+      .then(attHits => {
+        if (!attHits.length || processedMessages.has(dedupKey)) return { detected: false }
+        markProcessed(dedupKey)
+        return handleDetection(guild, message, settings, attHits, { isEdit, now: Date.now() })
+      })
+      .catch(e => {
+        global.logger?.warn?.(`[TOKEN-GUARD]: Deferred attachment scan failed for ${message.id}: ${e.message}`)
+        return { detected: false }
+      })
+    return { detected: false, deferred }
+  }
+  return { detected: false }
 }
 
 // Provisions or updates a Discord native AutoMod rule (`RoboPolice: Token Bombing Shield`)
@@ -810,6 +717,7 @@ module.exports = {
   detectDiscordTokens,
   redactDiscordTokens,
   isInspectableTextAttachment,
+  scanAttachmentsForTokens,
   scanMessageForTokens,
   recordBurstEvent,
   getRecentBurstSummary,

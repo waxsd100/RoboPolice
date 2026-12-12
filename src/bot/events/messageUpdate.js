@@ -30,7 +30,7 @@ module.exports = {
   handle: async (newMessage, oldMessage) => {
     if (!newMessage?.channel?.guild || !newMessage.author) return
     if (newMessage.author.id === global.bot.user.id) return
-    const tokenHit = await tokenBombGuard.onMessage(newMessage, { isEdit: true }).catch(e => {
+    const tokenHit = await tokenBombGuard.onMessage(newMessage, { isEdit: true, deferAttachments: true }).catch(e => {
       global.logger?.warn?.(`[TOKEN-GUARD]: ${e.message}`)
       return null
     })
