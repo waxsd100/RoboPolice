@@ -34,16 +34,14 @@ function perms (list) {
 }
 
 function makeEnv ({
-  botPerms = ['manageMessages', 'moderateMembers', 'manageRoles', 'kickMembers', 'banMembers', 'manageGuild', 'sendMessages', 'embedLinks', 'viewChannel'],
+  botPerms = ['manageMessages', 'moderateMembers', 'manageRoles', 'manageGuild', 'sendMessages', 'embedLinks', 'viewChannel'],
   botRolePos = 20,
   extraMembers = []
 } = {}) {
   const restCalls = []
   const sentAlerts = []
-  const dms = []
   const assignedRoles = []
   const editedMembers = []
-  const kicked = []
 
   const roles = new Map()
   roles.set('bot-role', { id: 'bot-role', name: 'RoboPolice', position: botRolePos, managed: false })
@@ -79,9 +77,6 @@ function makeEnv ({
     },
     editMember: async (userID, body, reason) => {
       editedMembers.push({ userID, body, reason })
-    },
-    kickMember: async (userID, reason) => {
-      kicked.push({ userID, reason })
     }
   }
 
@@ -89,12 +84,6 @@ function makeEnv ({
     user: { id: BOT_ID, username: 'RoboPolice', avatarURL: 'https://cdn.example/bot.png', dynamicAvatarURL: () => 'https://cdn.example/bot.png' },
     guilds: new Map([[GUILD_ID, guild]]),
     guildSettingsCache: {},
-    getDMChannel: async userID => ({
-      createMessage: async payload => {
-        dms.push({ userID, payload })
-        return { id: `dm-${dms.length}` }
-      }
-    }),
     createMessage: async (channelID, payload) => {
       const ch = channels.get(channelID)
       if (ch) return ch.createMessage(payload)
@@ -129,7 +118,7 @@ function makeEnv ({
     }
   }
 
-  return { guild, restCalls, sentAlerts, dms, assignedRoles, editedMembers, kicked, automodRules }
+  return { guild, restCalls, sentAlerts, assignedRoles, editedMembers, automodRules }
 }
 
 function makeMessage (guild, {
@@ -185,7 +174,7 @@ describe('tokenBombGuard', () => {
     delete process.env.TOKEN_BOMB_GUARD_DEFAULT
   })
 
-  test('detects standard, modern, MFA, and obfuscated Discord tokens with zero false positives on JWTs or hashes', () => {
+  test('detects standard, modern, MFA, and obfuscated Discord tokens with zero false positives and rejects kick/ban actions', () => {
     const std = makeSyntheticToken('995155772361146438', { longHmac: true })
     const legacy = makeSyntheticToken('123456789012345678', { longHmac: false })
     const mfa = makeSyntheticMfaToken()
@@ -219,6 +208,12 @@ describe('tokenBombGuard', () => {
     assert.deepEqual(tokenBombGuard.detectDiscordTokens('https://example.com/some.long.path/test'), [])
     assert.deepEqual(tokenBombGuard.detectDiscordTokens(`${Buffer.from('995155772361146438').toString('base64').replace(/=+$/, '')}.aaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaa`), [], 'low entropy dummy must not match')
 
+    // Kick and ban actions are strictly disallowed
+    assert.ok(tokenBombSettings.validateSettingsInput({ action: 'delete_ban' }).error)
+    assert.ok(tokenBombSettings.validateSettingsInput({ action: 'delete_kick' }).error)
+    assert.ok(tokenBombSettings.validateSettingsInput({ burstAction: 'ban' }).error)
+    assert.ok(tokenBombSettings.validateSettingsInput({ burstAction: 'kick' }).error)
+
     // Redaction safety
     const redacted = tokenBombGuard.redactDiscordTokens(`token=${std} and mfa=${mfa}`)
     assert.ok(!redacted.includes(std))
@@ -227,8 +222,8 @@ describe('tokenBombGuard', () => {
     assert.ok(!redact(mfa).includes(mfa))
   })
 
-  test('deletes token message, times out sender, sends safety DM and fully redacted mod alert without leaking raw token', async () => {
-    const { guild, sentAlerts, dms, editedMembers } = makeEnv()
+  test('deletes token message, times out sender, and posts fully redacted mod alert without sending DM or leaking raw token', async () => {
+    const { guild, sentAlerts, editedMembers } = makeEnv()
     const tok = makeSyntheticToken()
     const { msg, isDeleted } = makeMessage(guild, { content: `leak: ${tok}` })
 
@@ -237,7 +232,6 @@ describe('tokenBombGuard', () => {
     assert.equal(isDeleted(), true)
     assert.equal(res.actionResult.status, 'timed_out')
     assert.equal(editedMembers.length, 1)
-    assert.equal(dms.length, 1)
     assert.equal(sentAlerts.length, 1)
 
     const alertJson = JSON.stringify(sentAlerts[0])
@@ -287,12 +281,12 @@ describe('tokenBombGuard', () => {
     assert.equal(sentAlerts.length, 2)
   })
 
-  test('escalates punishment on burst raid and pauses guild invites via Discord Incident Actions', async () => {
+  test('escalates delete_only to timeout on burst raid and pauses guild invites via Discord Incident Actions', async () => {
     await tokenBombSettings.upsertSettings(GUILD_ID, {
-      action: 'delete_timeout',
+      action: 'delete_only',
       burstThreshold: 3,
       burstWindowSec: 60,
-      burstAction: 'ban',
+      burstAction: 'timeout',
       pauseInvitesOnBurst: true
     })
     const { guild, restCalls, editedMembers, sentAlerts } = makeEnv()
@@ -311,36 +305,35 @@ describe('tokenBombGuard', () => {
       assert.equal(isDeleted(), true)
       if (i < 3) {
         assert.equal(res.burstInfo.active, false)
-        assert.equal(res.actionResult.status, 'timed_out')
+        assert.equal(res.actionResult.status, 'delete_only')
       } else {
         assert.equal(res.burstInfo.active, true)
         assert.equal(res.burstInfo.uniqueUsers, 3)
-        assert.equal(res.actionResult.status, 'banned', 'escalated from timeout to ban on 3rd hit')
+        assert.equal(res.actionResult.status, 'timed_out', 'escalated from delete_only to timeout on 3rd hit')
         assert.equal(res.invitePauseResult.paused, true)
       }
     }
 
-    assert.equal(editedMembers.length, 2)
-    assert.ok(restCalls.some(c => c.method === 'PUT' && c.url === `/guilds/${GUILD_ID}/bans/500000000000000023`))
+    assert.equal(editedMembers.length, 1)
     assert.ok(restCalls.some(c => c.method === 'PUT' && c.url === `/guilds/${GUILD_ID}/incident-actions` && c.body.invites_disabled_until))
     assert.match(sentAlerts[2].embeds[0].title, /トークン爆撃レイド検知/)
   })
 
-  test('deletes leaked token from moderator but exempts moderator from punishment', async () => {
-    const { guild, editedMembers, sentAlerts } = makeEnv()
-    const tok = makeSyntheticToken()
-    const { msg, isDeleted } = makeMessage(guild, {
-      userID: '500000000000000099',
-      username: 'mod_accidental',
-      content: tok,
-      memberPerms: ['banMembers']
+  test('supports delete_role action to assign configured punishment role', async () => {
+    await tokenBombSettings.upsertSettings(GUILD_ID, {
+      action: 'delete_role',
+      roleId: ROLE_ID
     })
+    const { guild, assignedRoles, sentAlerts } = makeEnv()
+    const tok = makeSyntheticToken()
+    const { msg, isDeleted } = makeMessage(guild, { content: tok })
 
     const res = await tokenBombGuard.onMessage(msg)
     assert.equal(res.detected, true)
-    assert.equal(isDeleted(), true, 'still deletes leaked token to save server')
-    assert.equal(res.exempt, true)
-    assert.equal(editedMembers.length, 0, 'moderator is not punished')
+    assert.equal(isDeleted(), true)
+    assert.equal(res.actionResult.status, 'role_assigned')
+    assert.equal(assignedRoles.length, 1)
+    assert.equal(assignedRoles[0].roleID, ROLE_ID)
     assert.equal(sentAlerts.length, 1)
   })
 
@@ -366,7 +359,7 @@ describe('tokenBombGuard', () => {
     assert.match(st.embeds[0].title, /トークン爆撃荒らし対策/)
     assert.match(st.embeds[0].description, /有効/)
 
-    // 2. Config updates action to delete_role + burst_action ban
+    // 2. Config updates action to delete_role + burst_action timeout
     const cfg = await invoke([{
       name: 'tokenguard',
       type: 2,
@@ -377,13 +370,13 @@ describe('tokenBombGuard', () => {
           { name: 'action', value: 'delete_role' },
           { name: 'role', value: ROLE_ID },
           { name: 'burst_threshold', value: 4 },
-          { name: 'burst_action', value: 'ban' }
+          { name: 'burst_action', value: 'timeout' }
         ]
       }]
     }])
     assert.match(cfg.embeds[0].title, /保存しました/)
     assert.match(cfg.embeds[0].description, new RegExp(ROLE_ID))
-    assert.match(cfg.embeds[0].description, /BANへ昇格/)
+    assert.match(cfg.embeds[0].description, /タイムアウトへ昇格/)
 
     // 3. Provision Discord native AutoMod rule (create -> update -> remove)
     const amCreate = await invoke([{ name: 'tokenguard', type: 2, options: [{ name: 'automod', type: 1, options: [] }] }])

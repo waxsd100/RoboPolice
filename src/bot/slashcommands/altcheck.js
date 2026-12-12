@@ -722,17 +722,15 @@ function buildTokenGuardStatusEmbed (guild, cfg, lang) {
         `Burst/Raid escalation: **>= ${cfg.burstThreshold} hit(s) / ${cfg.burstWindowSec}s** → **\`${cfg.burstAction}\`**`,
         `Auto-pause invites & DMs on burst: ${cfg.pauseInvitesOnBurst ? '✅ Enabled (1h via Discord Incident Actions)' : '⬜ Disabled'}`,
         `Inspect text attachments: ${cfg.scanAttachments ? '✅ Enabled (<= 256 KB Discord CDN files)' : '⬜ Disabled'}`,
-        `Safety DM on single leak: ${cfg.notifyUserDm ? '✅ Enabled' : '⬜ Disabled'} / Exempt mods from punishment: ${cfg.exemptModerators ? '✅ Yes' : '⬜ No'}`,
         `Discord Native AutoMod rule: ${cfg.automodRuleId ? `✅ Synced (\`${cfg.automodRuleId}\`)` : '⚠️ Not synced yet — run `/altcheck tokenguard automod` for pre-send blocking'}`,
         `Recent detections (${cfg.burstWindowSec}s): **${burst.count}** (${burst.uniqueUsers} user(s))`
       ]
     : [
         `リアルタイム監視: ${cfg.enabled ? '✅ **有効**' : '⬜ **無効**'}`,
-        `検知時アクション: **${tokenBombGuard.actionLabelJa(cfg.action)}**${rolePart}（タイムアウト: ${tokenBombGuard.formatDurationJa(cfg.timeoutSec)}）`,
+        `検知時アクション: **${tokenBombGuard.actionLabelJa(cfg.action)}**${rolePart}（タイムアウト: ${tokenBombGuard.formatDurationJa(cfg.timeoutSec)}／自動BAN・Kickなし）`,
         `バースト（レイド）判定: **${cfg.burstWindowSec}秒以内に ${cfg.burstThreshold}件以上** → **${tokenBombGuard.burstActionLabelJa(cfg.burstAction)}**`,
         `バースト時の招待・DM自動停止: ${cfg.pauseInvitesOnBurst ? '✅ 有効（Discord Incident Actions で1時間一時停止）' : '⬜ 無効'}`,
         `添付テキストファイル検査: ${cfg.scanAttachments ? '✅ 有効（256KB以下のテキスト系添付）' : '⬜ 無効'}`,
-        `誤貼付ユーザーへの注意DM: ${cfg.notifyUserDm ? '✅ 有効' : '⬜ 無効'} ／ モデレーター処罰免除: ${cfg.exemptModerators ? '✅ 有効（メッセージ自体は削除）' : '⬜ 無効'}`,
         `Discord 公式 AutoMod 連携: ${cfg.automodRuleId ? `✅ 同期済み（ID: \`${cfg.automodRuleId}\`）` : '⚠️ 未設定 — `/altcheck tokenguard automod` で送信前ブロックを追加できます'}`,
         `直近 ${cfg.burstWindowSec}秒の検知数: **${burst.count}件**（${burst.uniqueUsers}アカウント）`
       ]

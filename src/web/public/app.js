@@ -1591,14 +1591,11 @@
           action: 'delete_timeout',
           roleId: '',
           timeoutSec: 86400,
-          banDeleteSec: 3600,
           burstThreshold: 3,
           burstWindowSec: 60,
           burstAction: 'timeout',
           pauseInvitesOnBurst: true,
           scanAttachments: true,
-          notifyUserDm: true,
-          exemptModerators: true,
           automodRuleId: null
         }
         return `
@@ -1611,7 +1608,7 @@
           </div>
         </div>
         <div class="panel-body">
-          <p class="small muted" style="margin-top:0;margin-bottom:12px">Discord 認証トークンの大量投下によるサーバー凍結荒らしを即時削除・処罰・バースト時の招待自動停止で防御します（生トークンはログ・DB へ一切保存しません）。</p>
+          <p class="small muted" style="margin-top:0;margin-bottom:12px">Discord 認証トークンの大量投下によるサーバー凍結荒らしを即時削除・タイムアウト／処罰ロール・バースト時の招待自動停止で防御します（誤検知対策のため自動BAN・Kickなし／生トークンはログ・DB へ一切保存しません）。</p>
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:12px">
             <label class="field-group">
               <span class="field-label">検知時アクション</span>
@@ -1619,8 +1616,6 @@
                 <option value="delete_only"${tb.action === 'delete_only' ? ' selected' : ''}>即時削除＋通知のみ (delete_only)</option>
                 <option value="delete_timeout"${tb.action === 'delete_timeout' ? ' selected' : ''}>即時削除＋タイムアウト (delete_timeout)</option>
                 <option value="delete_role"${tb.action === 'delete_role' ? ' selected' : ''}>即時削除＋処罰ロール付与 (delete_role)</option>
-                <option value="delete_kick"${tb.action === 'delete_kick' ? ' selected' : ''}>即時削除＋キック (delete_kick)</option>
-                <option value="delete_ban"${tb.action === 'delete_ban' ? ' selected' : ''}>即時削除＋BAN (delete_ban)</option>
               </select>
             </label>
             <label class="field-group">
@@ -1632,10 +1627,6 @@
               <input id="tb-timeout-sec" class="text-input mono" type="number" min="60" max="2419200" value="${escapeHtml(tb.timeoutSec)}">
             </label>
             <label class="field-group">
-              <span class="field-label">BAN時メッセージ削除秒数（0〜604800）</span>
-              <input id="tb-ban-delete-sec" class="text-input mono" type="number" min="0" max="604800" value="${escapeHtml(tb.banDeleteSec)}">
-            </label>
-            <label class="field-group">
               <span class="field-label">バースト判定件数（2〜50）</span>
               <input id="tb-burst-threshold" class="text-input mono" type="number" min="2" max="50" value="${escapeHtml(tb.burstThreshold)}">
             </label>
@@ -1644,12 +1635,10 @@
               <input id="tb-burst-window" class="text-input mono" type="number" min="10" max="3600" value="${escapeHtml(tb.burstWindowSec)}">
             </label>
             <label class="field-group">
-              <span class="field-label">バースト時の処罰昇格</span>
+              <span class="field-label">バースト時の処置昇格</span>
               <select id="tb-burst-action" class="select-input">
                 <option value="none"${tb.burstAction === 'none' ? ' selected' : ''}>昇格なし (none)</option>
                 <option value="timeout"${tb.burstAction === 'timeout' ? ' selected' : ''}>タイムアウトへ昇格 (timeout)</option>
-                <option value="kick"${tb.burstAction === 'kick' ? ' selected' : ''}>キックへ昇格 (kick)</option>
-                <option value="ban"${tb.burstAction === 'ban' ? ' selected' : ''}>BANへ昇格 (ban)</option>
               </select>
             </label>
           </div>
@@ -1657,8 +1646,6 @@
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="tb-enabled" type="checkbox"${tb.enabled ? ' checked' : ''}> <span>リアルタイム監視を有効化</span></label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="tb-pause-invites" type="checkbox"${tb.pauseInvitesOnBurst ? ' checked' : ''}> <span>バースト時に招待・DMを1時間自動停止</span></label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="tb-scan-attachments" type="checkbox"${tb.scanAttachments ? ' checked' : ''}> <span>テキスト添付ファイルも検査</span></label>
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="tb-notify-dm" type="checkbox"${tb.notifyUserDm ? ' checked' : ''}> <span>単発漏洩時に本人へ注意DM</span></label>
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="tb-exempt-mods" type="checkbox"${tb.exemptModerators ? ' checked' : ''}> <span>モデレーターの処罰免除（削除は実行）</span></label>
           </div>
         </div>
       </section>`
@@ -1880,14 +1867,11 @@
         action,
         roleId: action === 'delete_role' ? $('tb-role-id').value.trim() : ($('tb-role-id').value.trim() || null),
         timeoutSec: Number($('tb-timeout-sec').value || 86400),
-        banDeleteSec: Number($('tb-ban-delete-sec').value || 0),
         burstThreshold: Number($('tb-burst-threshold').value || 3),
         burstWindowSec: Number($('tb-burst-window').value || 60),
         burstAction: $('tb-burst-action').value,
         pauseInvitesOnBurst: $('tb-pause-invites').checked,
-        scanAttachments: $('tb-scan-attachments').checked,
-        notifyUserDm: $('tb-notify-dm').checked,
-        exemptModerators: $('tb-exempt-mods').checked
+        scanAttachments: $('tb-scan-attachments').checked
       }
       try {
         await api(`/api/guilds/${encodeURIComponent(targetGuild)}/token-bomb-settings`, { method: 'PATCH', body })

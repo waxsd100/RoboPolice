@@ -374,10 +374,10 @@ describe('webDashboard HTTP server & API', () => {
     const patchTbRes = await rawRequest(baseUrl, '/api/guilds/100/token-bomb-settings', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: true, action: 'delete_ban', burstAction: 'ban' })
+      body: JSON.stringify({ enabled: true, action: 'delete_role', roleId: '888888888888888888', burstAction: 'timeout' })
     })
     assert.equal(patchTbRes.status, 200)
-    assert.equal(patchTbRes.json.settings.action, 'delete_ban')
+    assert.equal(patchTbRes.json.settings.action, 'delete_role')
 
     const badTbRes = await rawRequest(baseUrl, '/api/guilds/100/token-bomb-settings', {
       method: 'PATCH',

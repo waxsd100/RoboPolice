@@ -217,12 +217,12 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
       action: 'delete_role',
       roleId: '888888888888888888',
       burstThreshold: 4,
-      burstAction: 'ban',
+      burstAction: 'timeout',
       pauseInvitesOnBurst: true
     })
     assert.equal(updatedTb.settings.action, 'delete_role')
     assert.equal(updatedTb.settings.roleId, '888888888888888888')
     assert.equal(updatedTb.settings.burstThreshold, 4)
-    assert.equal(updatedTb.data.tokenBombSettings.burstAction, 'ban')
+    assert.equal(updatedTb.data.tokenBombSettings.burstAction, 'timeout')
   })
 })

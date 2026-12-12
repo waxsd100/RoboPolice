@@ -1,17 +1,16 @@
 // Postgres storage for per-guild Token Bombing Raid defense settings
 // (migrations/074_token_bomb_guard.sql). Provides validated per-guild configuration,
-// sensible defaults (zero hardcoded IDs), and a 60s TTL cache invalidated across
-// workers via guildSettingsUpdated IPC.
+// safe non-destructive defaults (no automatic kick/ban), and a 60s TTL cache
+// invalidated across workers via guildSettingsUpdated IPC.
 const pool = require('../../clients/postgres')
 
-const ACTIONS = Object.freeze(['delete_only', 'delete_timeout', 'delete_role', 'delete_kick', 'delete_ban'])
-const BURST_ACTIONS = Object.freeze(['none', 'timeout', 'kick', 'ban'])
+const ACTIONS = Object.freeze(['delete_only', 'delete_timeout', 'delete_role'])
+const BURST_ACTIONS = Object.freeze(['none', 'timeout'])
 const SNOWFLAKE_RE = /^\d{15,22}$/
 const CACHE_TTL_MS = 60 * 1000
 
 const LIMITS = Object.freeze({
   timeoutSec: { min: 60, max: 2419200 },
-  banDeleteSec: { min: 0, max: 604800 },
   burstThreshold: { min: 2, max: 50 },
   burstWindowSec: { min: 10, max: 3600 }
 })
@@ -25,14 +24,11 @@ function defaultSettings (guildID = null) {
     action: 'delete_timeout',
     roleId: null,
     timeoutSec: 86400,
-    banDeleteSec: 3600,
     burstThreshold: 3,
     burstWindowSec: 60,
     burstAction: 'timeout',
     pauseInvitesOnBurst: true,
     scanAttachments: true,
-    notifyUserDm: true,
-    exemptModerators: true,
     automodRuleId: null,
     updatedBy: null,
     updatedAt: null,
@@ -104,9 +100,6 @@ function validateSettingsInput (input = {}, { existing = null } = {}) {
   const timeoutRes = parseBoundedInt(input.timeoutSec ?? input.timeout_sec, base.timeoutSec, LIMITS.timeoutSec, 'timeoutSec')
   if (timeoutRes.error) return { error: timeoutRes.error }
 
-  const banDelRes = parseBoundedInt(input.banDeleteSec ?? input.ban_delete_sec, base.banDeleteSec, LIMITS.banDeleteSec, 'banDeleteSec')
-  if (banDelRes.error) return { error: banDelRes.error }
-
   const threshRes = parseBoundedInt(input.burstThreshold ?? input.burst_threshold, base.burstThreshold, LIMITS.burstThreshold, 'burstThreshold')
   if (threshRes.error) return { error: threshRes.error }
 
@@ -124,12 +117,6 @@ function validateSettingsInput (input = {}, { existing = null } = {}) {
 
   const attachRes = parseBool(input.scanAttachments ?? input.scan_attachments, base.scanAttachments, 'scanAttachments')
   if (attachRes.error) return { error: attachRes.error }
-
-  const dmRes = parseBool(input.notifyUserDm ?? input.notify_user_dm, base.notifyUserDm, 'notifyUserDm')
-  if (dmRes.error) return { error: dmRes.error }
-
-  const exemptRes = parseBool(input.exemptModerators ?? input.exempt_moderators, base.exemptModerators, 'exemptModerators')
-  if (exemptRes.error) return { error: exemptRes.error }
 
   const hasAutomod = 'automodRuleId' in input || 'automod_rule_id' in input
   const rawAutomod = hasAutomod ? (input.automodRuleId ?? input.automod_rule_id) : base.automodRuleId
@@ -149,14 +136,11 @@ function validateSettingsInput (input = {}, { existing = null } = {}) {
       action,
       roleId,
       timeoutSec: timeoutRes.value,
-      banDeleteSec: banDelRes.value,
       burstThreshold: threshRes.value,
       burstWindowSec: winRes.value,
       burstAction,
       pauseInvitesOnBurst: pauseRes.value,
       scanAttachments: attachRes.value,
-      notifyUserDm: dmRes.value,
-      exemptModerators: exemptRes.value,
       automodRuleId,
       updatedBy
     }
@@ -171,14 +155,11 @@ function rowToSettings (r) {
     action: r.action,
     roleId: r.role_id || null,
     timeoutSec: Number(r.timeout_sec),
-    banDeleteSec: Number(r.ban_delete_sec),
     burstThreshold: Number(r.burst_threshold),
     burstWindowSec: Number(r.burst_window_sec),
     burstAction: r.burst_action,
     pauseInvitesOnBurst: Boolean(r.pause_invites_on_burst),
     scanAttachments: Boolean(r.scan_attachments),
-    notifyUserDm: Boolean(r.notify_user_dm),
-    exemptModerators: Boolean(r.exempt_moderators),
     automodRuleId: r.automod_rule_id || null,
     updatedBy: r.updated_by || null,
     updatedAt: r.updated_at ? new Date(r.updated_at) : null,
@@ -192,10 +173,9 @@ async function getSettings (guildID) {
   const cached = cache.get(gId)
   if (cached && cached.expiresAt > Date.now()) return { ...cached.value }
   const { rows } = await pool.query(
-    `SELECT guild_id, enabled, action, role_id, timeout_sec, ban_delete_sec,
+    `SELECT guild_id, enabled, action, role_id, timeout_sec,
             burst_threshold, burst_window_sec, burst_action, pause_invites_on_burst,
-            scan_attachments, notify_user_dm, exempt_moderators, automod_rule_id,
-            updated_by, updated_at
+            scan_attachments, automod_rule_id, updated_by, updated_at
      FROM guild_token_bomb_settings
      WHERE guild_id = $1`,
     [gId]
@@ -215,36 +195,30 @@ async function upsertSettings (guildID, patch = {}) {
   await ensureGuild(gId)
   const { rows } = await pool.query(
     `INSERT INTO guild_token_bomb_settings
-       (guild_id, enabled, action, role_id, timeout_sec, ban_delete_sec,
+       (guild_id, enabled, action, role_id, timeout_sec,
         burst_threshold, burst_window_sec, burst_action, pause_invites_on_burst,
-        scan_attachments, notify_user_dm, exempt_moderators, automod_rule_id,
-        updated_by, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, now())
+        scan_attachments, automod_rule_id, updated_by, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
      ON CONFLICT (guild_id) DO UPDATE SET
        enabled = EXCLUDED.enabled,
        action = EXCLUDED.action,
        role_id = EXCLUDED.role_id,
        timeout_sec = EXCLUDED.timeout_sec,
-       ban_delete_sec = EXCLUDED.ban_delete_sec,
        burst_threshold = EXCLUDED.burst_threshold,
        burst_window_sec = EXCLUDED.burst_window_sec,
        burst_action = EXCLUDED.burst_action,
        pause_invites_on_burst = EXCLUDED.pause_invites_on_burst,
        scan_attachments = EXCLUDED.scan_attachments,
-       notify_user_dm = EXCLUDED.notify_user_dm,
-       exempt_moderators = EXCLUDED.exempt_moderators,
        automod_rule_id = EXCLUDED.automod_rule_id,
        updated_by = COALESCE(EXCLUDED.updated_by, guild_token_bomb_settings.updated_by),
        updated_at = now()
-     RETURNING guild_id, enabled, action, role_id, timeout_sec, ban_delete_sec,
+     RETURNING guild_id, enabled, action, role_id, timeout_sec,
                burst_threshold, burst_window_sec, burst_action, pause_invites_on_burst,
-               scan_attachments, notify_user_dm, exempt_moderators, automod_rule_id,
-               updated_by, updated_at`,
+               scan_attachments, automod_rule_id, updated_by, updated_at`,
     [
-      gId, v.enabled, v.action, v.roleId, v.timeoutSec, v.banDeleteSec,
+      gId, v.enabled, v.action, v.roleId, v.timeoutSec,
       v.burstThreshold, v.burstWindowSec, v.burstAction, v.pauseInvitesOnBurst,
-      v.scanAttachments, v.notifyUserDm, v.exemptModerators, v.automodRuleId,
-      v.updatedBy
+      v.scanAttachments, v.automodRuleId, v.updatedBy
     ]
   )
   const saved = rowToSettings(rows[0])

@@ -254,7 +254,7 @@ BAN・キック・違反者ロール付与の回避を目的とした再参加�
   - **第1層（送信前ブロック・Discord 公式 AutoMod 連携）**: `/altcheck tokenguard automod` 1コマンドで、Rust 正規表現互換の最新トークン検出ルール（`RoboPolice: Token Bombing Shield`）を Discord 公式 AutoMod へ自動作成・更新・削除できます。
   - **第2層（AutoMod の死角を塞ぐリアルタイム検知）**: `messageCreate` / `messageUpdate` で本文・Embed・256KB以下のテキスト系添付ファイル（Discord CDN のみ・SSRF 対策済）・ゼロ幅文字／スポイラー難読化を監視します。先頭 Base64 部の Discord Snowflake デコード検証＋エントロピー検証により JWT や通常テキストでの誤検知を排除します。
   - **生トークン完全遮断**: 検知したメッセージは即座に削除し、PostgreSQL のメッセージログ・スナップショット・監査ログ（`messageDelete` / `messageUpdate`）・モデレーター通知のいずれにも生トークンを残さず完全マスクします。
-  - **バースト（レイド）エスカレーション＆招待自動停止**: サーバー別に検知時アクション（即時削除＋タイムアウト／処罰ロール／キック／BAN／通知のみ）および短時間多発時のバースト昇格処罰・**Discord 公式 Incident Actions（`PUT /guilds/:id/incident-actions`）による招待リンク＆DMの1時間自動一時停止**を `/altcheck tokenguard config` または Web 運用コンソールから設定できます。
+  - **バースト（レイド）エスカレーション＆招待自動停止**: 誤検知による誤BAN・誤Kickを避けるため自動 BAN／Kick は行わず、サーバー別に検知時アクション（即時削除＋タイムアウト／処罰ロール付与／通知のみ）および短時間多発時のタイムアウト昇格・**Discord 公式 Incident Actions（`PUT /guilds/:id/incident-actions`）による招待リンク＆DMの1時間自動一時停止**を `/altcheck tokenguard config` または Web 運用コンソールから設定できます。
 
 ## 動作要件
 

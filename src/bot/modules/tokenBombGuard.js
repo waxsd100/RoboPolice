@@ -2,7 +2,7 @@
 //   - "Token Bombing" (サーバー凍結荒らし / トークン爆撃) floods a Discord server with
 //     Discord authentication tokens and reports the server to Discord Trust & Safety to get
 //     the guild and its owner suspended.
-//   - Defense in depth:
+//   - Defense in depth (non-destructive: no automatic kick/ban to avoid false-positive damage):
 //       Layer 1 — Discord native AutoMod provisioning (`syncAutoModRule`): blocks tokens
 //                 BEFORE the message is ever posted on Discord using Rust-compatible regex.
 //       Layer 2 — Real-time message / edit / embed / text-attachment inspection covering
@@ -10,17 +10,16 @@
 //                 external apps / webhooks, edits, or servers without AutoMod).
 //       Layer 3 — Strict structural validation (Base64-decoded Discord Snowflake check +
 //                 HMAC entropy check) to eliminate false positives on JWTs, hashes, or URLs.
-//       Layer 4 — Instant message deletion, configurable per-guild action (delete_only,
-//                 delete_timeout, delete_role, delete_kick, delete_ban), coordinated
-//                 burst/raid escalation + Discord Incident Actions invite/DM pause, and
-//                 100% token-redacted moderator alerts with Wick Bot V5 slash commands.
+//       Layer 4 — Instant message deletion, safe reversible per-guild containment
+//                 (`delete_only`, `delete_timeout`, or `delete_role`), coordinated burst/raid
+//                 escalation + Discord Incident Actions invite/DM pause, and 100% token-redacted
+//                 moderator alerts with copy-pasteable Wick Bot V5 slash commands.
 
 const altDB = require('../../db/interfaces/postgres/altDetection')
 const tokenBombSettings = require('../../db/interfaces/postgres/tokenBombSettings')
 const altDetector = require('./altDetector')
 const wickModeration = require('./wickModeration')
 const { EMBED_COLORS } = require('../utils/constants')
-const { isCreator } = require('../utils/creatorIds')
 const { formatJstDate } = require('../utils/youtube')
 const zenoh = require('../../miscellaneous/zenoh')
 
@@ -66,18 +65,15 @@ const TEXT_ATTACHMENT_EXT_RE = /\.(?:txt|log|json|csv|md|js|ts|py|env|yml|yaml|x
 
 const BURST_PAUSE_COOLDOWN_MS = 15 * 60 * 1000
 const BURST_PAUSE_DURATION_MS = 60 * 60 * 1000
-const USER_DM_COOLDOWN_MS = 10 * 60 * 1000
 const MAX_BURST_HISTORY = 200
 
 const burstEvents = new Map() // guildID -> [{ ts, userID, channelID }]
 const pauseCooldowns = new Map() // guildID -> expiresAt
-const dmCooldowns = new Map() // `${guildID}:${userID}` -> expiresAt
 const processedMessages = new Set() // `${guildID}:${messageID}:${phase}`
 
 function resetRuntimeState () {
   burstEvents.clear()
   pauseCooldowns.clear()
-  dmCooldowns.clear()
   processedMessages.clear()
 }
 
@@ -266,18 +262,6 @@ async function scanMessageForTokens (message, { scanAttachments = true, fetchFn 
   return hits
 }
 
-function isExemptFromPunishment (guild, member, userID, settings) {
-  if (!settings?.exemptModerators) return false
-  if (!guild?.id || !userID) return true
-  const id = String(userID)
-  if (global.bot?.user?.id && id === String(global.bot.user.id)) return true
-  if (guild.ownerID && id === String(guild.ownerID)) return true
-  if (isCreator(id)) return true
-  const resolved = guild.members?.get?.(id) || member
-  if (resolved && wickModeration.isModerator(resolved, guild)) return true
-  return false
-}
-
 function botHasPerm (guild, permName) {
   const botID = global.bot?.user?.id
   if (!guild?.id || !botID) return false
@@ -341,20 +325,12 @@ function getRecentBurstSummary (guildID, windowSec = 60, now = Date.now()) {
 const ACTION_RANK = Object.freeze({
   delete_only: 0,
   delete_role: 1,
-  delete_timeout: 2,
-  delete_kick: 3,
-  delete_ban: 4
+  delete_timeout: 2
 })
 
 function resolveEffectiveAction (baseAction, burstInfo, burstAction) {
-  if (!burstInfo?.active || !burstAction || burstAction === 'none') return baseAction
-  const mappedBurst = {
-    timeout: 'delete_timeout',
-    kick: 'delete_kick',
-    ban: 'delete_ban'
-  }[burstAction]
-  if (!mappedBurst) return baseAction
-  return (ACTION_RANK[mappedBurst] ?? 0) > (ACTION_RANK[baseAction] ?? 0) ? mappedBurst : baseAction
+  if (!burstInfo?.active || burstAction !== 'timeout') return baseAction
+  return (ACTION_RANK.delete_timeout) > (ACTION_RANK[baseAction] ?? 0) ? 'delete_timeout' : baseAction
 }
 
 async function deleteOffendingMessage (message) {
@@ -437,44 +413,6 @@ async function applyMemberAction (guild, member, userID, action, settings, audit
     }
   }
 
-  if (action === 'delete_kick') {
-    if (!botHasPerm(guild, 'kickMembers')) return { applied: false, action, status: 'missing_permission' }
-    if (!botOutranksMember(guild, liveMember)) return { applied: false, action, status: 'role_hierarchy' }
-    try {
-      if (typeof guild.kickMember === 'function') {
-        await guild.kickMember(userID, reason)
-      } else if (typeof global.bot?.requestHandler?.request === 'function') {
-        await global.bot.requestHandler.request('DELETE', `/guilds/${guild.id}/members/${userID}`, true, { reason })
-      } else {
-        return { applied: false, action, status: 'no_api' }
-      }
-      return { applied: true, action, status: 'kicked' }
-    } catch (err) {
-      return { applied: false, action, status: 'api_error', error: String(err?.message || '') }
-    }
-  }
-
-  if (action === 'delete_ban') {
-    if (!botHasPerm(guild, 'banMembers')) return { applied: false, action, status: 'missing_permission' }
-    if (!botOutranksMember(guild, liveMember)) return { applied: false, action, status: 'role_hierarchy' }
-    const delSec = Math.max(0, Math.min(604800, Number(settings.banDeleteSec) || 0))
-    try {
-      if (typeof global.bot?.requestHandler?.request === 'function') {
-        await global.bot.requestHandler.request('PUT', `/guilds/${guild.id}/bans/${userID}`, true, {
-          delete_message_seconds: delSec,
-          reason
-        })
-      } else if (typeof guild.banMember === 'function') {
-        await guild.banMember(userID, Math.ceil(delSec / 86400), reason)
-      } else {
-        return { applied: false, action, status: 'no_api' }
-      }
-      return { applied: true, action, status: 'banned', deleteMessageSeconds: delSec }
-    } catch (err) {
-      return { applied: false, action, status: 'api_error', error: String(err?.message || '') }
-    }
-  }
-
   return { applied: false, action, status: 'unknown_action' }
 }
 
@@ -501,26 +439,6 @@ async function pauseGuildInvites (guild, { durationMs = BURST_PAUSE_DURATION_MS,
   }
 }
 
-async function sendSafetyWarningDm (guild, userID, now = Date.now()) {
-  if (!guild?.id || !userID || typeof global.bot?.getDMChannel !== 'function') return false
-  const key = `${guild.id}:${userID}`
-  if ((dmCooldowns.get(key) || 0) > now) return false
-  dmCooldowns.set(key, now + USER_DM_COOLDOWN_MS)
-  try {
-    const dm = await global.bot.getDMChannel(userID)
-    if (!dm?.createMessage) return false
-    await dm.createMessage({
-      content: [
-        `⚠️ **${guild.name || 'サーバー'}** に投稿されたメッセージに **Discord 認証トークン** が含まれていたため、サーバーおよびアカウント保護のため自動削除しました。`,
-        'ご自身のトークンを誤って貼り付けてしまった場合は、**直ちに Discord のパスワード変更または Bot トークンの再生成**を行ってください。'
-      ].join('\n')
-    })
-    return true
-  } catch (_) {
-    return false
-  }
-}
-
 function clamp (str, max) {
   const s = String(str ?? '')
   return s.length <= max ? s : `${s.slice(0, max - 1)}…`
@@ -531,18 +449,14 @@ function actionLabelJa (action) {
     case 'delete_only': return '即時削除＋通知のみ'
     case 'delete_timeout': return '即時削除＋タイムアウト'
     case 'delete_role': return '即時削除＋処罰ロール付与'
-    case 'delete_kick': return '即時削除＋キック'
-    case 'delete_ban': return '即時削除＋BAN'
     default: return action
   }
 }
 
 function burstActionLabelJa (action) {
   switch (action) {
-    case 'none': return 'エスカレーションなし'
+    case 'none': return '昇格なし'
     case 'timeout': return 'タイムアウトへ昇格'
-    case 'kick': return 'キックへ昇格'
-    case 'ban': return 'BANへ昇格'
     default: return action
   }
 }
@@ -563,8 +477,7 @@ function buildTokenBombAlertEmbed ({
   actionResult,
   burstInfo,
   invitePauseResult,
-  isEdit = false,
-  exempt = false
+  isEdit = false
 }) {
   const author = message?.author || {}
   const userID = String(author.id || '不明')
@@ -584,34 +497,24 @@ function buildTokenBombAlertEmbed ({
     ? '✅ トークン含有メッセージを**即時削除**しました（監査ログ・DB へも生トークンは保存していません）。'
     : '⚠️ トークン含有メッセージの削除に失敗しました。**至急手動で削除してください！**')
 
-  if (exempt) {
-    summaryLines.push('ℹ️ 送信者がモデレーター／サーバーオーナーのため自動処罰はスキップしました（誤貼り付けの場合は直ちにトークン再生成・パスワード変更を行ってください）。')
-  } else {
-    switch (actionResult?.status) {
-      case 'timed_out':
-        summaryLines.push(`🔇 送信者を **${formatDurationJa(actionResult.timeoutSec)}** タイムアウトしました。`)
-        break
-      case 'role_assigned':
-        summaryLines.push(`🏷️ 送信者へ処罰ロール <@&${actionResult.roleID}> を付与しました。`)
-        break
-      case 'kicked':
-        summaryLines.push('👢 送信者をサーバーから**キック**しました。')
-        break
-      case 'banned':
-        summaryLines.push(`🔨 送信者を**BAN**しました（直近 ${formatDurationJa(actionResult.deleteMessageSeconds)} のメッセージ削除）。`)
-        break
-      case 'missing_permission':
-        summaryLines.push('⚠️ Bot の権限不足により送信者への自動処罰を実行できませんでした。')
-        break
-      case 'role_hierarchy':
-        summaryLines.push('⚠️ Bot のロール順位不足により送信者への自動処罰を実行できませんでした。')
-        break
-      case 'delete_only':
-        summaryLines.push('ℹ️ 設定（`delete_only`）により削除と通知のみ実行しました。')
-        break
-      default:
-        break
-    }
+  switch (actionResult?.status) {
+    case 'timed_out':
+      summaryLines.push(`🔇 送信者を **${formatDurationJa(actionResult.timeoutSec)}** タイムアウトしました。`)
+      break
+    case 'role_assigned':
+      summaryLines.push(`🏷️ 送信者へ処罰ロール <@&${actionResult.roleID}> を付与しました。`)
+      break
+    case 'missing_permission':
+      summaryLines.push('⚠️ Bot の権限不足により送信者への自動処置を実行できませんでした。')
+      break
+    case 'role_hierarchy':
+      summaryLines.push('⚠️ Bot のロール順位不足により送信者への自動処置を実行できませんでした。')
+      break
+    case 'delete_only':
+      summaryLines.push('ℹ️ 設定（`delete_only`）により削除と通知のみ実行しました。')
+      break
+    default:
+      break
   }
 
   if (burstInfo?.active) {
@@ -654,7 +557,7 @@ function buildTokenBombAlertEmbed ({
         value: clamp(detailLines.join('\n'), 1024)
       },
       {
-        name: 'Wick コマンド候補（追加処置用・コピペ対応）',
+        name: 'Wick コマンド候補（手動処置用・コピペ対応）',
         value: clamp([
           '```',
           banCmd,
@@ -665,23 +568,20 @@ function buildTokenBombAlertEmbed ({
       }
     ],
     footer: {
-      text: 'トークン爆撃荒らし防御（生トークン非保存・AutoMod併用推奨）'
+      text: 'トークン爆撃荒らし防御（自動BAN/Kickなし・生トークン非保存）'
     },
     timestamp: new Date()
   }
 }
 
-async function persistOffenderStatus (guildID, message, actionResult, reason, nowDate) {
+async function persistOffenderStatus (guildID, message, reason, nowDate) {
   const userID = message?.author?.id
   if (!guildID || !userID || message?.author?.bot || message?.webhookID) return
-  const status = actionResult?.status === 'banned'
-    ? 'banned'
-    : (actionResult?.status === 'kicked' ? 'kicked' : 'restricted')
   try {
     const existing = await altDB.getMemberProfile(guildID, userID).catch(() => null)
     const rank = { active: 0, left: 1, restricted: 2, kicked: 3, banned: 4 }
-    if ((rank[existing?.status] ?? 0) > (rank[status] ?? 0)) return
-    await altDB.markMemberStatus(guildID, userID, status, {
+    if ((rank[existing?.status] ?? 0) > rank.restricted) return
+    await altDB.markMemberStatus(guildID, userID, 'restricted', {
       reason,
       at: nowDate,
       profile: {
@@ -731,28 +631,16 @@ async function onMessage (message, { isEdit = false, fetchFn = global.fetch, now
     now
   })
 
-  const exempt = isExemptFromPunishment(guild, message.member, userID, settings)
   const effectiveAction = resolveEffectiveAction(settings.action, burstInfo, settings.burstAction)
   const auditReason = `${TOKEN_BOMB_REASON_PREFIX} (${hits.length} token(s)${burstInfo.active ? ` / BURST ${burstInfo.count}` : ''})`
-
-  let actionResult = { applied: false, action: effectiveAction, status: exempt ? 'exempt' : 'delete_only' }
-  if (!exempt) {
-    actionResult = await applyMemberAction(guild, message.member, userID, effectiveAction, settings, auditReason)
-  }
+  const actionResult = await applyMemberAction(guild, message.member, userID, effectiveAction, settings, auditReason)
 
   let invitePauseResult = { paused: false, status: 'not_triggered' }
   if (burstInfo.active && settings.pauseInvitesOnBurst) {
     invitePauseResult = await pauseGuildInvites(guild, { now })
   }
 
-  if (!exempt) {
-    await persistOffenderStatus(guild.id, message, actionResult, auditReason, new Date(now))
-  }
-
-  let dmSent = false
-  if (settings.notifyUserDm && !burstInfo.active && !message.author.bot && !message.webhookID && (exempt || effectiveAction === 'delete_only' || effectiveAction === 'delete_timeout')) {
-    dmSent = await sendSafetyWarningDm(guild, userID, now)
-  }
+  await persistOffenderStatus(guild.id, message, auditReason, new Date(now))
 
   const embed = buildTokenBombAlertEmbed({
     guild,
@@ -762,8 +650,7 @@ async function onMessage (message, { isEdit = false, fetchFn = global.fetch, now
     actionResult,
     burstInfo,
     invitePauseResult,
-    isEdit,
-    exempt
+    isEdit
   })
   const delivery = await altDetector.postModeratorAlert(guild, embed)
 
@@ -795,8 +682,6 @@ async function onMessage (message, { isEdit = false, fetchFn = global.fetch, now
     actionResult,
     burstInfo,
     invitePauseResult,
-    exempt,
-    dmSent,
     alerted: Boolean(delivery?.sent)
   }
 }

@@ -420,9 +420,7 @@ exports.commands = [
                 choices: [
                   choice('delete_only', 'Delete message & alert mods only', '即時削除＋モデレーター通知のみ'),
                   choice('delete_timeout', 'Delete + timeout sender (recommended)', '即時削除＋タイムアウト（推奨）'),
-                  choice('delete_role', 'Delete + assign punishment role', '即時削除＋処罰ロール付与'),
-                  choice('delete_kick', 'Delete + kick sender', '即時削除＋キック'),
-                  choice('delete_ban', 'Delete + ban sender', '即時削除＋BAN')
+                  choice('delete_role', 'Delete + assign punishment role', '即時削除＋処罰ロール付与')
                 ]
               },
               {
@@ -458,13 +456,11 @@ exports.commands = [
               {
                 type: STRING,
                 name: 'burst_action',
-                ...describe('Escalated punishment during an active raid burst', 'バースト検知時の緊急エスカレーション処罰'),
+                ...describe('Escalated containment during an active raid burst', 'バースト検知時の緊急エスカレーション処置'),
                 required: false,
                 choices: [
                   choice('none', 'No escalation', '昇格なし'),
-                  choice('timeout', 'Escalate to timeout', 'タイムアウトへ昇格'),
-                  choice('kick', 'Escalate to kick', 'キックへ昇格'),
-                  choice('ban', 'Escalate to ban', 'BANへ昇格')
+                  choice('timeout', 'Escalate to timeout', 'タイムアウトへ昇格')
                 ]
               },
               {
