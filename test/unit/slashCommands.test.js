@@ -219,3 +219,26 @@ test('eventmiddleware handles raw messageDeleteBulk payloads and voiceChannelSwi
   await listeners.voiceChannelSwitch({ id: 'u1', guild: { id: 'g1' } }, { id: 'c2', guild: { id: 'g1' } }, { id: 'c1', guild: { id: 'g1' } })
   assert.equal(handled, 0, 'unconfigured guild events do not bypass middleware or crash on raw payloads')
 })
+
+test('a slash command that throws never leaves the user on "thinking…"', async () => {
+  const { replyCommandFailure } = require('../../src/bot/events/interactionCreate')
+  const sent = []
+  const base = {
+    locale: 'ja',
+    createMessage: async p => sent.push(['create', p]),
+    editOriginalMessage: async p => sent.push(['edit', p])
+  }
+
+  await replyCommandFailure({ ...base, acknowledged: false })
+  assert.equal(sent[0][0], 'create')
+  assert.equal(sent[0][1].flags, 64)
+  assert.match(sent[0][1].content, /エラーが発生しました/)
+
+  sent.length = 0
+  await replyCommandFailure({ ...base, acknowledged: true, getOriginalMessage: async () => ({ flags: 128 }) })
+  assert.equal(sent[0][0], 'edit', 'a still-loading deferred reply is replaced')
+
+  sent.length = 0
+  await replyCommandFailure({ ...base, acknowledged: true, getOriginalMessage: async () => ({ flags: 0, content: 'real reply' }) })
+  assert.equal(sent.length, 0, 'a reply that was already sent is never overwritten')
+})
