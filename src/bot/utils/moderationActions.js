@@ -85,7 +85,11 @@ function botHasPerm (guild, permName) {
   const me = botMember(guild)
   if (!me?.permissions) return false
   if (typeof me.permissions.has === 'function') {
-    return Boolean(me.permissions.has('administrator') || me.permissions.has(permName))
+    try {
+      return Boolean(me.permissions.has('administrator') || me.permissions.has(permName))
+    } catch (_) {
+      return Boolean(me.permissions.json?.administrator || me.permissions.json?.[permName])
+    }
   }
   return Boolean(me.permissions.json?.administrator || me.permissions.json?.[permName])
 }
@@ -112,12 +116,16 @@ function canModerateMember (guild, member) {
   return highestRolePosition(guild, botMember(guild)) > targetPos
 }
 
+function isHttp404 (err) {
+  return err?.status === 404 || err?.statusCode === 404 || err?.res?.statusCode === 404 || err?.code === 404
+}
+
 function isUnknownMessageError (err) {
-  return err?.code === 10008 || err?.status === 404 || /unknown message/i.test(String(err?.message || ''))
+  return err?.code === 10008 || isHttp404(err) || /unknown message/i.test(String(err?.message || ''))
 }
 
 function isUnknownMemberError (err) {
-  return err?.code === 10007 || err?.status === 404 || err?.statusCode === 404 || /unknown member/i.test(String(err?.message || ''))
+  return err?.code === 10007 || isHttp404(err) || /unknown member/i.test(String(err?.message || ''))
 }
 
 // Deletes a message given an Eris Message or `{ channelID, messageID }`.
@@ -150,7 +158,9 @@ async function timeoutMember (guild, member, userID, { timeoutSec, reason } = {}
   const target = guild.members?.get?.(String(userID)) || member || { id: String(userID), roles: [] }
   if (!canModerateMember(guild, target)) return { applied: false, status: 'role_hierarchy' }
   const sec = Math.min(MAX_TIMEOUT_SEC, Math.max(MIN_TIMEOUT_SEC, Math.floor(Number(timeoutSec) || 3600)))
-  const until = new Date(Date.now() + sec * 1000).toISOString()
+  // Leave a 10s safety margin below Discord's hard 28-day ceiling so minor clock skew never 400s.
+  const effectiveSec = Math.min(sec, MAX_TIMEOUT_SEC - 10)
+  const until = new Date(Date.now() + effectiveSec * 1000).toISOString()
   const why = auditReason(reason)
   try {
     if (typeof guild.editMember === 'function') {
@@ -210,8 +220,11 @@ async function addRole (guild, member, userID, roleID, reason) {
 function buildProfileSnapshot (member, user) {
   const userID = String(user?.id || member?.id || member?.user?.id || '')
   if (!userID) return null
-  const avatarHash = member?.avatar || user?.avatar || member?.user?.avatar || null
+  // Prefer the global user avatar hash for the /avatars/:id/:hash CDN URL; member.avatar is a
+  // guild-specific hash that 404s on the global avatar endpoint.
+  const avatarHash = user?.avatar || member?.user?.avatar || member?.avatar || null
   const joined = member?.joinedAt || member?.joined_at || null
+  const joinedDate = joined ? new Date(joined) : null
   return {
     userID,
     username: user?.username || member?.username || member?.user?.username || null,
@@ -222,7 +235,7 @@ function buildProfileSnapshot (member, user) {
       ? `https://cdn.discordapp.com/avatars/${userID}/${avatarHash}.${String(avatarHash).startsWith('a_') ? 'gif' : 'png'}?size=256`
       : null,
     accountCreatedAt: snowflakeToDate(userID),
-    joinedAt: joined ? new Date(joined) : null
+    joinedAt: joinedDate && !Number.isNaN(joinedDate.getTime()) ? joinedDate : null
   }
 }
 

@@ -241,4 +241,51 @@ test('a slash command that throws never leaves the user on "thinking…"', async
   sent.length = 0
   await replyCommandFailure({ ...base, acknowledged: true, getOriginalMessage: async () => ({ flags: 0, content: 'real reply' }) })
   assert.equal(sent.length, 0, 'a reply that was already sent is never overwritten')
+
+  // Ephemeral defer where getOriginalMessage() errors: tracked state still replaces the loading reply.
+  sent.length = 0
+  await replyCommandFailure(
+    { ...base, acknowledged: true, getOriginalMessage: async () => { throw new Error('404 ephemeral') } },
+    { deferred: true, replied: false }
+  )
+  assert.equal(sent[0][0], 'edit', 'ephemeral deferred reply is replaced without relying on getOriginalMessage')
+
+  sent.length = 0
+  await replyCommandFailure({ ...base, acknowledged: true }, { deferred: true, replied: true })
+  assert.equal(sent.length, 0, 'tracked replied state prevents overwriting a sent reply')
+})
+
+test('/invite and /help work in DMs (no interaction.member) and unknown /help event replies', async () => {
+  const prevBot = global.bot
+  global.bot = {
+    user: { id: '999999999999999999', username: 'RoboPolice', discriminator: '0000', avatarURL: 'https://cdn.discordapp.com/embed/avatars/0.png', dynamicAvatarURL: () => 'https://cdn.discordapp.com/embed/avatars/0.png' }
+  }
+  try {
+    const dmUser = { id: '123456789012345678', username: 'dmuser', discriminator: '0', avatarURL: 'https://cdn.discordapp.com/embed/avatars/1.png', dynamicAvatarURL: () => 'https://cdn.discordapp.com/embed/avatars/1.png' }
+    const sent = []
+    const makeDmInteraction = (options = []) => ({
+      locale: 'ja',
+      user: dmUser,
+      data: { options },
+      createMessage: async p => sent.push(p)
+    })
+
+    const invite = require('../../src/bot/slashcommands/invite')
+    await invite.func(makeDmInteraction())
+    assert.equal(sent.length, 1)
+    assert.match(sent[0].embeds[0].title, /招待リンク/)
+
+    sent.length = 0
+    const help = require('../../src/bot/slashcommands/help')
+    await help.func(makeDmInteraction())
+    assert.equal(sent.length, 1)
+    assert.ok(sent[0].embeds[0].title)
+
+    sent.length = 0
+    await help.func(makeDmInteraction([{ name: 'event', value: 'noSuchEvent' }]))
+    assert.equal(sent.length, 1, 'unknown event returns an error instead of timing out silently')
+    assert.match(sent[0].content, /noSuchEvent/)
+  } finally {
+    global.bot = prevBot
+  }
 })

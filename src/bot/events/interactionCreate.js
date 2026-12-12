@@ -18,17 +18,54 @@ const waitingTimeouts = new Map()
 
 const LOADING_FLAG = 1 << 7 // a deferred reply still showing "thinking…"
 
-// When a slash command throws, make sure the user is not left on "thinking…" forever: answer an
-// unanswered interaction, or replace a still-loading deferred reply. A real reply that was already
-// sent is never overwritten.
-async function replyCommandFailure (interaction) {
+// Wraps an interaction's response methods for the duration of one command run so we know whether
+// it deferred and whether a real reply was actually delivered — even for ephemeral defers, where
+// Eris' `getOriginalMessage()` can fail on Discord's API.
+function trackInteractionState (interaction) {
+  const state = { deferred: false, replied: false }
+  const orig = []
+  const wrap = (name, onOk) => {
+    if (typeof interaction[name] !== 'function') return
+    const hadOwn = Object.prototype.hasOwnProperty.call(interaction, name)
+    const fn = interaction[name]
+    orig.push([name, hadOwn, fn])
+    interaction[name] = function (...args) {
+      const res = fn.apply(this, args)
+      return Promise.resolve(res).then(v => {
+        onOk()
+        return v
+      })
+    }
+  }
+  wrap('defer', () => { state.deferred = true })
+  wrap('acknowledge', () => { state.deferred = true })
+  wrap('createMessage', () => { state.replied = true })
+  wrap('editOriginalMessage', () => { state.replied = true })
+  wrap('createFollowup', () => { state.replied = true })
+  state.restore = () => {
+    for (const [name, hadOwn, fn] of orig) {
+      if (hadOwn) interaction[name] = fn
+      else delete interaction[name]
+    }
+  }
+  return state
+}
+
+// When a slash command throws (or returns after deferring without sending any reply), make sure
+// the user is not left on "thinking…" forever. A real reply that was already sent is never overwritten.
+async function replyCommandFailure (interaction, state = null) {
+  if (state?.replied) return
   const content = pick(interaction, {
     ja: '⚠️ コマンドの実行中にエラーが発生しました。時間をおいて再度お試しください。',
     en: '⚠️ Something went wrong while running this command. Please try again later.'
   })
   try {
-    if (!interaction.acknowledged) {
+    if (!interaction.acknowledged && !state?.deferred) {
       await interaction.createMessage({ content, flags: 64 })
+      return
+    }
+    if (state?.deferred && !state.replied && typeof interaction.editOriginalMessage === 'function') {
+      await interaction.editOriginalMessage({ content, embeds: [], components: [] })
       return
     }
     const original = typeof interaction.getOriginalMessage === 'function'
@@ -243,13 +280,23 @@ module.exports = {
           } else if (actorUser) {
             global.logger.info(`${actorUser.username}#${actorUser.discriminator} (${actorUser.id}) sent /${command.name} in DM/uncached context.`)
           }
+          const replyState = trackInteractionState(interaction)
           Promise.resolve()
             .then(() => command.func(interaction))
+            .then(async () => {
+              if (replyState.deferred && !replyState.replied) {
+                global.logger?.warn?.(`[INTERACTION]: /${command.name} deferred without sending a reply; sending fallback error`)
+                await replyCommandFailure(interaction, replyState)
+              }
+            })
             .catch(async commandError => {
               global.logger.error(commandError)
-              await replyCommandFailure(interaction)
+              await replyCommandFailure(interaction, replyState)
             })
-            .finally(() => resolve())
+            .finally(() => {
+              replyState.restore()
+              resolve()
+            })
         } else {
           resolve()
         }

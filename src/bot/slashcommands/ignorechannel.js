@@ -56,7 +56,8 @@ module.exports = {
     } else {
       const channelOption = interaction.data.options?.find(o => o.name === 'channel-to-ignore')
       const targetID = typeof channelOption?.value === 'string' ? channelOption.value : channelOption?.value?.id
-      const resolvedOption = (targetID && interaction.data.resolved?.channels?.[targetID]) || (typeof channelOption?.value === 'object' ? channelOption.value : null)
+      const resolvedChannels = interaction.data.resolved?.channels
+      const resolvedOption = (targetID && (resolvedChannels?.get?.(targetID) || resolvedChannels?.[targetID])) || (typeof channelOption?.value === 'object' ? channelOption.value : null)
       const resolved = channelOption
         ? (global.bot.getChannel(targetID) || resolvedOption)
         : (global.bot.getChannel(interaction.channel.id) || interaction.channel)

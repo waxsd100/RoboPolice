@@ -686,4 +686,48 @@ describe('serverTagGuard (generic per-guild rules)', () => {
     })
     assert.equal(serverTagGuard.getCachedUserTag('700000000000000099')?.guildID, WATCHED_TAG_GUILD_1)
   })
+
+  test('dedups rawWS GUILD_MEMBER_ADD + onMemberJoin and skips delayed assignment if rule was deleted during delay', async () => {
+    const rule = await serverTagRules.upsertRule(GUILD_A, {
+      matchType: 'guild_id',
+      matchValue: WATCHED_TAG_GUILD_1,
+      action: 'role',
+      roleId: ROLE_A
+    })
+    const { guild, assigned } = makeGuild()
+    setupBot([guild])
+
+    const uid = '600000000000000088'
+    await serverTagGuard.onRawPacket({
+      op: 0,
+      t: 'GUILD_MEMBER_ADD',
+      d: {
+        guild_id: GUILD_A,
+        roles: [],
+        user: { id: uid, username: 'dup_joiner', primary_guild: { identity_guild_id: WATCHED_TAG_GUILD_1, identity_enabled: true } }
+      }
+    }, { delayMs: 0 })
+    assert.equal(assigned.length, 1)
+
+    // Subsequent Eris guildMemberAdd for the same join must not run a second time
+    const dupJoin = await serverTagGuard.onMemberJoin(guild, { id: uid, roles: [], user: { id: uid, username: 'dup_joiner' } }, { delayMs: 0 })
+    assert.equal(dupJoin.skipped, 'handled_by_raw_ws')
+    assert.equal(assigned.length, 1)
+
+    // Deleting the rule while a delayed assignment is pending cancels the role assignment
+    const uid2 = '600000000000000089'
+    const sched = await serverTagGuard.onRawPacket({
+      op: 0,
+      t: 'GUILD_MEMBER_ADD',
+      d: {
+        guild_id: GUILD_A,
+        roles: [],
+        user: { id: uid2, username: 'cancelled_delay', primary_guild: { identity_guild_id: WATCHED_TAG_GUILD_1, identity_enabled: true } }
+      }
+    }, { delayMs: 25 })
+    assert.equal(sched.result.scheduled, true)
+    await serverTagRules.deleteRule(GUILD_A, rule.id)
+    await wait(60)
+    assert.equal(assigned.length, 1, 'deleted rule must not assign role when delayed timer fires')
+  })
 })

@@ -52,6 +52,7 @@ const userTagCache = new Map() // userID -> { guildID, enabled, rawEnabled, tag,
 const restTagCache = new Map() // userID -> { primaryGuild, expiresAt }
 const enforcedCache = new Map() // `${guildID}:${userID}:${ruleKey}` -> timestamp
 const alertCooldowns = moderation.createCooldowns(MAX_CACHE_ENTRIES) // `${guildID}:${userID}:${scope}`
+const recentRawJoins = moderation.createCooldowns(MAX_CACHE_ENTRIES) // `${guildID}:${userID}` — dedups rawWS + guildMemberAdd
 const pendingEnforcements = new Map() // `${guildID}:${userID}` -> { timer, scheduledAt, executeAt, delayMs, ruleId, ruleKey, trigger }
 const inFlight = new Set() // `${guildID}:${userID}`
 let startupScanTimer = null
@@ -81,6 +82,7 @@ function resetRuntimeState () {
   restTagCache.clear()
   enforcedCache.clear()
   alertCooldowns.clear()
+  recentRawJoins.clear()
   inFlight.clear()
 }
 
@@ -405,6 +407,12 @@ function buildServerTagAlertEmbed ({
     case 'role_not_found':
       actionSummary = `ℹ️ このサーバーには指定ロール（${roleMention}）が存在しないため、要注意（\`restricted\`）記録と通知のみ行いました。`
       break
+    case 'managed_role':
+      actionSummary = `⚠️ 指定ロール ${roleMention} は連携/管理ロールのため BOT から付与できません。別のロールを設定してください。`
+      break
+    case 'member_left':
+      actionSummary = 'ℹ️ 処罰ロール付与前にユーザーがサーバーを退出したため付与できませんでした（再参加時は自動で再付与されます）。'
+      break
     case 'api_error':
       actionSummary = `⚠️ 処罰ロール ${roleMention} の付与に失敗しました（${clamp(roleResult.error || 'Discord API エラー', 120)}）。`
       break
@@ -491,6 +499,12 @@ async function executeEnforcement ({
   // `restricted` was already persisted by checkAndEnforceMember before scheduling/executing.
   setBounded(enforcedCache, `${liveGuild.id}:${userID}:${ruleIdentityKey(rule)}`, nowMs)
 
+  // If the member already left before a delayed assignment ran, rejoin persistence will re-apply
+  // the role if they come back — no need to spam a misleading alert now.
+  if (roleResult.status === 'member_left') {
+    return { roleResult, alerted: false }
+  }
+
   let delivery = { sent: false }
   const cooldownScope = `${effectiveTrigger}:${ruleIdentityKey(rule)}`
   if (notify && !isOnAlertCooldown(liveGuild.id, userID, cooldownScope, nowMs)) {
@@ -499,6 +513,7 @@ async function executeEnforcement ({
       roleResult.status === 'missing_permission' ||
       roleResult.status === 'role_hierarchy' ||
       roleResult.status === 'role_not_found' ||
+      roleResult.status === 'managed_role' ||
       roleResult.status === 'api_error' ||
       effectiveTrigger === 'join' ||
       effectiveTrigger === 'rejoin_persist'
@@ -659,19 +674,27 @@ async function checkAndEnforceMember (guild, member, {
       const executeAt = nowMs + effectiveDelayMs
       const timer = setTimeout(() => {
         pendingEnforcements.delete(flightKey)
-        executeEnforcement({
-          guild,
-          member,
-          user,
-          userID,
-          rule: matchedRule,
-          primaryGuild: pg,
-          effectiveTrigger,
-          previousReason,
-          reason,
-          notify,
-          delayMs: effectiveDelayMs,
-          nowMs: Date.now()
+        Promise.resolve().then(async () => {
+          // Skip if the rule was deleted or disabled while waiting out the random delay.
+          if (matchedRule.id) {
+            const latest = await getActiveRules(guild.id)
+            const stillActive = latest.find(r => r.id === matchedRule.id)
+            if (!stillActive) return
+          }
+          await executeEnforcement({
+            guild,
+            member,
+            user,
+            userID,
+            rule: matchedRule,
+            primaryGuild: pg,
+            effectiveTrigger,
+            previousReason,
+            reason,
+            notify,
+            delayMs: effectiveDelayMs,
+            nowMs: Date.now()
+          })
         }).catch(e => {
           global.logger?.warn?.(`[TAG-GUARD]: Delayed enforcement failed for ${userID} in ${guild.id}: ${e.message}`)
         })
@@ -808,6 +831,9 @@ async function onRawPacket (packet, { now = Date.now(), delayMs = null, randomFn
         randomFn,
         now
       })
+      if (result?.matched) {
+        recentRawJoins.mark(`${guild.id}:${user.id}`, 10 * 1000, now instanceof Date ? now.getTime() : Number(now) || Date.now())
+      }
       return { handled: true, type: packet.t, result }
     }
     case 'GUILD_MEMBER_UPDATE': {
@@ -866,6 +892,11 @@ async function onRawPacket (packet, { now = Date.now(), delayMs = null, randomFn
 
 async function onMemberJoin (guild, member, { now = Date.now(), delayMs = null, randomFn = Math.random } = {}) {
   if (!isGloballyEnabled() || !guild?.id || !member) return { matched: false }
+  const userID = String(member.id || member.user?.id || '')
+  const nowMs = now instanceof Date ? now.getTime() : Number(now) || Date.now()
+  if (userID && recentRawJoins.isOn(`${guild.id}:${userID}`, nowMs)) {
+    return { matched: false, skipped: 'handled_by_raw_ws' }
+  }
   const rules = await getActiveRules(guild.id)
   if (!rules.length) return { matched: false }
   return checkAndEnforceMember(guild, member, {

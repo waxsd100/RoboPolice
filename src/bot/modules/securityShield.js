@@ -213,7 +213,11 @@ async function screenMessageWithDecisionAi (message, settings, now = Date.now())
   const guild = message.channel.guild
   const rawText = String(message.content || '').trim()
   const imageAtts = settings.aiModScanImages
-    ? (message.attachments || []).filter(a => Boolean(inferImageMime(a))).slice(0, AI_MOD_MAX_IMAGES)
+    ? (message.attachments || []).filter(a =>
+        Boolean(inferImageMime(a)) &&
+        !(typeof a?.size === 'number' && a.size > AI_MOD_MAX_IMAGE_BYTES) &&
+        isSafeDiscordCdnUrl(a?.proxy_url || a?.url)
+      ).slice(0, AI_MOD_MAX_IMAGES)
     : []
 
   const hasUrlOrPing = URL_RE.test(rawText) || /@(?:everyone|here)/.test(rawText)
@@ -265,7 +269,9 @@ async function screenMessageWithDecisionAi (message, settings, now = Date.now())
     if (settings.aiModAction === 'delete_timeout') {
       const reason = `Gemini 判定AI モデレーション検知（${aiCategoryLabelJa(verdict.category)}）`
       timeoutResult = await applyTimeout(guild, message.member, userID, { timeoutSec: settings.timeoutSec, reason })
-      await markRestrictedSafe(guild.id, userID, reason, message.author, now)
+      if (timeoutResult.applied) {
+        await markRestrictedSafe(guild.id, userID, reason, message.author, now)
+      }
     }
   }
 
@@ -354,7 +360,7 @@ async function onMessage (message, { now = Date.now(), deferAi = false } = {}) {
           : '⚠️ 実行可能形式の添付ファイルを検知しましたが削除に失敗しました。手動で確認してください。',
         fields: [
           { name: '送信者', value: `<@${userID}> (**${message.author.username || userID}** / \`${userID}\`)` },
-          { name: '対象チャンネル / ファイル', value: `<#${message.channel.id}>\n${dangerous.map(d => `・\`${d.filename}\``).join('\n')}` }
+          { name: '対象チャンネル / ファイル', value: clamp(`<#${message.channel.id}>\n${dangerous.map(d => `・\`${d.filename}\``).join('\n')}`, 1024) }
         ],
         footer: { text: 'RoboPolice Security Shield（危険添付ファイル防御）' },
         timestamp: new Date(now)
@@ -457,8 +463,11 @@ async function onMessageEdit (newMessage, oldMessage, { now = Date.now() } = {})
 async function handleExternalAppPacket (guild, d, settings, now) {
   if (!settings.externalAppGuardEnabled) return { handled: false }
   const owners = d.interaction_metadata?.authorizing_integration_owners
-  const isUserInstalled = Boolean(owners && owners['1'] && !owners['0'])
-  const botNotInGuild = Boolean(d.author?.bot && !guild.members?.get?.(String(d.author.id)))
+  // If Discord explicitly marks this as guild-installed (owner key '0'), never treat it as an
+  // external user-installed app even when the guild bot is not currently in Eris' member cache.
+  if (owners && owners['0']) return { handled: false }
+  const isUserInstalled = Boolean(owners && owners['1'])
+  const botNotInGuild = !owners && Boolean(d.author?.bot && !guild.members?.get?.(String(d.author.id)))
   const invokingUserID = String(d.interaction_metadata?.user?.id || d.interaction?.user?.id || (isUserInstalled ? owners['1'] : '') || '')
   if (!invokingUserID || (!isUserInstalled && !(botNotInGuild && (d.interaction_metadata || d.interaction)))) {
     return { handled: false }
@@ -492,7 +501,9 @@ async function handleExternalAppPacket (guild, d, settings, now) {
     timeoutSec: settings.timeoutSec,
     reason
   })
-  await markRestrictedSafe(guild.id, invokingUserID, reason, d.interaction_metadata?.user || d.interaction?.user, now)
+  if (actionResult.applied) {
+    await markRestrictedSafe(guild.id, invokingUserID, reason, d.interaction_metadata?.user || d.interaction?.user, now)
+  }
 
   const appIDs = [...new Set(batch.map(b => b.appID))]
   const wickReason = '外部アプリコマンド荒らし検知'
@@ -508,7 +519,7 @@ async function handleExternalAppPacket (guild, d, settings, now) {
     ].join('\n'),
     fields: [
       { name: '実行者（本人ユーザー）', value: `<@${invokingUserID}> (\`${invokingUserID}\`)` },
-      { name: '悪用された外部アプリID / チャンネル', value: `App: ${appIDs.map(id => `\`${id}\``).join(', ')}\n<#${d.channel_id}>` },
+      { name: '悪用された外部アプリID / チャンネル', value: clamp(`App: ${appIDs.map(id => `\`${id}\``).join(', ')}\n<#${d.channel_id}>`, 1024) },
       {
         name: 'Wick コマンド候補（手動処置用・コピペ対応）',
         value: clamp([
@@ -545,7 +556,9 @@ async function handleThreadOrPoll (guild, userID, kind, refID, settings, now) {
     timeoutSec: settings.timeoutSec,
     reason
   })
-  await markRestrictedSafe(guild.id, userID, reason, member.user || member, now)
+  if (actionResult.applied) {
+    await markRestrictedSafe(guild.id, userID, reason, member.user || member, now)
+  }
 
   const cdKey = `threadpoll:${guild.id}:${userID}`
   if (!isOnCooldown(cdKey, now)) {
@@ -636,9 +649,18 @@ function overwriteDeniesBit (ow, permKey) {
   return Boolean(ow) && bitSet(ow.deny, permKey)
 }
 
-function channelKindLabel (type) {
+function channelKindLabel (type, lang = 'ja') {
+  if (lang === 'en') {
+    if (type === 2) return 'Voice Chat'
+    if (type === 15) return 'Forum'
+    if (type === 16) return 'Media'
+    if (type === 13) return 'Stage'
+    if (type === 5) return 'Announcement'
+    return 'Text'
+  }
   if (type === 2) return 'VC内チャット'
   if (type === 15) return 'フォーラム'
+  if (type === 16) return 'メディア'
   if (type === 13) return 'ステージ'
   if (type === 5) return 'アナウンス'
   return 'テキスト'
@@ -656,19 +678,24 @@ async function auditGuildSecurity (guild) {
   const nsfwOpenChannels = []
   const channels = [...(guild?.channels?.values?.() || [])]
   for (const ch of channels) {
-    if (!ch || ch.type === 4) continue
+    if (!ch || ch.type === 4 || ch.type === 10 || ch.type === 11 || ch.type === 12) continue
     const ow = ch.permissionOverwrites?.get?.(guild.id) || null
     if (overwriteDeniesBit(ow, 'viewChannel')) continue
+    // Also skip channels inside a private category (where @everyone viewChannel is denied on the
+    // parent and not explicitly allowed on the child).
+    const parent = ch.parentID ? guild?.channels?.get?.(ch.parentID) : null
+    const parentOw = parent?.permissionOverwrites?.get?.(guild.id) || null
+    if (!overwriteAllowsBit(ow, 'viewChannel') && overwriteDeniesBit(parentOw, 'viewChannel')) continue
 
     if (ch.nsfw) {
-      nsfwOpenChannels.push({ id: ch.id, name: ch.name || ch.id, kind: channelKindLabel(ch.type) })
+      nsfwOpenChannels.push({ id: ch.id, name: ch.name || ch.id, type: ch.type, kind: channelKindLabel(ch.type) })
     }
 
     const explicitAllows = []
     for (const key of ['useExternalApps', 'attachFiles', 'embedLinks', 'mentionEveryone']) {
       if (overwriteAllowsBit(ow, key)) explicitAllows.push(key)
     }
-    const isBlindSpot = ch.type === 2 || ch.type === 15 || ch.type === 13
+    const isBlindSpot = ch.type === 2 || ch.type === 15 || ch.type === 16 || ch.type === 13
     const inheritedMediaRisk = isBlindSpot && (
       (everyoneRisks.includes('attachFiles') && !overwriteDeniesBit(ow, 'attachFiles')) ||
       (everyoneRisks.includes('useExternalApps') && !overwriteDeniesBit(ow, 'useExternalApps'))
@@ -677,6 +704,7 @@ async function auditGuildSecurity (guild) {
       channelFindings.push({
         id: ch.id,
         name: ch.name || ch.id,
+        type: ch.type,
         kind: channelKindLabel(ch.type),
         explicitAllows,
         inheritedBlindSpot: inheritedMediaRisk
@@ -727,18 +755,19 @@ async function auditGuildSecurity (guild) {
 }
 
 function buildSecurityAuditEmbed (audit, lang = 'ja') {
+  const en = lang === 'en'
   const permName = k => ({
-    useExternalApps: lang === 'en' ? 'Use External Apps' : '外部のアプリを使用',
-    attachFiles: lang === 'en' ? 'Attach Files' : 'ファイルを添付',
-    embedLinks: lang === 'en' ? 'Embed Links' : '埋め込みリンク',
-    mentionEveryone: lang === 'en' ? 'Mention @everyone' : '@everyoneメンション',
-    createPublicThreads: lang === 'en' ? 'Create Public Threads' : '公開スレッドを作成'
+    useExternalApps: en ? 'Use External Apps' : '外部のアプリを使用',
+    attachFiles: en ? 'Attach Files' : 'ファイルを添付',
+    embedLinks: en ? 'Embed Links' : '埋め込みリンク',
+    mentionEveryone: en ? 'Mention @everyone' : '@everyoneメンション',
+    createPublicThreads: en ? 'Create Public Threads' : '公開スレッドを作成'
   }[k] || k)
 
-  const verifLabels = lang === 'en'
+  const verifLabels = en
     ? ['0: None', '1: Low', '2: Medium', '3: High', '4: Highest (Phone)']
     : ['0: なし（危険）', '1: 低（メール認証）', '2: 中（登録5分）', '3: 高（参加10分）', '4: 最高（電話認証）']
-  const filterLabels = lang === 'en'
+  const filterLabels = en
     ? ['0: Disabled', '1: Members without roles', '2: All members (Recommended)']
     : ['0: 無効（危険）', '1: ロールなしのみ', '2: 全メンバーをスキャン（推奨）']
 
@@ -749,53 +778,72 @@ function buildSecurityAuditEmbed (audit, lang = 'ja') {
 
   const fields = [
     {
-      name: lang === 'en' ? '@everyone Risky Permissions' : '1. @everyone の危険な権限',
+      name: en ? '1. @everyone Risky Permissions' : '1. @everyone の危険な権限',
       value: audit.everyoneRisks.length
-        ? audit.everyoneRisks.map(k => `⚠️ **${permName(k)}** が許可されています`).join('\n')
-        : (lang === 'en' ? '✅ No risky permissions enabled on @everyone.' : '✅ `@everyone` に危険な権限はありません。')
+        ? audit.everyoneRisks.map(k => en ? `⚠️ **${permName(k)}** is allowed` : `⚠️ **${permName(k)}** が許可されています`).join('\n')
+        : (en ? '✅ No risky permissions enabled on `@everyone`.' : '✅ `@everyone` に危険な権限はありません。')
     },
     {
-      name: lang === 'en' ? 'Blind-Spot Channels & Overwrites' : '2. 死角チャンネル（VCチャット・フォーラム等）／NSFW 公開チェック',
+      name: en ? '2. Blind-Spot Channels & Public NSFW' : '2. 死角チャンネル（VCチャット・フォーラム等）／NSFW 公開チェック',
       value: clamp([
         audit.channelFindings.length
-          ? audit.channelFindings.slice(0, 8).map(c =>
-            `⚠️ <#${c.id}> (${c.kind}): ${c.explicitAllows.length ? c.explicitAllows.map(permName).join(', ') : '死角チャンネルで @everyone 権限を継承中'}`
-          ).join('\n')
-          : (lang === 'en' ? '✅ No blind-spot channel overwrites found.' : '✅ 権限上書き漏れ・死角チャンネルは検出されませんでした。'),
+          ? audit.channelFindings.slice(0, 8).map(c => {
+            const kind = typeof c.type === 'number' ? channelKindLabel(c.type, lang) : c.kind
+            const detail = c.explicitAllows.length
+              ? c.explicitAllows.map(permName).join(', ')
+              : (en ? 'inherits risky @everyone permissions in blind-spot channel' : '死角チャンネルで @everyone 権限を継承中')
+            return `⚠️ <#${c.id}> (${kind}): ${detail}`
+          }).join('\n')
+          : (en ? '✅ No blind-spot channel overwrites found.' : '✅ 権限上書き漏れ・死角チャンネルは検出されませんでした。'),
         audit.nsfwOpenChannels.length
-          ? `\n🚨 **NSFW（Explicit Filter対象外）が @everyone に公開中**: ${audit.nsfwOpenChannels.slice(0, 5).map(c => `<#${c.id}>`).join(' ')}`
+          ? (en
+              ? `\n🚨 **NSFW (exempt from Explicit Filter) open to @everyone**: ${audit.nsfwOpenChannels.slice(0, 5).map(c => `<#${c.id}>`).join(' ')}`
+              : `\n🚨 **NSFW（Explicit Filter対象外）が @everyone に公開中**: ${audit.nsfwOpenChannels.slice(0, 5).map(c => `<#${c.id}>`).join(' ')}`)
           : ''
       ].filter(Boolean).join('\n'), 1024)
     },
     {
-      name: lang === 'en' ? 'Discord Safety Settings & Webhooks' : '3. Discord 安全設定 ＆ Webhook 棚卸し',
-      value: clamp([
-        `認証レベル: ${audit.verificationLevel !== null ? (verifLabels[audit.verificationLevel] || audit.verificationLevel) : '不明'}`,
-        `不適切メディアフィルタ: ${audit.explicitContentFilter !== null ? (filterLabels[audit.explicitContentFilter] || audit.explicitContentFilter) : '不明'}`,
-        audit.webhooks === null
-          ? 'Webhook 一覧: 確認不可（`ウェブフックの管理` 権限が必要）'
-          : `Webhook 数: **${audit.webhooks.length}件**${audit.webhooks.length > 0 ? `（${audit.webhooks.slice(0, 5).map(w => `\`${w.name}\` <#${w.channelId}>`).join(', ')}）` : ''}`
-      ].join('\n'), 1024)
+      name: en ? '3. Discord Safety Settings & Webhooks' : '3. Discord 安全設定 ＆ Webhook 棚卸し',
+      value: clamp(en
+        ? [
+            `Verification level: ${audit.verificationLevel !== null ? (verifLabels[audit.verificationLevel] || audit.verificationLevel) : 'Unknown'}`,
+            `Explicit media filter: ${audit.explicitContentFilter !== null ? (filterLabels[audit.explicitContentFilter] || audit.explicitContentFilter) : 'Unknown'}`,
+            audit.webhooks === null
+              ? 'Webhooks: unavailable (requires `Manage Webhooks` permission)'
+              : `Webhooks: **${audit.webhooks.length}**${audit.webhooks.length > 0 ? ` (${audit.webhooks.slice(0, 5).map(w => `\`${w.name}\` <#${w.channelId}>`).join(', ')})` : ''}`
+          ].join('\n')
+        : [
+            `認証レベル: ${audit.verificationLevel !== null ? (verifLabels[audit.verificationLevel] || audit.verificationLevel) : '不明'}`,
+            `不適切メディアフィルタ: ${audit.explicitContentFilter !== null ? (filterLabels[audit.explicitContentFilter] || audit.explicitContentFilter) : '不明'}`,
+            audit.webhooks === null
+              ? 'Webhook 一覧: 確認不可（`ウェブフックの管理` 権限が必要）'
+              : `Webhook 数: **${audit.webhooks.length}件**${audit.webhooks.length > 0 ? `（${audit.webhooks.slice(0, 5).map(w => `\`${w.name}\` <#${w.channelId}>`).join(', ')}）` : ''}`
+          ].join('\n'), 1024)
     },
     {
-      name: lang === 'en' ? 'RoboPolice Shield & AutoMod Status' : '4. RoboPolice 防御シールド連携状態',
-      value: [
-        `Discord AutoMod トークン防御: ${audit.tokenCfg.automodRuleId ? `✅ 同期済 (\`${audit.tokenCfg.automodRuleId}\`)` : '⚠️ 未設定（`/altcheck tokenguard automod` で有効化）'}`,
-        `Gemini 判定AIモデレーション: ${audit.shieldCfg.aiModEnabled ? (sokudan.canDecide() ? `✅ 有効（${aiModActionLabelJa(audit.shieldCfg.aiModAction)}／しきい値 ${audit.shieldCfg.aiModThreshold}%）` : '⚠️ 有効（AI Gateway 未接続）') : '⬜ 無効'}`
-      ].join('\n')
+      name: en ? '4. RoboPolice Shield & AutoMod Status' : '4. RoboPolice 防御シールド連携状態',
+      value: (en
+        ? [
+            `Discord AutoMod token shield: ${audit.tokenCfg.automodRuleId ? `✅ Synced (\`${audit.tokenCfg.automodRuleId}\`)` : '⚠️ Not set (enable via `/altcheck tokenguard automod`)'}`,
+            `Gemini Decision AI moderation: ${audit.shieldCfg.aiModEnabled ? (sokudan.canDecide() ? `✅ Enabled (\`${audit.shieldCfg.aiModAction}\` / threshold ${audit.shieldCfg.aiModThreshold}%)` : '⚠️ Enabled (AI Gateway disconnected)') : '⬜ Disabled'}`
+          ]
+        : [
+            `Discord AutoMod トークン防御: ${audit.tokenCfg.automodRuleId ? `✅ 同期済 (\`${audit.tokenCfg.automodRuleId}\`)` : '⚠️ 未設定（`/altcheck tokenguard automod` で有効化）'}`,
+            `Gemini 判定AIモデレーション: ${audit.shieldCfg.aiModEnabled ? (sokudan.canDecide() ? `✅ 有効（${aiModActionLabelJa(audit.shieldCfg.aiModAction)}／しきい値 ${audit.shieldCfg.aiModThreshold}%）` : '⚠️ 有効（AI Gateway 未接続）') : '⬜ 無効'}`
+          ]).join('\n')
     }
   ]
 
   return {
-    title: lang === 'en' ? `🔍 Server Security Audit (${issueCount} item(s) to review)` : `🔍 サーバーセキュリティ診断（要確認 ${issueCount} 件）`,
+    title: en ? `🔍 Server Security Audit (${issueCount} item(s) to review)` : `🔍 サーバーセキュリティ診断（要確認 ${issueCount} 件）`,
     color,
     description: issueCount === 0
-      ? (lang === 'en' ? '✅ Great! No major permission or safety gaps were found.' : '✅ 主要な権限漏れ・設定不足は見つかりませんでした！')
-      : (lang === 'en'
+      ? (en ? '✅ Great! No major permission or safety gaps were found.' : '✅ 主要な権限漏れ・設定不足は見つかりませんでした！')
+      : (en
           ? `Found **${issueCount}** security improvement item(s) to harden this server against freezing/bypass raids.`
           : `サーバー巻き添え凍結・外部アプリ貫通荒らし等に対する **${issueCount} 件** の改善ポイントが見つかりました。`),
     fields,
-    footer: { text: 'RoboPolice Security Audit（読取専用・自動変更なし）' },
+    footer: { text: en ? 'RoboPolice Security Audit (read-only, no changes made)' : 'RoboPolice Security Audit（読取専用・自動変更なし）' },
     timestamp: new Date()
   }
 }
