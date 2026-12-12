@@ -3,6 +3,7 @@
 const pool = require('../db/clients/postgres')
 const replySettings = require('../db/interfaces/postgres/replySettings')
 const altDB = require('../db/interfaces/postgres/altDetection')
+const serverTagRules = require('../db/interfaces/postgres/serverTagRules')
 const dbUpdate = require('../db/interfaces/postgres/update')
 const youtubeDB = require('../db/interfaces/postgres/youtube')
 const mentionLogsDB = require('../db/interfaces/postgres/mentionLogs')
@@ -993,7 +994,7 @@ async function listGuildEmojis ({ guildID = null, q = '', limit = 100, offset = 
 
 async function getGuildSettingsDetail (guildID) {
   if (!guildID) return null
-  const [guildRes, channelsRes, eventLogsRes, replyCfg] = await Promise.all([
+  const [guildRes, channelsRes, eventLogsRes, replyCfg, tagRules] = await Promise.all([
     pool.query('SELECT v.*, g.icon_url FROM v_guilds v JOIN guilds g ON g.id = v.id WHERE v.id = $1', [guildID]),
     pool.query(
       `SELECT id, name, ignored, msg_done, msg_read_count, msg_backfill_at
@@ -1003,7 +1004,8 @@ async function getGuildSettingsDetail (guildID) {
       [guildID]
     ),
     pool.query('SELECT event, channel_id FROM guild_event_logs WHERE guild_id = $1 ORDER BY event ASC', [guildID]),
-    replySettings.getReplySettings(guildID)
+    replySettings.getReplySettings(guildID),
+    serverTagRules.listRules(guildID)
   ])
   const guild = guildRes.rows[0]
   if (!guild) return null
@@ -1059,7 +1061,8 @@ async function getGuildSettingsDetail (guildID) {
     },
     aiTasks,
     channels: channelsRes.rows,
-    eventLogs
+    eventLogs,
+    serverTagRules: tagRules
   }
 }
 
@@ -1237,6 +1240,63 @@ async function updateGuildIgnoredChannel (guildID, payload = {}) {
   return { data: await getGuildSettingsDetail(guildID) }
 }
 
+async function listGuildTagRules (guildID) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  const items = await serverTagRules.listRules(guildID)
+  return { items }
+}
+
+async function createGuildTagRule (guildID, payload = {}) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  const validated = serverTagRules.validateRuleInput({
+    ...payload,
+    createdBy: payload?.createdBy || 'web-console'
+  })
+  if (validated.error) {
+    return { error: validated.error, status: 400 }
+  }
+  try {
+    const rule = await serverTagRules.upsertRule(guildID, validated.value)
+    return { rule, data: await getGuildSettingsDetail(guildID) }
+  } catch (err) {
+    return { error: err.message || 'Failed to save rule', status: err.status || 400 }
+  }
+}
+
+async function updateGuildTagRule (guildID, ruleId, patch = {}) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  const id = Number(ruleId)
+  if (!Number.isInteger(id) || id <= 0) {
+    return { error: 'Invalid rule ID', status: 400 }
+  }
+  try {
+    const rule = await serverTagRules.updateRule(guildID, id, patch)
+    if (!rule) return { error: 'Rule not found', status: 404 }
+    return { rule, data: await getGuildSettingsDetail(guildID) }
+  } catch (err) {
+    return { error: err.message || 'Failed to update rule', status: err.status || 400 }
+  }
+}
+
+async function deleteGuildTagRule (guildID, ruleId) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  const id = Number(ruleId)
+  if (!Number.isInteger(id) || id <= 0) {
+    return { error: 'Invalid rule ID', status: 400 }
+  }
+  const deleted = await serverTagRules.deleteRule(guildID, id)
+  if (!deleted) return { error: 'Rule not found', status: 404 }
+  return { deleted, data: await getGuildSettingsDetail(guildID) }
+}
+
 module.exports = {
   REVIEW_STATUSES,
   PROFILE_STATUSES,
@@ -1265,5 +1325,9 @@ module.exports = {
   updateGuildSettings,
   updateGuildAiModel,
   updateGuildEventLogs,
-  updateGuildIgnoredChannel
+  updateGuildIgnoredChannel,
+  listGuildTagRules,
+  createGuildTagRule,
+  updateGuildTagRule,
+  deleteGuildTagRule
 }

@@ -329,6 +329,50 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
         return sendJson(res, 200, result.data)
       }
 
+      // GET|POST /api/guilds/:guildId/tag-rules
+      const tagRulesMatch = pathname.match(/^\/api\/guilds\/([^/]+)\/tag-rules$/)
+      if (tagRulesMatch) {
+        const gId = decodeSegment(tagRulesMatch[1])
+        if (!gId) return sendJson(res, 400, { error: 'Invalid guild ID' })
+        if (method === 'GET') {
+          const result = await queries.listGuildTagRules(gId)
+          if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+          return sendJson(res, 200, result)
+        }
+        if (method === 'POST') {
+          const body = await readJsonBody(req)
+          const result = await queries.createGuildTagRule(gId, body)
+          if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+          broadcast({ type: 'guildSettingsUpdated', guildID: gId })
+          return sendJson(res, 201, { rule: result.rule, ...result.data })
+        }
+        return sendJson(res, 405, { error: 'Method not allowed' })
+      }
+
+      // PATCH|DELETE /api/guilds/:guildId/tag-rules/:ruleId
+      const tagRuleItemMatch = pathname.match(/^\/api\/guilds\/([^/]+)\/tag-rules\/(\d+)$/)
+      if (tagRuleItemMatch) {
+        const gId = decodeSegment(tagRuleItemMatch[1])
+        const ruleId = Number(tagRuleItemMatch[2])
+        if (!gId || !Number.isInteger(ruleId) || ruleId <= 0) {
+          return sendJson(res, 400, { error: 'Invalid parameters' })
+        }
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req)
+          const result = await queries.updateGuildTagRule(gId, ruleId, body)
+          if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+          broadcast({ type: 'guildSettingsUpdated', guildID: gId })
+          return sendJson(res, 200, { rule: result.rule, ...result.data })
+        }
+        if (method === 'DELETE') {
+          const result = await queries.deleteGuildTagRule(gId, ruleId)
+          if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+          broadcast({ type: 'guildSettingsUpdated', guildID: gId })
+          return sendJson(res, 200, { deleted: result.deleted, ...result.data })
+        }
+        return sendJson(res, 405, { error: 'Method not allowed' })
+      }
+
       return sendJson(res, 404, { error: 'API route not found' })
     } catch (e) {
       if (e.status) return sendJson(res, e.status, { error: e.message })

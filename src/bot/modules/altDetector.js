@@ -351,7 +351,8 @@ async function fetchRestUserProfile (userID, now = Date.now()) {
         username: raw.username || null,
         globalName: raw.global_name || raw.globalName || null,
         avatarHash,
-        avatarURL
+        avatarURL,
+        primaryGuild: raw.primary_guild || raw.primaryGuild || null
       }
       setBoundedRestUser(userID, { user, expiresAt: now + REST_USER_CACHE_TTL_MS })
       return user

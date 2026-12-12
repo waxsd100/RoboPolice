@@ -1,7 +1,9 @@
 const Eris = require('eris')
 const altDetector = require('../modules/altDetector')
 const crossServerBan = require('../modules/crossServerBan')
+const serverTagGuard = require('../modules/serverTagGuard')
 const altDB = require('../../db/interfaces/postgres/altDetection')
+const serverTagRules = require('../../db/interfaces/postgres/serverTagRules')
 const { EMBED_COLORS } = require('../utils/constants')
 const { getEmbedFooter } = require('../utils/embeds')
 const { isGatewayConfigured } = require('../utils/aiGateway')
@@ -18,7 +20,8 @@ function parseUserID (raw) {
 
 function getSubcommand (interaction) {
   const opts = interaction.data?.options || []
-  const sub = opts.find(o => o.type === Eris.Constants.ApplicationCommandOptionTypes.SUB_COMMAND || Array.isArray(o.options))
+  const { SUB_COMMAND, SUB_COMMAND_GROUP } = Eris.Constants.ApplicationCommandOptionTypes
+  const sub = opts.find(o => o.type === SUB_COMMAND || o.type === SUB_COMMAND_GROUP || Array.isArray(o.options))
   return sub || null
 }
 
@@ -336,6 +339,17 @@ async function handleConfig (interaction, guild, sub) {
     ? offenderRoles.map(id => `<@&${id}> (\`${id}\`)`).join(', ')
     : (lang === 'en' ? 'None' : 'なし')
 
+  const activeTagRules = await serverTagGuard.getActiveRules(guild.id)
+  const tagGuardSummary = !serverTagGuard.isGloballyEnabled()
+    ? (lang === 'en' ? '⬜ Globally disabled (`SERVER_TAG_GUARD=false`)' : '⬜ グローバル無効（`SERVER_TAG_GUARD=false`）')
+    : activeTagRules.length > 0
+      ? (lang === 'en'
+          ? `✅ **${activeTagRules.length} active rule(s)** (view with \`/altcheck tagrule list\`)`
+          : `✅ **有効ルール ${activeTagRules.length} 件**（詳細は \`/altcheck tagrule list\` または Web コンソールで確認）`)
+      : (lang === 'en'
+          ? '⬜ No rules configured yet (add via `/altcheck tagrule add` or Web Console)'
+          : '⬜ ルール未設定（`/altcheck tagrule add` または Web コンソールで追加できます）')
+
   const lines = [
     lang === 'en' ? `Automatic alt-account detection: ${statusText}` : `自動サブ垢検知: ${statusText}`,
     lang === 'en'
@@ -345,11 +359,14 @@ async function handleConfig (interaction, guild, sub) {
       ? `Offender roles (treated like BAN/kick): ${offenderRolesText}`
       : `違反者扱いロール（BAN/キック同等に照合）: ${offenderRolesText}`,
     lang === 'en'
+      ? `Watched Server Tag rules: ${tagGuardSummary}`
+      : `サーバータグ監視ルール: ${tagGuardSummary}`,
+    lang === 'en'
       ? `AI precision review: ${isGatewayConfigured() ? `Available (2-stage hybrid — Stage 1 is 0 AI cost; auto AI cap: ${dailyCap === 0 ? 'unlimited' : `${dailyCap}/day`})` : 'Unavailable (heuristic-only fallback)'}`
       : `AI 精密判定: ${isGatewayConfigured() ? `利用可能（2段階方式: 第1段階はAIコスト0・自動AI上限 ${dailyCap === 0 ? '無制限' : `1日${dailyCap}回`}）` : '未接続（ルール判定フォールバックのみ）'}`,
     lang === 'en'
-      ? 'Action on detection: **Alert only to moderator channel** (no automatic ban/kick/timeout).'
-      : '検知時の動作: **モデレーター専用チャンネルへの注意アラート通知のみ**（自動BAN/キックなし）'
+      ? 'Action on alt detection: **Alert only to moderator channel** (no automatic ban/kick/timeout; per-server Server Tag rules execute their configured action).'
+      : '検知時の動作: サブ垢検知は **モデレーター専用チャンネルへの通知のみ**（サーバータグ監視はサーバー別に設定されたルールに従って動作）'
   ]
   if (globalOff) {
     lines.push(lang === 'en'
@@ -357,28 +374,41 @@ async function handleConfig (interaction, guild, sub) {
       : '⚠️ BOT 運営側で環境変数 `ALT_DETECTION=false` が設定されているため、自動検知は一時停止中です。')
   }
 
+  const fields = []
+  if (activeTagRules.length > 0) {
+    fields.push({
+      name: lang === 'en' ? `Active Server Tag Rules (${activeTagRules.length})` : `有効なサーバータグ監視ルール（${activeTagRules.length}件）`,
+      value: clamp(activeTagRules.slice(0, 6).map(r => `・${serverTagGuard.formatRuleSummary(r, lang)}`).join('\n'), 1024)
+    })
+  }
+  fields.push({
+    name: lang === 'en' ? 'Available Commands' : '使えるコマンド',
+    value: lang === 'en'
+      ? [
+          '・`/altcheck find user:<target>` — Search for alt candidates across all channels',
+          '・`/altcheck scan` — Scan all channels for suspicious alt pairs',
+          '・`/altcheck compare user1:<A> user2:<B>` — Directly compare two accounts',
+          '・`/altcheck tagrule add|list|remove` — Manage Server Tag watch rules for this server',
+          '・`/altcheck tagscan [enforce:True/False]` — Scan members matching Server Tag rules',
+          '・`/altcheck alerts` — View recent alert history',
+          '・`/altcheck config enabled:<True/False>` — Toggle automatic alt detection'
+        ].join('\n')
+      : [
+          '・`/altcheck find user:<対象>` — 全チャンネルを横断して特定ユーザーのサブ垢候補を探す',
+          '・`/altcheck scan` — 全チャンネルを横断スキャンしてサブ垢候補ペアを探す',
+          '・`/altcheck compare user1:<A> user2:<B>` — 全チャンネルの発言をもとに2つのアカウントを直接比較する',
+          '・`/altcheck tagrule add|list|remove` — このサーバーのサーバータグ監視ルールを追加・一覧・削除する',
+          '・`/altcheck tagscan [enforce:True/False]` — サーバータグ監視ルールに一致する在籍メンバーを一括スキャンする',
+          '・`/altcheck alerts` — 最近のアラート履歴を表示する',
+          '・`/altcheck config enabled:<True/False>` — 自動サブ垢検知のオン／オフを切り替える'
+        ].join('\n')
+  })
+
   const embed = {
-    title: lang === 'en' ? '🛡️ Alt-Account Detection Settings' : '🛡️ AI サブ垢検知の設定',
+    title: lang === 'en' ? '🛡️ Alt-Account Detection Settings' : '🛡️ AI サブ垢検知・タグ監視の設定',
     color: enabled ? EMBED_COLORS.GREEN : EMBED_COLORS.PURPLED_BLUE,
     description: lines.join('\n'),
-    fields: [{
-      name: lang === 'en' ? 'Available Commands' : '使えるコマンド',
-      value: lang === 'en'
-        ? [
-            '・`/altcheck find user:<target>` — Search for alt candidates for a user across all channels',
-            '・`/altcheck scan` — Scan all channels in the server for suspicious alt pairs',
-            '・`/altcheck compare user1:<A> user2:<B>` — Directly compare two accounts across all channels',
-            '・`/altcheck alerts` — View recent alert history',
-            '・`/altcheck config enabled:<True/False>` — Toggle automatic detection'
-          ].join('\n')
-        : [
-            '・`/altcheck find user:<対象>` — 全チャンネルを横断して特定ユーザーのサブ垢候補を探す',
-            '・`/altcheck scan` — 全チャンネルを横断スキャンしてサブ垢候補ペアを探す',
-            '・`/altcheck compare user1:<A> user2:<B>` — 全チャンネルの発言をもとに2つのアカウントを直接比較する',
-            '・`/altcheck alerts` — 最近のアラート履歴を表示する',
-            '・`/altcheck config enabled:<True/False>` — 自動検知のオン／オフを切り替える'
-          ].join('\n')
-    }],
+    fields,
     footer: getEmbedFooter(global.bot.user),
     timestamp: new Date()
   }
@@ -424,11 +454,254 @@ async function handleAlerts (interaction, guild, sub) {
   }).catch(() => {})
 }
 
+async function handleTagRule (interaction, guild, group) {
+  const lang = langOf(interaction)
+  const sub = group?.options?.[0]
+  if (!sub) {
+    return interaction.createMessage({
+      content: pick(interaction, {
+        ja: '`/altcheck tagrule add`・`list`・`remove` のいずれかを指定してください。',
+        en: 'Please specify one of `/altcheck tagrule add`, `list`, or `remove`.'
+      }),
+      flags: EPHEMERAL
+    }).catch(() => {})
+  }
+
+  if (sub.name === 'list') {
+    const dbRules = await serverTagRules.listRules(guild.id)
+    const envRules = serverTagGuard.envFallbackRules(guild.id)
+      .filter(er => !dbRules.some(dr => dr.matchType === er.matchType && dr.matchValue === er.matchValue))
+    const allRules = [...dbRules, ...envRules]
+
+    if (!allRules.length) {
+      return interaction.createMessage({
+        embeds: [{
+          title: lang === 'en' ? '🏷️ Server Tag Watch Rules' : '🏷️ サーバータグ監視ルール一覧',
+          color: EMBED_COLORS.PURPLED_BLUE,
+          description: lang === 'en'
+            ? 'No Server Tag watch rules are configured for this server yet.\nAdd one with `/altcheck tagrule add target:<server_id_or_tag> [role:<@role>] [delay_min:30] [delay_max:300]` or in the Web Operations Console.'
+            : 'このサーバーにはまだサーバータグ監視ルールが設定されていません。\n`/altcheck tagrule add target:<サーバーIDまたはタグ> [role:<@ロール>] [delay_min:30] [delay_max:300]` または Web 運用コンソールから追加できます。',
+          footer: getEmbedFooter(global.bot.user),
+          timestamp: new Date()
+        }],
+        allowedMentions: NO_PINGS
+      }).catch(() => {})
+    }
+
+    const lines = allRules.map(r => `・${serverTagGuard.formatRuleSummary(r, lang)}`)
+    return interaction.createMessage({
+      embeds: [{
+        title: lang === 'en' ? `🏷️ Server Tag Watch Rules (${allRules.length})` : `🏷️ サーバータグ監視ルール一覧（${allRules.length}件）`,
+        color: EMBED_COLORS.GREEN,
+        description: clamp(lines.join('\n'), 4000),
+        footer: getEmbedFooter(global.bot.user),
+        timestamp: new Date()
+      }],
+      allowedMentions: NO_PINGS
+    }).catch(() => {})
+  }
+
+  if (sub.name === 'add') {
+    const rawTarget = String(getOption(sub, 'target') || '').trim()
+    const rawMatchType = getOption(sub, 'match_type')
+    const matchType = rawMatchType || (serverTagRules.SNOWFLAKE_RE.test(rawTarget) ? 'guild_id' : 'tag_text')
+    const roleId = getOption(sub, 'role') || null
+    const rawAction = getOption(sub, 'action')
+    const action = rawAction || (roleId ? 'role' : 'alert')
+    const delayMinSec = getOption(sub, 'delay_min')
+    const delayMaxSec = getOption(sub, 'delay_max')
+    const note = getOption(sub, 'note')
+    const actorId = interaction.member?.user?.id || interaction.member?.id || interaction.user?.id || null
+
+    const validated = serverTagRules.validateRuleInput({
+      matchType,
+      matchValue: rawTarget,
+      action,
+      roleId,
+      delayMinSec,
+      delayMaxSec,
+      note,
+      enabled: true,
+      createdBy: actorId ? `discord:${actorId}` : null
+    })
+    if (validated.error) {
+      return interaction.createMessage({
+        content: lang === 'en'
+          ? `❌ Invalid rule: ${validated.error}`
+          : `❌ ルール設定エラー: ${validated.error}`,
+        flags: EPHEMERAL
+      }).catch(() => {})
+    }
+
+    const saved = await serverTagRules.upsertRule(guild.id, validated.value)
+
+    const warnings = []
+    if (saved.action === 'role') {
+      const role = guild.roles?.get?.(saved.roleId)
+      if (!role) {
+        warnings.push(lang === 'en'
+          ? `⚠️ Role \`${saved.roleId}\` was not found in this server.`
+          : `⚠️ 指定ロール \`${saved.roleId}\` はこのサーバーに見つかりませんでした。`)
+      } else if (role.managed) {
+        warnings.push(lang === 'en'
+          ? `⚠️ <@&${saved.roleId}> is a managed/integration role and cannot be assigned by bots.`
+          : `⚠️ <@&${saved.roleId}> は連携/管理ロールのため BOT から付与できません。`)
+      }
+    }
+
+    const descLines = [
+      serverTagGuard.formatRuleSummary(saved, lang),
+      ...warnings,
+      lang === 'en'
+        ? '\nRun `/altcheck tagscan` to scan existing members immediately.'
+        : '\n既存メンバーにも適用する場合は `/altcheck tagscan` を実行してください。'
+    ]
+
+    return interaction.createMessage({
+      embeds: [{
+        title: lang === 'en' ? '✅ Server Tag Watch Rule Saved' : '✅ サーバータグ監視ルールを保存しました',
+        color: warnings.length ? EMBED_COLORS.YELLOW_ORANGE : EMBED_COLORS.GREEN,
+        description: clamp(descLines.join('\n'), 4000),
+        footer: getEmbedFooter(global.bot.user),
+        timestamp: new Date()
+      }],
+      allowedMentions: NO_PINGS
+    }).catch(() => {})
+  }
+
+  if (sub.name === 'remove') {
+    const rawTarget = String(getOption(sub, 'target') || '').trim()
+    let removed = null
+    const idMatch = rawTarget.match(/^#?(\d{1,12})$/)
+    if (idMatch) {
+      removed = await serverTagRules.deleteRule(guild.id, Number(idMatch[1]))
+    }
+    if (!removed && serverTagRules.SNOWFLAKE_RE.test(rawTarget)) {
+      removed = await serverTagRules.deleteRuleByMatch(guild.id, 'guild_id', rawTarget)
+    }
+    if (!removed && rawTarget) {
+      removed = await serverTagRules.deleteRuleByMatch(guild.id, 'tag_text', rawTarget)
+    }
+
+    if (!removed) {
+      return interaction.createMessage({
+        content: lang === 'en'
+          ? `No matching Server Tag rule was found for \`${rawTarget}\`. Run \`/altcheck tagrule list\` to view rule IDs.`
+          : `\`${rawTarget}\` に一致するサーバータグ監視ルールは見つかりませんでした。\`/altcheck tagrule list\` でルールIDを確認してください。`,
+        flags: EPHEMERAL
+      }).catch(() => {})
+    }
+
+    return interaction.createMessage({
+      embeds: [{
+        title: lang === 'en' ? '🗑️ Server Tag Watch Rule Removed' : '🗑️ サーバータグ監視ルールを削除しました',
+        color: EMBED_COLORS.YELLOW_ORANGE,
+        description: serverTagGuard.formatRuleSummary(removed, lang),
+        footer: getEmbedFooter(global.bot.user),
+        timestamp: new Date()
+      }],
+      allowedMentions: NO_PINGS
+    }).catch(() => {})
+  }
+
+  return interaction.createMessage({
+    content: pick(interaction, {
+      ja: '不明なサブコマンドです。`add`・`list`・`remove` のいずれかを指定してください。',
+      en: 'Unknown subcommand. Please use `add`, `list`, or `remove`.'
+    }),
+    flags: EPHEMERAL
+  }).catch(() => {})
+}
+
+async function handleTagScan (interaction, guild, sub) {
+  const lang = langOf(interaction)
+  const enforceOpt = getOption(sub, 'enforce')
+  const enforce = typeof enforceOpt === 'boolean' ? enforceOpt : true
+
+  let deferred = false
+  if (typeof interaction.defer === 'function') {
+    await interaction.defer().catch(() => {})
+    deferred = true
+  }
+
+  const activeRules = await serverTagGuard.getActiveRules(guild.id)
+  if (!serverTagGuard.isGloballyEnabled() || !activeRules.length) {
+    return sendReply(interaction, {
+      embeds: [{
+        title: lang === 'en' ? '🏷️ Watched Server Tag Scan' : '🏷️ 要注意サーバータグ一括スキャン',
+        color: EMBED_COLORS.PURPLED_BLUE,
+        description: lang === 'en'
+          ? (!serverTagGuard.isGloballyEnabled()
+              ? 'Server Tag Guard is globally disabled (`SERVER_TAG_GUARD=false`).'
+              : 'No active Server Tag watch rules are configured for this server. Add one with `/altcheck tagrule add` or via the Web Operations Console.')
+          : (!serverTagGuard.isGloballyEnabled()
+              ? 'サーバータグ監視は環境変数 `SERVER_TAG_GUARD=false` により無効化されています。'
+              : 'このサーバーには有効なサーバータグ監視ルールが設定されていません。`/altcheck tagrule add` または Web 運用コンソールからルールを追加してください。'),
+        footer: getEmbedFooter(global.bot.user),
+        timestamp: new Date()
+      }]
+    }, deferred)
+  }
+
+  const res = await serverTagGuard.scanGuildForWatchedTags(guild, { enforce, notify: enforce })
+  const modeLabel = enforce
+    ? (lang === 'en' ? 'Enforce per-rule action (random delay for role rules / immediate alert for alert rules)' : '各ルールに従って実行（ロール付与はランダム遅延予約／通知ルールは即時通知）')
+    : (lang === 'en' ? 'Dry-run scan only (no roles modified)' : '確認のみ（ロール変更・通知なし）')
+
+  if (!res.matches.length) {
+    return sendReply(interaction, {
+      embeds: [{
+        title: lang === 'en' ? '🏷️ Watched Server Tag Scan' : '🏷️ 要注意サーバータグ一括スキャン結果',
+        color: EMBED_COLORS.GREEN,
+        description: lang === 'en'
+          ? `Scanned **${res.scanned}** member(s) against **${activeRules.length}** active rule(s).\nNo non-exempt members are currently wearing a matching server tag.`
+          : `在籍メンバー **${res.scanned} 人**を **${activeRules.length} 件**の有効ルールでスキャンしました。\n現在、該当するサーバータグを付けている対象メンバーは見つかりませんでした。`,
+        fields: [{ name: lang === 'en' ? 'Mode' : 'モード', value: modeLabel }],
+        footer: getEmbedFooter(global.bot.user),
+        timestamp: new Date()
+      }]
+    }, deferred)
+  }
+
+  const matchLines = res.matches.slice(0, 15).map(m => {
+    const tagPart = m.primaryGuild?.tag ? ` [${m.primaryGuild.tag}]` : ''
+    const ruleTag = m.rule?.id ? `#${m.rule.id}` : (m.rule?.matchValue || '')
+    let statusPart
+    if (!enforce) statusPart = lang === 'en' ? 'detected (dry-run)' : '検知のみ'
+    else if (m.scheduled) statusPart = lang === 'en' ? `scheduled (${serverTagGuard.formatDelayEn(m.delayMs)})` : `付与予約（${serverTagGuard.formatDelayJa(m.delayMs)}）`
+    else if (m.roleResult?.status === 'applied') statusPart = lang === 'en' ? 'role applied' : '処罰ロール付与済み'
+    else if (m.roleResult?.status === 'alert_only') statusPart = lang === 'en' ? 'alerted only' : '通知のみ実行'
+    else if (m.roleResult?.status === 'already_has_role') statusPart = lang === 'en' ? 'already has role' : '既付与'
+    else statusPart = lang === 'en' ? `skipped (${m.roleResult?.status || 'unknown'})` : `未付与（${m.roleResult?.status || '不明'}）`
+    return `・<@${m.userID}> (${m.username}) — \`${m.primaryGuild?.guildID || m.rule?.matchValue}\`${tagPart} [rule ${ruleTag}] → **${statusPart}**`
+  })
+  if (res.matches.length > 15) {
+    matchLines.push(lang === 'en' ? `…and ${res.matches.length - 15} more.` : `…他 ${res.matches.length - 15} 人`)
+  }
+
+  return sendReply(interaction, {
+    embeds: [{
+      title: lang === 'en' ? `🏷️ Watched Server Tag Scan (${res.matches.length} matched)` : `🏷️ 要注意サーバータグ一括スキャン結果（${res.matches.length} 人検出）`,
+      color: EMBED_COLORS.RED,
+      description: lang === 'en'
+        ? `Scanned **${res.scanned}** member(s) against **${activeRules.length}** active rule(s).\nScheduled: **${res.scheduled}** / Applied: **${res.enforced}** / Alert-only: **${res.alertedOnly}** / Already restricted: **${res.alreadyRestricted}** / Failed: **${res.failed}**`
+        : `在籍メンバー **${res.scanned} 人**を **${activeRules.length} 件**の有効ルールでスキャンしました。\nランダム遅延予約: **${res.scheduled} 人** ／ 即時付与: **${res.enforced} 人** ／ 通知のみ: **${res.alertedOnly} 人** ／ 既付与: **${res.alreadyRestricted} 人** ／ 未付与・失敗: **${res.failed} 人**`,
+      fields: [
+        { name: lang === 'en' ? 'Mode' : 'モード', value: modeLabel },
+        { name: lang === 'en' ? 'Matched Members' : '検出メンバー一覧', value: clamp(matchLines.join('\n'), 1024) }
+      ],
+      footer: getEmbedFooter(global.bot.user),
+      timestamp: new Date()
+    }]
+  }, deferred)
+}
+
 module.exports = {
   name: 'altcheck',
   userPerms: ['banMembers'],
   subcommandPerms: {
-    config: { userPerms: ['manageGuild'] }
+    config: { userPerms: ['manageGuild'] },
+    tagrule: { userPerms: ['manageGuild'] }
   },
   parseUserID,
   func: async interaction => {
@@ -454,6 +727,10 @@ module.exports = {
         return handleConfig(interaction, guild, sub)
       case 'alerts':
         return handleAlerts(interaction, guild, sub)
+      case 'tagrule':
+        return handleTagRule(interaction, guild, sub)
+      case 'tagscan':
+        return handleTagScan(interaction, guild, sub)
       default:
         return handleConfig(interaction, guild, sub)
     }

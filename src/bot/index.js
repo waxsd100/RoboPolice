@@ -71,6 +71,7 @@ async function init () {
         global.logger?.warn?.(`[WEB-SYNC]: Failed to refresh guild settings cache for ${msg.guildID}: ${err.message}`)
       })
       require('../db/interfaces/postgres/altDetection').resetCache(msg.guildID)
+      require('../db/interfaces/postgres/serverTagRules').resetCache(msg.guildID)
     }
   })
 

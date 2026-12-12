@@ -1345,8 +1345,97 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
 }
 installAltDetectionStore()
 
+// Replaces the server tag rules store (serverTagRules.js) with an in-memory one so no unit test
+// reaches Postgres unless restoreServerTagRuleStore() is called.
+const realServerTagRuleStore = { ...require('../../src/db/interfaces/postgres/serverTagRules') }
+function restoreServerTagRuleStore () {
+  Object.assign(require('../../src/db/interfaces/postgres/serverTagRules'), realServerTagRuleStore)
+}
+function installServerTagRuleStore (initialRules = []) {
+  const store = require('../../src/db/interfaces/postgres/serverTagRules')
+  let nextId = 1
+  const rules = []
+  for (const r of Array.isArray(initialRules) ? initialRules : []) {
+    const guildID = String(r.guildID || r.guild_id || '')
+    const validated = store.validateRuleInput(r)
+    if (!guildID || validated.error) continue
+    const id = Number.isInteger(r.id) && r.id > 0 ? r.id : nextId++
+    if (id >= nextId) nextId = id + 1
+    rules.push({
+      id,
+      guildID,
+      ...validated.value,
+      createdAt: r.createdAt ? new Date(r.createdAt) : new Date(),
+      updatedAt: r.updatedAt ? new Date(r.updatedAt) : new Date()
+    })
+  }
+  store.resetCache = () => {}
+  store.listRules = async (guildID, { enabledOnly = false } = {}) => rules
+    .filter(r => r.guildID === String(guildID) && (!enabledOnly || r.enabled))
+    .sort((a, b) => a.id - b.id)
+    .map(r => ({ ...r }))
+  store.getRuleById = async (guildID, id) => {
+    const numId = Number(id)
+    const hit = rules.find(r => r.guildID === String(guildID) && r.id === numId)
+    return hit ? { ...hit } : null
+  }
+  store.upsertRule = async (guildID, input = {}) => {
+    if (!guildID) throw Object.assign(new Error('guildID is required'), { status: 400 })
+    const validated = store.validateRuleInput(input)
+    if (validated.error) throw Object.assign(new Error(validated.error), { status: 400 })
+    const v = validated.value
+    const gId = String(guildID)
+    const existing = rules.find(r => r.guildID === gId && r.matchType === v.matchType && r.matchValue === v.matchValue)
+    const now = new Date()
+    if (existing) {
+      Object.assign(existing, v, { createdBy: v.createdBy || existing.createdBy, updatedAt: now })
+      return { ...existing }
+    }
+    const row = { id: nextId++, guildID: gId, ...v, createdAt: now, updatedAt: now }
+    rules.push(row)
+    return { ...row }
+  }
+  store.updateRule = async (guildID, id, patch = {}) => {
+    const numId = Number(id)
+    if (!guildID || !Number.isInteger(numId) || numId <= 0) {
+      throw Object.assign(new Error('Invalid rule ID'), { status: 400 })
+    }
+    const gId = String(guildID)
+    const existing = rules.find(r => r.guildID === gId && r.id === numId)
+    if (!existing) return null
+    const validated = store.validateRuleInput(patch, { existing })
+    if (validated.error) throw Object.assign(new Error(validated.error), { status: 400 })
+    const v = validated.value
+    const clash = rules.find(r => r.guildID === gId && r.id !== numId && r.matchType === v.matchType && r.matchValue === v.matchValue)
+    if (clash) {
+      throw Object.assign(new Error('A rule with the same matchType and matchValue already exists in this server'), { status: 409 })
+    }
+    Object.assign(existing, v, { createdBy: v.createdBy || existing.createdBy, updatedAt: new Date() })
+    return { ...existing }
+  }
+  store.deleteRule = async (guildID, id) => {
+    const numId = Number(id)
+    const idx = rules.findIndex(r => r.guildID === String(guildID) && r.id === numId)
+    if (idx === -1) return null
+    const [removed] = rules.splice(idx, 1)
+    return { ...removed }
+  }
+  store.deleteRuleByMatch = async (guildID, matchType, matchValue) => {
+    const normalized = store.normalizeMatchValue(matchType, matchValue)
+    if (!normalized) return null
+    const idx = rules.findIndex(r => r.guildID === String(guildID) && r.matchType === matchType && r.matchValue === normalized)
+    if (idx === -1) return null
+    const [removed] = rules.splice(idx, 1)
+    return { ...removed }
+  }
+  return { rules }
+}
+installServerTagRuleStore()
+
 module.exports.installEmbeddingModel = installEmbeddingModel
 module.exports.installReplyLengthStore = installReplyLengthStore
 module.exports.installMentionLogStore = installMentionLogStore
 module.exports.installAltDetectionStore = installAltDetectionStore
 module.exports.restoreAltDetectionStore = restoreAltDetectionStore
+module.exports.installServerTagRuleStore = installServerTagRuleStore
+module.exports.restoreServerTagRuleStore = restoreServerTagRuleStore

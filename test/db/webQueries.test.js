@@ -185,5 +185,28 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
 
     const unignored = await queries.updateGuildIgnoredChannel(gId, { channelId: chId, ignored: false })
     assert.equal(unignored.data.channels.find(c => c.id === chId).ignored, false)
+
+    const createdRule = await queries.createGuildTagRule(gId, {
+      matchType: 'guild_id',
+      matchValue: '777777777777777777',
+      action: 'role',
+      roleId: '888888888888888888',
+      delayMinSec: 45,
+      delayMaxSec: 180,
+      note: 'PGテストルール'
+    })
+    assert.equal(createdRule.rule.matchValue, '777777777777777777')
+    assert.equal(createdRule.data.serverTagRules.length, 1)
+
+    const listedRules = await queries.listGuildTagRules(gId)
+    assert.equal(listedRules.items.length, 1)
+
+    const toggledRule = await queries.updateGuildTagRule(gId, createdRule.rule.id, { enabled: false, note: '更新メモ' })
+    assert.equal(toggledRule.rule.enabled, false)
+    assert.equal(toggledRule.rule.note, '更新メモ')
+
+    const deletedRule = await queries.deleteGuildTagRule(gId, createdRule.rule.id)
+    assert.equal(deletedRule.deleted.id, createdRule.rule.id)
+    assert.equal(deletedRule.data.serverTagRules.length, 0)
   })
 })
