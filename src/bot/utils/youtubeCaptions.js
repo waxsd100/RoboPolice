@@ -235,8 +235,28 @@ async function fetchVideoCaptions (videoID, { fetchImpl = fetch, cache = aiCache
     if (!watchRes.ok) {
       return { utterances: [], isAuto: false, source: 'none' }
     }
-    const player = extractPlayerResponse(await watchRes.text())
-    const track = pickJapaneseTrack(player)
+    const watchHtml = await watchRes.text()
+    const zenoh = require('../../miscellaneous/zenoh')
+    let track
+    if (zenoh.isWorkerEnabled()) {
+      const resp = await zenoh.queryWorker('robopolice/worker/text/parse', {
+        op: 'youtube_extract_track',
+        html: watchHtml
+      })
+      if (resp && typeof resp === 'object' && Object.prototype.hasOwnProperty.call(resp, 'track') && !resp.error) {
+        track = resp.track && isAllowedCaptionUrl(resp.track.baseUrl)
+          ? {
+              baseUrl: resp.track.baseUrl,
+              isAuto: Boolean(resp.track.isAuto),
+              languageCode: String(resp.track.languageCode || 'ja')
+            }
+          : null
+      }
+    }
+    if (track === undefined) {
+      const player = extractPlayerResponse(watchHtml)
+      track = pickJapaneseTrack(player)
+    }
     if (!track) {
       await cache.setJson(key, { utterances: [], isAuto: false, unavailable: true }, NEGATIVE_CACHE_TTL_SECONDS)
       return { utterances: [], isAuto: false, source: 'none' }
@@ -252,12 +272,26 @@ async function fetchVideoCaptions (videoID, { fetchImpl = fetch, cache = aiCache
       return { utterances: [], isAuto: track.isAuto, source: 'none' }
     }
     const body = await capRes.text()
-    let cues = []
-    if (body.trimStart().startsWith('{')) {
-      try { cues = parseJson3Captions(JSON.parse(body)) } catch (_) {}
+    let utterances = null
+    if (zenoh.isWorkerEnabled()) {
+      const resp = await zenoh.queryWorker('robopolice/worker/text/parse', {
+        op: 'youtube_parse_captions',
+        body,
+        maxUtterances
+      })
+      if (Array.isArray(resp?.utterances)) {
+        utterances = resp.utterances
+          .filter(u => typeof u === 'string' && !looksLikeInjection(u) && !isUnsafeMinorContent(u))
+      }
     }
-    if (!cues.length) cues = parseXmlCaptions(body)
-    const utterances = buildSpokenUtterances(cues, { maxUtterances })
+    if (utterances === null) {
+      let cues = []
+      if (body.trimStart().startsWith('{')) {
+        try { cues = parseJson3Captions(JSON.parse(body)) } catch (_) {}
+      }
+      if (!cues.length) cues = parseXmlCaptions(body)
+      utterances = buildSpokenUtterances(cues, { maxUtterances })
+    }
     await cache.setJson(
       key,
       { utterances, isAuto: track.isAuto, unavailable: utterances.length === 0 },

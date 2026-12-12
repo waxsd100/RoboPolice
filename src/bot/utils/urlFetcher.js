@@ -204,8 +204,23 @@ function decodeBody (buffer, contentType) {
 async function fetchPageText (rawUrl, { isBlocked = isBlockedAddress } = {}) {
   const res = await fetchChecked(rawUrl, KINDS.page, isBlocked)
   const body = decodeBody(res.body, res.contentType)
-  const text = /html/i.test(res.contentType) ? htmlToText(body) : body.trim()
-  return { url: res.url, text: text.slice(0, MAX_TEXT_CHARS) }
+  if (/html/i.test(res.contentType)) {
+    if (body.length >= 4096) {
+      const zenoh = require('../../miscellaneous/zenoh')
+      if (zenoh.isWorkerEnabled()) {
+        const resp = await zenoh.queryWorker('robopolice/worker/text/parse', {
+          op: 'html_to_text',
+          html: body,
+          maxChars: MAX_TEXT_CHARS
+        })
+        if (typeof resp?.text === 'string') {
+          return { url: res.url, text: resp.text.slice(0, MAX_TEXT_CHARS) }
+        }
+      }
+    }
+    return { url: res.url, text: htmlToText(body).slice(0, MAX_TEXT_CHARS) }
+  }
+  return { url: res.url, text: body.trim().slice(0, MAX_TEXT_CHARS) }
 }
 
 // The page's HTML, decoded, for readers that need its structure (wikiKnowledge.js).

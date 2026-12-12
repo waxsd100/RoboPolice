@@ -397,7 +397,7 @@ pub struct Message {
     pub event_ts: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ScorePairItem {
     pub id: String,
@@ -410,12 +410,32 @@ pub struct ScorePairItem {
     pub suspect_centroid: Option<Vec<f64>>,
     pub candidate_centroid: Option<Vec<f64>>,
     pub impostor_messages: Option<Vec<Vec<Message>>>,
+    #[serde(default)]
+    pub suspect_profile_ref: Option<usize>,
+    #[serde(default)]
+    pub candidate_profile_ref: Option<usize>,
+    #[serde(default)]
+    pub suspect_messages_ref: Option<usize>,
+    #[serde(default)]
+    pub candidate_messages_ref: Option<usize>,
+    #[serde(default)]
+    pub suspect_centroid_ref: Option<usize>,
+    #[serde(default)]
+    pub candidate_centroid_ref: Option<usize>,
+    #[serde(default)]
+    pub impostor_messages_refs: Option<Vec<usize>>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ScoreBatchRequest {
     pub now_ms: i64,
+    #[serde(default)]
+    pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub message_lists: Vec<Vec<Message>>,
+    #[serde(default)]
+    pub centroids: Vec<Vec<f64>>,
     #[serde(default)]
     pub items: Vec<ScorePairItem>,
 }
@@ -1095,7 +1115,7 @@ struct ServerCommonAnchors {
     mentions: HashSet<String>,
 }
 
-fn build_server_common_anchors(impostor_messages: Option<&[Vec<Message>]>) -> ServerCommonAnchors {
+fn build_server_common_anchors(impostor_messages: Option<&[&[Message]]>) -> ServerCommonAnchors {
     let empty = ServerCommonAnchors {
         tokens: HashSet::new(),
         emojis: HashSet::new(),
@@ -1104,7 +1124,7 @@ fn build_server_common_anchors(impostor_messages: Option<&[Vec<Message>]>) -> Se
     let Some(lists) = impostor_messages else {
         return empty;
     };
-    let valid: Vec<&Vec<Message>> = lists.iter().filter(|l| l.len() >= 2).collect();
+    let valid: Vec<&[Message]> = lists.iter().copied().filter(|l| l.len() >= 2).collect();
     if valid.len() < 3 {
         return empty;
     }
@@ -1464,12 +1484,17 @@ impl Mulberry32 {
 fn general_impostors_score(
     msgs_a: &[Message],
     msgs_b: &[Message],
-    impostor_lists: Option<&[Vec<Message>]>,
+    impostor_lists: Option<&[&[Message]]>,
     seed_key: &str,
 ) -> Option<(f64, usize)> {
     const ROUNDS: usize = 25;
     let lists = impostor_lists?;
-    let valid: Vec<&Vec<Message>> = lists.iter().filter(|l| l.len() >= 3).take(15).collect();
+    let valid: Vec<&[Message]> = lists
+        .iter()
+        .copied()
+        .filter(|l| l.len() >= 3)
+        .take(15)
+        .collect();
     if msgs_a.len() < 3 || msgs_b.len() < 3 || valid.len() < 3 {
         return None;
     }
@@ -1480,7 +1505,7 @@ fn general_impostors_score(
     }
     let imp_vecs: Vec<IndexMap<String, f64>> = valid
         .into_iter()
-        .map(|l| combined_av_feature_map(l))
+        .map(combined_av_feature_map)
         .filter(|m| m.len() >= 10)
         .collect();
     if imp_vecs.len() < 3 {
@@ -1823,10 +1848,57 @@ fn analyze_self_delete_behavior(messages: &[Message]) -> SelfDeleteSummary {
 }
 
 pub fn score_pair(item: &ScorePairItem, now_ms: i64) -> ScorePairResult {
-    let suspect_profile = item.suspect_profile.as_ref();
-    let candidate_profile = item.candidate_profile.as_ref();
-    let suspect_messages = &item.suspect_messages;
-    let candidate_messages = &item.candidate_messages;
+    score_pair_with_tables(item, now_ms, &[], &[], &[])
+}
+
+pub fn score_pair_with_tables(
+    item: &ScorePairItem,
+    now_ms: i64,
+    profiles: &[Profile],
+    message_lists: &[Vec<Message>],
+    centroids: &[Vec<f64>],
+) -> ScorePairResult {
+    let suspect_profile = item
+        .suspect_profile_ref
+        .and_then(|i| profiles.get(i))
+        .or(item.suspect_profile.as_ref());
+    let candidate_profile = item
+        .candidate_profile_ref
+        .and_then(|i| profiles.get(i))
+        .or(item.candidate_profile.as_ref());
+    let suspect_messages: &[Message] = item
+        .suspect_messages_ref
+        .and_then(|i| message_lists.get(i))
+        .map(Vec::as_slice)
+        .unwrap_or(item.suspect_messages.as_slice());
+    let candidate_messages: &[Message] = item
+        .candidate_messages_ref
+        .and_then(|i| message_lists.get(i))
+        .map(Vec::as_slice)
+        .unwrap_or(item.candidate_messages.as_slice());
+    let suspect_centroid: Option<&[f64]> = item
+        .suspect_centroid_ref
+        .and_then(|i| centroids.get(i))
+        .or(item.suspect_centroid.as_ref())
+        .map(Vec::as_slice);
+    let candidate_centroid: Option<&[f64]> = item
+        .candidate_centroid_ref
+        .and_then(|i| centroids.get(i))
+        .or(item.candidate_centroid.as_ref())
+        .map(Vec::as_slice);
+    let impostor_slices: Option<Vec<&[Message]>> =
+        if let Some(refs) = item.impostor_messages_refs.as_ref() {
+            Some(
+                refs.iter()
+                    .filter_map(|&i| message_lists.get(i).map(Vec::as_slice))
+                    .collect(),
+            )
+        } else {
+            item.impostor_messages
+                .as_ref()
+                .map(|lists| lists.iter().map(Vec::as_slice).collect())
+        };
+    let impostor_messages: Option<&[&[Message]]> = impostor_slices.as_deref();
 
     let mut raw: f64 = 0.0;
     let mut signals: Vec<String> = Vec::new();
@@ -2056,7 +2128,7 @@ pub fn score_pair(item: &ScorePairItem, now_ms: i64) -> ScorePairResult {
     if suspect_messages.len() >= 3 && candidate_messages.len() >= 3 {
         let simultaneous = count_simultaneous_messages(suspect_messages, candidate_messages);
         metrics.simultaneous_minutes = simultaneous;
-        let server_common = build_server_common_anchors(item.impostor_messages.as_deref());
+        let server_common = build_server_common_anchors(impostor_messages);
 
         if let (Some(sa), Some(sb)) = (
             extract_stylometry(suspect_messages),
@@ -2162,11 +2234,7 @@ pub fn score_pair(item: &ScorePairItem, now_ms: i64) -> ScorePairResult {
             }
         }
 
-        if item
-            .impostor_messages
-            .as_ref()
-            .is_some_and(|l| l.len() >= 3)
-        {
+        if impostor_messages.is_some_and(|l| l.len() >= 3) {
             let seed_key = format!(
                 "{}:{}",
                 suspect_profile
@@ -2179,7 +2247,7 @@ pub fn score_pair(item: &ScorePairItem, now_ms: i64) -> ScorePairResult {
             if let Some((gi_score, gi_count)) = general_impostors_score(
                 suspect_messages,
                 candidate_messages,
-                item.impostor_messages.as_deref(),
+                impostor_messages,
                 &seed_key,
             ) {
                 metrics.impostors_score = Some(round3(gi_score));
@@ -2462,7 +2530,7 @@ pub fn score_pair(item: &ScorePairItem, now_ms: i64) -> ScorePairResult {
         }
 
         // Embedding similarity
-        if let (Some(ca), Some(cb)) = (&item.suspect_centroid, &item.candidate_centroid) {
+        if let (Some(ca), Some(cb)) = (suspect_centroid, candidate_centroid) {
             if !ca.is_empty() && !cb.is_empty() {
                 let emb_sim = cosine_similarity(ca, cb);
                 metrics.embedding_similarity = Some(round3(emb_sim));
@@ -2601,12 +2669,28 @@ pub fn score_batch(req: &ScoreBatchRequest) -> ScoreBatchResponse {
     let results: Vec<ScorePairResult> = if req.items.len() <= 1 {
         req.items
             .iter()
-            .map(|it| score_pair(it, req.now_ms))
+            .map(|it| {
+                score_pair_with_tables(
+                    it,
+                    req.now_ms,
+                    &req.profiles,
+                    &req.message_lists,
+                    &req.centroids,
+                )
+            })
             .collect()
     } else {
         req.items
             .par_iter()
-            .map(|it| score_pair(it, req.now_ms))
+            .map(|it| {
+                score_pair_with_tables(
+                    it,
+                    req.now_ms,
+                    &req.profiles,
+                    &req.message_lists,
+                    &req.centroids,
+                )
+            })
             .collect()
     };
     ScoreBatchResponse {
@@ -2716,6 +2800,7 @@ mod tests {
             suspect_centroid: None,
             candidate_centroid: None,
             impostor_messages: None,
+            ..Default::default()
         };
         let res = score_pair(&req, parse_ts_ms(Some("2026-12-01T12:00:00Z")).unwrap());
         assert!(res.score >= 80, "expected score >= 80, got {}", res.score);
@@ -2757,6 +2842,7 @@ mod tests {
             suspect_centroid: None,
             candidate_centroid: None,
             impostor_messages: None,
+            ..Default::default()
         };
         let res = score_pair(&req, parse_ts_ms(Some("2026-12-01T12:00:00Z")).unwrap());
         assert_eq!(res.metrics.simultaneous_minutes, 3);
@@ -2794,6 +2880,7 @@ mod tests {
             suspect_centroid: None,
             candidate_centroid: None,
             impostor_messages: None,
+            ..Default::default()
         };
         let res = score_pair(&req, parse_ts_ms(Some("2026-12-01T12:00:00Z")).unwrap());
         assert!(res.metrics.cross_guild);
@@ -2963,12 +3050,59 @@ mod tests {
             candidate_messages: msgs_b,
             suspect_centroid: None,
             candidate_centroid: None,
-            impostor_messages: Some(imp),
+            impostor_messages: Some(imp.clone()),
+            ..Default::default()
         };
-        let res = score_pair(&req, parse_ts_ms(Some("2026-12-01T12:00:00Z")).unwrap());
+        let now = parse_ts_ms(Some("2026-12-01T12:00:00Z")).unwrap();
+        let res = score_pair(&req, now);
         assert_eq!(res.metrics.cross_account_delete_reposts, 1);
         assert!(res.metrics.compression_similarity.is_some());
         assert!(res.metrics.impostors_score.is_some());
         assert!(res.score >= 85);
+
+        // Verify deduplicated ref tables produce bit-for-bit identical output to inline items.
+        let ca = vec![0.8, 0.6, 0.0];
+        let cb = vec![0.78, 0.62, 0.05];
+        let inline_item = ScorePairItem {
+            suspect_centroid: Some(ca.clone()),
+            candidate_centroid: Some(cb.clone()),
+            ..req.clone()
+        };
+        let inline_resp = score_batch(&ScoreBatchRequest {
+            now_ms: now,
+            items: vec![inline_item],
+            ..Default::default()
+        });
+
+        let mut message_lists = vec![req.suspect_messages.clone(), req.candidate_messages.clone()];
+        let imp_start = message_lists.len();
+        message_lists.extend(imp);
+        let imp_refs: Vec<usize> = (imp_start..message_lists.len()).collect();
+
+        let ref_resp = score_batch(&ScoreBatchRequest {
+            now_ms: now,
+            profiles: vec![
+                req.suspect_profile.clone().unwrap(),
+                req.candidate_profile.clone().unwrap(),
+            ],
+            message_lists,
+            centroids: vec![ca, cb],
+            items: vec![ScorePairItem {
+                id: "del".into(),
+                suspect_profile_ref: Some(0),
+                candidate_profile_ref: Some(1),
+                suspect_messages_ref: Some(0),
+                candidate_messages_ref: Some(1),
+                suspect_centroid_ref: Some(0),
+                candidate_centroid_ref: Some(1),
+                impostor_messages_refs: Some(imp_refs),
+                ..Default::default()
+            }],
+        });
+
+        assert_eq!(
+            serde_json::to_value(&inline_resp.results).unwrap(),
+            serde_json::to_value(&ref_resp.results).unwrap()
+        );
     }
 }

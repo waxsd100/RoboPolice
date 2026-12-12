@@ -287,4 +287,35 @@ describe('zenoh client & SSE hub', () => {
     assert.equal(zenoh.isWorkerOnline({ online: true, ts: new Date(Date.now() - 90 * 1000).toISOString() }), false)
     assert.equal(zenoh.isWorkerOnline({ online: false, ts: new Date().toISOString() }), false)
   })
+
+  test('queryTimeoutMs applies per-workload defaults and env overrides', () => {
+    const saved = {
+      img: process.env.ZENOH_IMAGE_TIMEOUT_MS,
+      txt: process.env.ZENOH_TEXT_TIMEOUT_MS,
+      av: process.env.ZENOH_AVATAR_TIMEOUT_MS,
+      q: process.env.ZENOH_QUERY_TIMEOUT_MS
+    }
+    try {
+      delete process.env.ZENOH_IMAGE_TIMEOUT_MS
+      delete process.env.ZENOH_TEXT_TIMEOUT_MS
+      delete process.env.ZENOH_AVATAR_TIMEOUT_MS
+      delete process.env.ZENOH_QUERY_TIMEOUT_MS
+
+      assert.equal(zenoh.queryTimeoutMs('robopolice/worker/image/process'), 15000)
+      assert.equal(zenoh.queryTimeoutMs('robopolice/worker/image/emoji-combine'), 15000)
+      assert.equal(zenoh.queryTimeoutMs('robopolice/worker/text/parse'), 8000)
+      assert.equal(zenoh.queryTimeoutMs('robopolice/worker/avatar/similarity'), 6000)
+      assert.equal(zenoh.queryTimeoutMs('robopolice/worker/alt/score-batch'), 8000)
+
+      process.env.ZENOH_IMAGE_TIMEOUT_MS = '22000'
+      process.env.ZENOH_TEXT_TIMEOUT_MS = '9500'
+      assert.equal(zenoh.queryTimeoutMs('robopolice/worker/image/process'), 22000)
+      assert.equal(zenoh.queryTimeoutMs('robopolice/worker/text/parse'), 9500)
+    } finally {
+      for (const [k, env] of [['img', 'ZENOH_IMAGE_TIMEOUT_MS'], ['txt', 'ZENOH_TEXT_TIMEOUT_MS'], ['av', 'ZENOH_AVATAR_TIMEOUT_MS'], ['q', 'ZENOH_QUERY_TIMEOUT_MS']]) {
+        if (saved[k] === undefined) delete process.env[env]
+        else process.env[env] = saved[k]
+      }
+    }
+  })
 })

@@ -7,8 +7,16 @@
 //   this server's emojis or another's; a tile alone means little. Emojis merely written next to
 //   each other are not one: a run counts only when its names are one name numbered (nobaman_1,
 //   nobaman_2…), or when its tiles' pictures carry on across their edges (isOnePicture).
-const sharp = require('sharp')
 const urlFetcher = require('./urlFetcher')
+const zenoh = require('../../miscellaneous/zenoh')
+
+// Lazy-loaded so libvips is never loaded into the Node.js pod when the Rust worker handles
+// combined-emoji detection and stitching.
+let sharpModule = null
+function getSharp () {
+  if (!sharpModule) sharpModule = require('sharp')
+  return sharpModule
+}
 
 const MAX_EMOJIS = 6
 const MAX_GROUPS = 3
@@ -140,6 +148,7 @@ async function stitch (group, fetchTile) {
     }
   }
   if (!tiles.length) return null
+  const sharp = getSharp()
   const buffer = await sharp({ create: { width: width * TILE, height: group.rows.length * TILE, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
     .composite(tiles).png().toBuffer()
   const name = group.rows.map(r => r.map(e => `:${e.name}:`).join('')).join(' / ')
@@ -153,14 +162,14 @@ function tileCache () {
   const fetchTile = id => {
     if (!tiles.has(id)) {
       tiles.set(id, urlFetcher.fetchImage(imageURL(id))
-        .then(({ buffer }) => sharp(buffer, { animated: false }).resize(TILE, TILE, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } }).png().toBuffer())
+        .then(({ buffer }) => getSharp()(buffer, { animated: false }).resize(TILE, TILE, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } }).png().toBuffer())
         .catch(() => null))
     }
     return tiles.get(id)
   }
   const pixelsOf = id => {
     if (!pixels.has(id)) {
-      pixels.set(id, fetchTile(id).then(png => png && sharp(png).ensureAlpha().raw().toBuffer()).catch(() => null))
+      pixels.set(id, fetchTile(id).then(png => png && getSharp()(png).ensureAlpha().raw().toBuffer()).catch(() => null))
     }
     return pixels.get(id)
   }
@@ -168,13 +177,37 @@ function tileCache () {
 }
 
 // The runs of emojis that are combined emojis, and their pictures: { combined: [group], pictures }.
-async function combinedPictures (groups, cache = tileCache()) {
+async function combinedPictures (groups, cache) {
+  if (!Array.isArray(groups) || !groups.length) return { combined: [], pictures: [] }
+  if (cache === undefined && zenoh.isWorkerEnabled()) {
+    const resp = await zenoh.queryWorker('robopolice/worker/image/emoji-combine', {
+      groups,
+      maxGroups: MAX_GROUPS
+    })
+    if (Array.isArray(resp?.combinedIndices) && Array.isArray(resp?.pictures)) {
+      const combined = resp.combinedIndices
+        .filter(i => Number.isInteger(i) && i >= 0 && i < groups.length)
+        .map(i => groups[i])
+      const pictures = resp.pictures
+        .filter(p => p && typeof p.name === 'string' && typeof p.imageBase64 === 'string')
+        .map(p => ({
+          name: p.name,
+          buffer: Buffer.from(p.imageBase64, 'base64'),
+          mimeType: p.mimeType || 'image/png',
+          combined: true
+        }))
+      if (combined.length === pictures.length) {
+        return { combined, pictures }
+      }
+    }
+  }
+  const activeCache = cache || tileCache()
   const combined = []
   const pictures = []
   for (const group of groups) {
     if (pictures.length === MAX_GROUPS) break
-    if (!await isCombined(group, cache.pixelsOf).catch(() => false)) continue
-    const picture = await stitch(group, cache.fetchTile).catch(() => null)
+    if (!await isCombined(group, activeCache.pixelsOf).catch(() => false)) continue
+    const picture = await stitch(group, activeCache.fetchTile).catch(() => null)
     if (picture) {
       combined.push(group)
       pictures.push(picture)

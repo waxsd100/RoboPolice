@@ -51,6 +51,8 @@ function envPositiveMs (name, fallback) {
 }
 
 function queryTimeoutMs (keyExpr = '') {
+  if (keyExpr.includes('image')) return envPositiveMs('ZENOH_IMAGE_TIMEOUT_MS', 15000)
+  if (keyExpr.includes('text')) return envPositiveMs('ZENOH_TEXT_TIMEOUT_MS', 8000)
   if (keyExpr.includes('avatar')) return envPositiveMs('ZENOH_AVATAR_TIMEOUT_MS', 6000)
   return envPositiveMs('ZENOH_QUERY_TIMEOUT_MS', 8000)
 }
@@ -574,6 +576,7 @@ module.exports = {
   sanitizeSegment,
   publishEvent,
   publishBotStatus,
+  queryTimeoutMs,
   queryWorker,
   fetchSnapshot,
   createEventHub,

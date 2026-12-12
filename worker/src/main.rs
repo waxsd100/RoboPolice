@@ -1,7 +1,9 @@
 use chrono::Utc;
 use robopolice_worker::{
     avatar::{AvatarEngine, AvatarSimilarityRequest},
+    image_ops::{process_image, EmojiCombineRequest, EmojiCombiner, ImageProcessRequest},
     scoring::{score_batch, ScoreBatchRequest},
+    text_parse::{parse_text, TextParseRequest},
 };
 use serde_json::json;
 use std::env;
@@ -123,12 +125,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!("Zenoh session open");
 
     let avatar_engine = Arc::new(AvatarEngine::new()?);
+    let emoji_combiner = Arc::new(EmojiCombiner::new()?);
 
     let score_queryable = session
         .declare_queryable("robopolice/worker/alt/score-batch")
         .await?;
     let avatar_queryable = session
         .declare_queryable("robopolice/worker/avatar/similarity")
+        .await?;
+    let image_queryable = session
+        .declare_queryable("robopolice/worker/image/process")
+        .await?;
+    let emoji_queryable = session
+        .declare_queryable("robopolice/worker/image/emoji-combine")
+        .await?;
+    let text_queryable = session
+        .declare_queryable("robopolice/worker/text/parse")
         .await?;
 
     let score_task = tokio::spawn(async move {
@@ -191,6 +203,98 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     });
 
+    let image_task = tokio::spawn(async move {
+        while let Ok(query) = image_queryable.recv_async().await {
+            tokio::spawn(async move {
+                let raw = query
+                    .payload()
+                    .map(|p| p.to_bytes().into_owned())
+                    .unwrap_or_default();
+                let reply_bytes = match serde_json::from_slice::<ImageProcessRequest>(&raw) {
+                    Ok(req) => match tokio::task::spawn_blocking(move || process_image(&req)).await
+                    {
+                        Ok(res) => serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
+                        Err(e) => {
+                            warn!("image/process join error: {e}");
+                            br#"{"error":"worker task failed"}"#.to_vec()
+                        }
+                    },
+                    Err(e) => {
+                        warn!("invalid image/process payload: {e}");
+                        br#"{"error":"invalid request","errorCode":"invalid_request"}"#.to_vec()
+                    }
+                };
+                if let Err(e) = query
+                    .reply(query.key_expr().clone(), reply_bytes)
+                    .encoding(Encoding::APPLICATION_JSON)
+                    .await
+                {
+                    warn!("failed sending image/process reply: {e}");
+                }
+            });
+        }
+    });
+
+    let emoji_task = tokio::spawn(async move {
+        while let Ok(query) = emoji_queryable.recv_async().await {
+            let combiner = Arc::clone(&emoji_combiner);
+            tokio::spawn(async move {
+                let raw = query
+                    .payload()
+                    .map(|p| p.to_bytes().into_owned())
+                    .unwrap_or_default();
+                let reply_bytes = match serde_json::from_slice::<EmojiCombineRequest>(&raw) {
+                    Ok(req) => {
+                        let res = combiner.combine_emojis(&req).await;
+                        serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec())
+                    }
+                    Err(e) => {
+                        warn!("invalid image/emoji-combine payload: {e}");
+                        br#"{"error":"invalid request"}"#.to_vec()
+                    }
+                };
+                if let Err(e) = query
+                    .reply(query.key_expr().clone(), reply_bytes)
+                    .encoding(Encoding::APPLICATION_JSON)
+                    .await
+                {
+                    warn!("failed sending image/emoji-combine reply: {e}");
+                }
+            });
+        }
+    });
+
+    let text_task = tokio::spawn(async move {
+        while let Ok(query) = text_queryable.recv_async().await {
+            tokio::spawn(async move {
+                let raw = query
+                    .payload()
+                    .map(|p| p.to_bytes().into_owned())
+                    .unwrap_or_default();
+                let reply_bytes = match serde_json::from_slice::<TextParseRequest>(&raw) {
+                    Ok(req) => match tokio::task::spawn_blocking(move || parse_text(&req)).await {
+                        Ok(res) => serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
+                        Err(e) => {
+                            warn!("text/parse join error: {e}");
+                            br#"{"error":"worker task failed"}"#.to_vec()
+                        }
+                    },
+                    Err(e) => {
+                        warn!("invalid text/parse payload: {e}");
+                        br#"{"error":"invalid request"}"#.to_vec()
+                    }
+                };
+                if let Err(e) = query
+                    .reply(query.key_expr().clone(), reply_bytes)
+                    .encoding(Encoding::APPLICATION_JSON)
+                    .await
+                {
+                    warn!("failed sending text/parse reply: {e}");
+                }
+            });
+        }
+    });
+
     let status_session = session.clone();
     let status_task = tokio::spawn(async move {
         let threads = rayon::current_num_threads();
@@ -220,6 +324,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     status_task.abort();
     score_task.abort();
     avatar_task.abort();
+    image_task.abort();
+    emoji_task.abort();
+    text_task.abort();
 
     let offline_payload = json!({
         "online": false,

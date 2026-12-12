@@ -1702,8 +1702,9 @@ describe('altDetector Zenoh worker offload, avatar perceptual match & Rust parit
     else process.env.ZENOH_WORKER_ENABLED = prevWorker
   })
 
-  test('scorePairsWithWorker uses Rust worker when healthy and seamlessly falls back to JS on error', async () => {
+  test('scorePairsWithWorker deduplicates shared tables, uses Rust worker when healthy, and falls back to JS on error', async () => {
     let forceError = false
+    const receivedPayloads = []
     const server = http.createServer((req, res) => {
       const chunks = []
       req.on('data', c => chunks.push(c))
@@ -1714,6 +1715,7 @@ describe('altDetector Zenoh worker offload, avatar perceptual match & Rust parit
           return
         }
         const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        receivedPayloads.push(parsed)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify([{
           key: 'robopolice/worker/alt/score-batch',
@@ -1736,19 +1738,44 @@ describe('altDetector Zenoh worker offload, avatar perceptual match & Rust parit
     try {
       process.env.ZENOH_REST_URL = baseUrl
       process.env.ZENOH_WORKER_ENABLED = 'true'
-      const pairReq = {
-        id: 'cand1',
-        suspectProfile: { userID: '2', username: 'alice', status: 'active' },
-        candidateProfile: { userID: '1', username: 'bob', status: 'active' },
-        suspectMessages: [],
-        candidateMessages: []
-      }
-      const offloaded = await altDetector.scorePairsWithWorker([pairReq], { now: new Date('2026-12-01T00:00:00Z') })
+      const sharedSuspect = { userID: '2', username: 'alice', status: 'active' }
+      const sharedMsgs = [{ authorID: '2', channelID: 'c1', content: 'hello', ts: '2026-12-01T00:00:00Z' }]
+      const sharedCentroid = [0.5, 0.5]
+      const impList = [{ authorID: '9', channelID: 'c1', content: 'other', ts: '2026-12-01T00:00:00Z' }]
+      const pairReqs = [
+        {
+          id: 'cand1',
+          suspectProfile: sharedSuspect,
+          candidateProfile: { userID: '1', username: 'bob', status: 'active' },
+          suspectMessages: sharedMsgs,
+          candidateMessages: [],
+          suspectCentroid: sharedCentroid,
+          impostorMessages: [impList]
+        },
+        {
+          id: 'cand2',
+          suspectProfile: sharedSuspect,
+          candidateProfile: { userID: '3', username: 'carol', status: 'banned' },
+          suspectMessages: sharedMsgs,
+          candidateMessages: [],
+          suspectCentroid: sharedCentroid,
+          impostorMessages: [impList]
+        }
+      ]
+      const offloaded = await altDetector.scorePairsWithWorker(pairReqs, { now: new Date('2026-12-01T00:00:00Z') })
+      assert.equal(offloaded.length, 2)
       assert.equal(offloaded[0].score, 77)
       assert.deepEqual(offloaded[0].signals, ['rust-worker-offload'])
+      assert.equal(receivedPayloads.length, 1)
+      assert.equal(receivedPayloads[0].profiles.length, 3, 'shared suspectProfile is interned once')
+      assert.equal(receivedPayloads[0].messageLists.length, 2, 'shared suspectMessages and impostor list are interned once')
+      assert.equal(receivedPayloads[0].centroids.length, 1, 'shared centroid is interned once')
+      assert.equal(receivedPayloads[0].items[0].suspectProfileRef, receivedPayloads[0].items[1].suspectProfileRef)
+      assert.equal(receivedPayloads[0].items[0].suspectMessagesRef, receivedPayloads[0].items[1].suspectMessagesRef)
+      assert.deepEqual(receivedPayloads[0].items[0].impostorMessagesRefs, receivedPayloads[0].items[1].impostorMessagesRefs)
 
       forceError = true
-      const fallback = await altDetector.scorePairsWithWorker([pairReq], { now: new Date('2026-12-01T00:00:00Z') })
+      const fallback = await altDetector.scorePairsWithWorker([pairReqs[0]], { now: new Date('2026-12-01T00:00:00Z') })
       assert.equal(fallback[0].score, 0)
     } finally {
       await new Promise(resolve => server.close(resolve))
