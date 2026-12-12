@@ -1653,102 +1653,49 @@
 
       ${(() => {
         const sh = data.securityShieldSettings || {
-          redactDeleteLogImages: true,
-          crossChannelSpamEnabled: true,
-          crossChannelThreshold: 3,
-          crossChannelWindowSec: 15,
-          crossChannelAction: 'delete_timeout',
           dangerousAttachmentEnabled: true,
           externalAppGuardEnabled: true,
           externalAppThreshold: 3,
           externalAppWindowSec: 15,
           editTrapAlertEnabled: true,
           editTrapMinAgeSec: 300,
-          joinRaidEnabled: true,
-          joinRaidThreshold: 10,
-          joinRaidWindowSec: 30,
-          joinRaidPauseInvites: true,
-          webhookGuardEnabled: true,
-          webhookBurstThreshold: 5,
-          webhookBurstWindowSec: 10,
-          webhookAutoDelete: false,
           threadPollGuardEnabled: true,
           threadPollThreshold: 4,
           threadPollWindowSec: 30,
-          punishRoleId: '',
           timeoutSec: 3600,
-          trustRoleEnabled: false,
-          trustRoleId: '',
-          trustMinMemberDays: 3,
-          trustMinAccountDays: 7,
-          trustMinMessages: 10
+          aiModEnabled: true,
+          aiModScanImages: true,
+          aiModAction: 'alert_only',
+          aiModThreshold: 75,
+          aiModDailyCap: 500
         }
         return `
       <section class="panel">
         <div class="panel-header">
-          <h2 class="panel-title">総合荒らし防御シールド（guild_security_shield_settings）</h2>
+          <h2 class="panel-title">荒らし防御シールド＆Gemini 判定用AI（guild_security_shield_settings）</h2>
           <div style="display:flex;gap:8px;align-items:center">
-            ${sh.trustRoleEnabled ? badge('信頼ロール自動付与 ON', 'badge-ok') : badge('信頼ロール未設定', 'badge-neutral')}
+            ${sh.aiModEnabled ? badge(`Gemini判定AI ON (${sh.aiModThreshold}%)`, 'badge-ok') : badge('Gemini判定AI OFF', 'badge-neutral')}
             <button id="save-security-shield-btn" class="primary-btn btn-sm" type="button">防御シールドを保存</button>
           </div>
         </div>
         <div class="panel-body">
-          <p class="small muted" style="margin-top:0;margin-bottom:12px">削除ログの二次凍結防止・ユーザー導入外部アプリ連投（Wick貫通）・複数チャンネル乗っ取りスパム・危険実行ファイル添付・過去編集罠（Edit-to-Ban）・一斉参加レイド・外部Webhook乗っ取り・スレッド/投票フラッド・信頼ロール自動付与をサーバー別に制御します（自動BAN・Kickなし／権限監査は <code>/altcheck audit</code>）。</p>
+          <p class="small muted" style="margin-top:0;margin-bottom:12px">Wick や Discord 公式機能でカバーできない死角（ユーザー導入型外部アプリ連投・危険実行ファイル添付・過去編集罠・スレッド/投票フラッド）と、Gemini 判定用AI（<code>gemini-decision-1</code>）によるテキスト＋画像アウト判定をサーバー別に制御します（自動BAN・Kickなし／権限監査は <code>/altcheck audit</code>）。</p>
           <div style="display:flex;flex-wrap:wrap;gap:14px;margin-bottom:14px">
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-redact-images" type="checkbox"${sh.redactDeleteLogImages ? ' checked' : ''}> <span>削除ログの画像プレビューを遮断（二次凍結防止）</span></label>
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-cross-spam" type="checkbox"${sh.crossChannelSpamEnabled ? ' checked' : ''}> <span>複数チャンネル連投スパム防御</span></label>
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-dangerous-files" type="checkbox"${sh.dangerousAttachmentEnabled ? ' checked' : ''}> <span>危険実行ファイル添付削除（.exe/.scr等）</span></label>
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-external-app" type="checkbox"${sh.externalAppGuardEnabled ? ' checked' : ''}> <span>ユーザー導入型外部アプリ連投防御</span></label>
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-edit-trap" type="checkbox"${sh.editTrapAlertEnabled ? ' checked' : ''}> <span>過去編集罠（Edit-to-Ban）アラート</span></label>
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-join-raid" type="checkbox"${sh.joinRaidEnabled ? ' checked' : ''}> <span>一斉参加（Mass-Join）レイド検知</span></label>
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-join-pause" type="checkbox"${sh.joinRaidPauseInvites ? ' checked' : ''}> <span>一斉参加時に招待・DMを1時間自動停止</span></label>
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-webhook-guard" type="checkbox"${sh.webhookGuardEnabled ? ' checked' : ''}> <span>外部Webhook暴走・乗っ取り監視</span></label>
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-webhook-delete" type="checkbox"${sh.webhookAutoDelete ? ' checked' : ''}> <span>暴走Webhookを自動削除</span></label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-dangerous-files" type="checkbox"${sh.dangerousAttachmentEnabled ? ' checked' : ''}> <span>危険実行ファイル添付削除（.exe/.scr/.bat等）</span></label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-external-app" type="checkbox"${sh.externalAppGuardEnabled ? ' checked' : ''}> <span>ユーザー導入型外部アプリ連投防御（Wick貫通対策）</span></label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-edit-trap" type="checkbox"${sh.editTrapAlertEnabled ? ' checked' : ''}> <span>過去編集罠（Edit-to-Ban・Gemini AI精査付）アラート</span></label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-thread-poll" type="checkbox"${sh.threadPollGuardEnabled ? ' checked' : ''}> <span>スレッド・フォーラム・投票フラッド防御</span></label>
           </div>
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px;margin-bottom:14px">
             <label class="field-group">
-              <span class="field-label">複数ch連投アクション</span>
-              <select id="sh-cross-action" class="select-input">
-                <option value="delete_only"${sh.crossChannelAction === 'delete_only' ? ' selected' : ''}>一括削除＋通知のみ</option>
-                <option value="delete_timeout"${sh.crossChannelAction === 'delete_timeout' ? ' selected' : ''}>一括削除＋タイムアウト</option>
-                <option value="delete_role"${sh.crossChannelAction === 'delete_role' ? ' selected' : ''}>一括削除＋処罰ロール付与</option>
-              </select>
-            </label>
-            <label class="field-group">
-              <span class="field-label">処罰ロールID（delete_role時）</span>
-              <input id="sh-punish-role-id" class="text-input mono" type="text" value="${escapeHtml(sh.punishRoleId || '')}" placeholder="15〜22桁のロールID">
-            </label>
-            <label class="field-group">
               <span class="field-label">タイムアウト秒数</span>
               <input id="sh-timeout-sec" class="text-input mono" type="number" min="60" max="2419200" value="${escapeHtml(sh.timeoutSec)}">
-            </label>
-            <label class="field-group">
-              <span class="field-label">複数ch連投 (ch数 / 秒)</span>
-              <div style="display:flex;gap:6px">
-                <input id="sh-cross-threshold" class="text-input mono" type="number" min="2" max="20" value="${escapeHtml(sh.crossChannelThreshold)}">
-                <input id="sh-cross-window" class="text-input mono" type="number" min="5" max="300" value="${escapeHtml(sh.crossChannelWindowSec)}">
-              </div>
             </label>
             <label class="field-group">
               <span class="field-label">外部アプリ連投 (件数 / 秒)</span>
               <div style="display:flex;gap:6px">
                 <input id="sh-ext-threshold" class="text-input mono" type="number" min="2" max="20" value="${escapeHtml(sh.externalAppThreshold)}">
                 <input id="sh-ext-window" class="text-input mono" type="number" min="5" max="300" value="${escapeHtml(sh.externalAppWindowSec)}">
-              </div>
-            </label>
-            <label class="field-group">
-              <span class="field-label">一斉参加 (人数 / 秒)</span>
-              <div style="display:flex;gap:6px">
-                <input id="sh-join-threshold" class="text-input mono" type="number" min="3" max="200" value="${escapeHtml(sh.joinRaidThreshold)}">
-                <input id="sh-join-window" class="text-input mono" type="number" min="5" max="600" value="${escapeHtml(sh.joinRaidWindowSec)}">
-              </div>
-            </label>
-            <label class="field-group">
-              <span class="field-label">Webhook暴走 (件数 / 秒)</span>
-              <div style="display:flex;gap:6px">
-                <input id="sh-wh-threshold" class="text-input mono" type="number" min="3" max="50" value="${escapeHtml(sh.webhookBurstThreshold)}">
-                <input id="sh-wh-window" class="text-input mono" type="number" min="3" max="120" value="${escapeHtml(sh.webhookBurstWindowSec)}">
               </div>
             </label>
             <label class="field-group">
@@ -1764,26 +1711,26 @@
             </label>
           </div>
           <div style="padding-top:12px;border-top:1px solid var(--border)">
-            <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap">
-              <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-trust-enabled" type="checkbox"${sh.trustRoleEnabled ? ' checked' : ''}> <strong>信頼ロール自動付与を有効化</strong></label>
-              <span class="small muted">（@everyone のファイル添付・埋め込み・外部アプリをOFFにしても、条件達成メンバーへ安全に自動開放できます）</span>
+            <div style="display:flex;align-items:center;gap:14px;margin-bottom:10px;flex-wrap:wrap">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-ai-mod" type="checkbox"${sh.aiModEnabled ? ' checked' : ''}> <strong>Gemini 判定用AI（gemini-decision-1）自動アウト判定を有効化</strong></label>
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-ai-images" type="checkbox"${sh.aiModScanImages ? ' checked' : ''}> <span>添付画像も判定（マルチモーダル）</span></label>
             </div>
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px">
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px">
               <label class="field-group">
-                <span class="field-label">信頼ロールID</span>
-                <input id="sh-trust-role-id" class="text-input mono" type="text" value="${escapeHtml(sh.trustRoleId || '')}" placeholder="15〜22桁のロールID">
+                <span class="field-label">AIアウト検知時の処置</span>
+                <select id="sh-ai-action" class="select-input">
+                  <option value="alert_only"${sh.aiModAction === 'alert_only' ? ' selected' : ''}>モデレーター通知のみ（推奨）</option>
+                  <option value="delete_alert"${sh.aiModAction === 'delete_alert' ? ' selected' : ''}>高確信度のみ即時削除＋通知</option>
+                  <option value="delete_timeout"${sh.aiModAction === 'delete_timeout' ? ' selected' : ''}>高確信度のみ即時削除＋タイムアウト</option>
+                </select>
               </label>
               <label class="field-group">
-                <span class="field-label">最低参加日数（0〜365）</span>
-                <input id="sh-trust-member-days" class="text-input mono" type="number" min="0" max="365" value="${escapeHtml(sh.trustMinMemberDays)}">
+                <span class="field-label">違反しきい値％（50〜99）</span>
+                <input id="sh-ai-threshold" class="text-input mono" type="number" min="50" max="99" value="${escapeHtml(sh.aiModThreshold)}">
               </label>
               <label class="field-group">
-                <span class="field-label">最低アカウント日数（0〜3650）</span>
-                <input id="sh-trust-account-days" class="text-input mono" type="number" min="0" max="3650" value="${escapeHtml(sh.trustMinAccountDays)}">
-              </label>
-              <label class="field-group">
-                <span class="field-label">最低発言回数（1〜10000）</span>
-                <input id="sh-trust-messages" class="text-input mono" type="number" min="1" max="10000" value="${escapeHtml(sh.trustMinMessages)}">
+                <span class="field-label">1日の上限回数（0=無制限）</span>
+                <input id="sh-ai-cap" class="text-input mono" type="number" min="0" max="10000" value="${escapeHtml(sh.aiModDailyCap)}">
               </label>
             </div>
           </div>
@@ -2022,52 +1969,28 @@
       }
     })
 
-    // Comprehensive Security Shield settings
-    const syncShieldForm = () => {
-      $('sh-punish-role-id').disabled = $('sh-cross-action').value !== 'delete_role'
-      $('sh-trust-role-id').disabled = !$('sh-trust-enabled').checked
-    }
-    $('sh-cross-action').addEventListener('change', syncShieldForm)
-    $('sh-trust-enabled').addEventListener('change', syncShieldForm)
-    syncShieldForm()
-
+    // Security Shield & Gemini Decision AI settings
     $('save-security-shield-btn').addEventListener('click', async () => {
-      const crossChannelAction = $('sh-cross-action').value
-      const trustRoleEnabled = $('sh-trust-enabled').checked
       const body = {
-        redactDeleteLogImages: $('sh-redact-images').checked,
-        crossChannelSpamEnabled: $('sh-cross-spam').checked,
-        crossChannelThreshold: Number($('sh-cross-threshold').value || 3),
-        crossChannelWindowSec: Number($('sh-cross-window').value || 15),
-        crossChannelAction,
         dangerousAttachmentEnabled: $('sh-dangerous-files').checked,
         externalAppGuardEnabled: $('sh-external-app').checked,
         externalAppThreshold: Number($('sh-ext-threshold').value || 3),
         externalAppWindowSec: Number($('sh-ext-window').value || 15),
         editTrapAlertEnabled: $('sh-edit-trap').checked,
         editTrapMinAgeSec: Number($('sh-edit-age').value || 300),
-        joinRaidEnabled: $('sh-join-raid').checked,
-        joinRaidThreshold: Number($('sh-join-threshold').value || 10),
-        joinRaidWindowSec: Number($('sh-join-window').value || 30),
-        joinRaidPauseInvites: $('sh-join-pause').checked,
-        webhookGuardEnabled: $('sh-webhook-guard').checked,
-        webhookBurstThreshold: Number($('sh-wh-threshold').value || 5),
-        webhookBurstWindowSec: Number($('sh-wh-window').value || 10),
-        webhookAutoDelete: $('sh-webhook-delete').checked,
         threadPollGuardEnabled: $('sh-thread-poll').checked,
         threadPollThreshold: Number($('sh-tp-threshold').value || 4),
         threadPollWindowSec: Number($('sh-tp-window').value || 30),
-        punishRoleId: crossChannelAction === 'delete_role' ? $('sh-punish-role-id').value.trim() : ($('sh-punish-role-id').value.trim() || null),
         timeoutSec: Number($('sh-timeout-sec').value || 3600),
-        trustRoleEnabled,
-        trustRoleId: trustRoleEnabled ? $('sh-trust-role-id').value.trim() : ($('sh-trust-role-id').value.trim() || null),
-        trustMinMemberDays: Number($('sh-trust-member-days').value ?? 3),
-        trustMinAccountDays: Number($('sh-trust-account-days').value ?? 7),
-        trustMinMessages: Number($('sh-trust-messages').value || 10)
+        aiModEnabled: $('sh-ai-mod').checked,
+        aiModScanImages: $('sh-ai-images').checked,
+        aiModAction: $('sh-ai-action').value,
+        aiModThreshold: Number($('sh-ai-threshold').value || 75),
+        aiModDailyCap: Number($('sh-ai-cap').value ?? 500)
       }
       try {
         await api(`/api/guilds/${encodeURIComponent(targetGuild)}/security-shield`, { method: 'PATCH', body })
-        toast('総合荒らし防御シールド設定を保存しました（全ワーカーへ即時反映）', 'ok')
+        toast('荒らし防御シールド・Gemini 判定AI設定を保存しました（全ワーカーへ即時反映）', 'ok')
         renderSettings(root)
       } catch (e) {
         toast(`保存失敗: ${e.message}`, 'error')

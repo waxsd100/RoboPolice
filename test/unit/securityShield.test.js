@@ -3,15 +3,11 @@ const assert = require('node:assert/strict')
 const fakes = require('../helpers/fakes')
 const securityShield = require('../../src/bot/modules/securityShield')
 const securityShieldSettings = require('../../src/db/interfaces/postgres/securityShieldSettings')
-const tokenBombGuard = require('../../src/bot/modules/tokenBombGuard')
-const altDB = require('../../src/db/interfaces/postgres/altDetection')
+const sokudan = require('../../src/bot/utils/sokudan')
 const altcheckCmd = require('../../src/bot/slashcommands/altcheck')
 
 const GUILD_ID = '100000000000000001'
 const MOD_CHAN_ID = '777777777777777701'
-const LOG_CHAN_ID = '777777777777777702'
-const PUNISH_ROLE_ID = '888888888888888801'
-const TRUST_ROLE_ID = '888888888888888802'
 const BOT_ID = '999999999999999999'
 
 const DISCORD_EPOCH = 1420070400000
@@ -29,7 +25,7 @@ function perms (list) {
 }
 
 function makeEnv ({
-  botPerms = ['manageMessages', 'moderateMembers', 'manageRoles', 'manageGuild', 'manageWebhooks', 'sendMessages', 'embedLinks', 'viewChannel'],
+  botPerms = ['manageMessages', 'moderateMembers', 'manageGuild', 'manageWebhooks', 'sendMessages', 'embedLinks', 'viewChannel'],
   botRolePos = 20,
   everyoneRolePerms = [],
   extraChannels = [],
@@ -40,15 +36,12 @@ function makeEnv ({
 } = {}) {
   const restCalls = []
   const sentAlerts = []
-  const assignedRoles = []
   const editedMembers = []
   const deletedMessages = []
 
   const roles = new Map()
   roles.set(GUILD_ID, { id: GUILD_ID, name: '@everyone', position: 0, managed: false, permissions: perms(everyoneRolePerms) })
   roles.set('bot-role', { id: 'bot-role', name: 'RoboPolice', position: botRolePos, managed: false })
-  roles.set(PUNISH_ROLE_ID, { id: PUNISH_ROLE_ID, name: '処罰ロール', position: 5, managed: false })
-  roles.set(TRUST_ROLE_ID, { id: TRUST_ROLE_ID, name: '信頼メンバー', position: 4, managed: false })
 
   const members = new Map()
   members.set(BOT_ID, { id: BOT_ID, bot: true, roles: ['bot-role'], permissions: perms(botPerms) })
@@ -78,9 +71,6 @@ function makeEnv ({
     roles,
     members,
     channels,
-    addMemberRole: async (userID, roleID, reason) => {
-      assignedRoles.push({ userID, roleID, reason })
-    },
     editMember: async (userID, body, reason) => {
       editedMembers.push({ userID, body, reason })
     }
@@ -89,11 +79,7 @@ function makeEnv ({
   global.bot = {
     user: { id: BOT_ID, username: 'RoboPolice', avatarURL: 'https://cdn.example/bot.png', dynamicAvatarURL: () => 'https://cdn.example/bot.png' },
     guilds: new Map([[GUILD_ID, guild]]),
-    guildSettingsCache: {
-      [GUILD_ID]: {
-        event_logs: { messageDelete: LOG_CHAN_ID }
-      }
-    },
+    guildSettingsCache: {},
     deleteMessage: async (channelID, messageID, reason) => {
       deletedMessages.push({ channelID, messageID, reason })
     },
@@ -113,85 +99,34 @@ function makeEnv ({
     }
   }
 
-  return { guild, restCalls, sentAlerts, assignedRoles, editedMembers, deletedMessages }
+  return { guild, restCalls, sentAlerts, editedMembers, deletedMessages }
 }
 
-describe('securityShield (comprehensive non-destructive anti-raid defenses)', () => {
+describe('securityShield (slimmed defenses + Gemini Decision AI moderation)', () => {
+  const origCanDecide = sokudan.canDecide
+  const origClassifyMod = sokudan.classifyModerationRisk
+  const origClassifyEdit = sokudan.classifyEditTrap
+  const origFetch = global.fetch
+
   beforeEach(() => {
     delete process.env.SECURITY_SHIELD
     securityShield.resetRuntimeState()
-    tokenBombGuard.resetRuntimeState()
     fakes.installAltDetectionStore()
     fakes.installTokenBombStore()
     fakes.installSecurityShieldStore()
+    sokudan.canDecide = () => false
+    sokudan.classifyModerationRisk = origClassifyMod
+    sokudan.classifyEditTrap = origClassifyEdit
+    global.fetch = origFetch
   })
 
   afterEach(() => {
     securityShield.resetRuntimeState()
-    tokenBombGuard.resetRuntimeState()
     delete process.env.SECURITY_SHIELD
-  })
-
-  test('1A. redacts deleted attachment image previews by default to prevent secondary server suspension', async () => {
-    const { guild } = makeEnv()
-    const summary = securityShield.extractAttachmentSummary([
-      'https://cdn.discordapp.com/attachments/1/2/illegal_image.png?ex=abc',
-      'https://cdn.discordapp.com/attachments/1/2/video.mp4'
-    ])
-    assert.deepEqual(summary, ['`illegal_image.png`', '`video.mp4`'])
-
-    // Verify messageDelete event does NOT embed image preview when redactDeleteLogImages is true (default)
-    const sentLogs = []
-    const guildLogStub = {
-      id: GUILD_ID,
-      event_logs: { messageDelete: LOG_CHAN_ID },
-      isChannelIgnored: () => false,
-      isLogBots: () => false,
-      getEventByName: () => LOG_CHAN_ID
-    }
-    global.bot.guildSettingsCache[GUILD_ID] = guildLogStub
-    const msgStore = require('../../src/db/interfaces/postgres/read')
-    const origGetMsg = msgStore.getMessageById
-    msgStore.getMessageById = async () => ({
-      id: '555555555555555551',
-      author_id: '222222222222222201',
-      channel_id: '333333333333333301',
-      content: 'test message with image',
-      attachment_urls: ['https://cdn.discordapp.com/attachments/1/2/spoiler.png?ex=123'],
-      ts: Date.now()
-    })
-    global.bot.users = new Map([['222222222222222201', { id: '222222222222222201', username: 'alice', bot: false, avatarURL: 'https://cdn.example/a.png' }]])
-    const webhookSenderPath = require.resolve('../../src/bot/modules/webhooksender')
-    require(webhookSenderPath)
-    const origSendWebhook = require.cache[webhookSenderPath].exports
-    require.cache[webhookSenderPath].exports = async payload => { sentLogs.push(payload) }
-
-    try {
-      // Reload messageDelete so it picks up stubbed webhooksender
-      delete require.cache[require.resolve('../../src/bot/events/messageDelete')]
-      const freshMessageDelete = require('../../src/bot/events/messageDelete')
-      await freshMessageDelete.handle({
-        id: '555555555555555551',
-        channel: { id: '333333333333333301', name: 'general', guild }
-      })
-      assert.equal(sentLogs.length, 1)
-      const embedDefault = sentLogs[0].embeds[0]
-      assert.equal(embedDefault.image, undefined, 'deleted image preview must be omitted by default')
-      assert.ok(embedDefault.fields.some(f => f.name.includes('二次凍結防止') && f.value.includes('spoiler.png')))
-
-      // When admin explicitly disables redaction, image preview is shown again
-      await securityShieldSettings.upsertSettings(GUILD_ID, { redactDeleteLogImages: false })
-      await freshMessageDelete.handle({
-        id: '555555555555555551',
-        channel: { id: '333333333333333301', name: 'general', guild }
-      })
-      assert.equal(sentLogs.length, 2)
-      assert.equal(sentLogs[1].embeds[0].image?.url, 'https://cdn.discordapp.com/attachments/1/2/spoiler.png?ex=123')
-    } finally {
-      msgStore.getMessageById = origGetMsg
-      require.cache[webhookSenderPath].exports = origSendWebhook
-      delete require.cache[require.resolve('../../src/bot/events/messageDelete')]
-    }
+    sokudan.canDecide = origCanDecide
+    sokudan.classifyModerationRisk = origClassifyMod
+    sokudan.classifyEditTrap = origClassifyEdit
+    global.fetch = origFetch
   })
 
   test('1B. auditGuildSecurity flags @everyone risky perms, VC/forum blind spots, open NSFW, low safety & webhooks', async () => {
@@ -243,50 +178,6 @@ describe('securityShield (comprehensive non-destructive anti-raid defenses)', ()
     assert.equal(embed.fields.length, 4)
   })
 
-  test('1C. Trust Role auto-promotion promotes established clean members and skips newcomers & restricted offenders', async () => {
-    const now = Date.now()
-    const oldAccountId = makeSnowflakeAt(now - 30 * 86400000, 1)
-    const brandNewAccountId = makeSnowflakeAt(now - 1 * 86400000, 2)
-    const restrictedAccountId = makeSnowflakeAt(now - 60 * 86400000, 3)
-
-    const cleanMember = { id: oldAccountId, roles: [], joinedAt: now - 10 * 86400000, user: { id: oldAccountId, username: 'clean_user', bot: false } }
-    const newMember = { id: brandNewAccountId, roles: [], joinedAt: now - 10 * 86400000, user: { id: brandNewAccountId, username: 'new_user', bot: false } }
-    const offenderMember = { id: restrictedAccountId, roles: [], joinedAt: now - 20 * 86400000, user: { id: restrictedAccountId, username: 'offender', bot: false } }
-
-    const { guild, assignedRoles } = makeEnv({ extraMembers: [cleanMember, newMember, offenderMember] })
-    const settings = await securityShieldSettings.upsertSettings(GUILD_ID, {
-      trustRoleEnabled: true,
-      trustRoleId: TRUST_ROLE_ID,
-      trustMinMemberDays: 3,
-      trustMinAccountDays: 7,
-      trustMinMessages: 2
-    })
-
-    // Mark offender as restricted in DB
-    await altDB.upsertMemberProfile(GUILD_ID, { userID: restrictedAccountId, status: 'restricted', moderationReason: 'watched tag' })
-
-    // 1st message: not enough messages yet
-    const r1 = await securityShield.maybePromoteTrustRole(guild, cleanMember, settings, now)
-    assert.equal(r1.promoted, false)
-    // 2nd message: meets all criteria -> promoted!
-    const r2 = await securityShield.maybePromoteTrustRole(guild, cleanMember, settings, now)
-    assert.equal(r2.promoted, true)
-    assert.equal(r2.roleID, TRUST_ROLE_ID)
-    assert.equal(assignedRoles.length, 1)
-    assert.equal(assignedRoles[0].userID, oldAccountId)
-
-    // Brand new account: blocked even after 2 messages
-    await securityShield.maybePromoteTrustRole(guild, newMember, settings, now)
-    const rNew = await securityShield.maybePromoteTrustRole(guild, newMember, settings, now)
-    assert.equal(rNew.promoted, false)
-
-    // Restricted offender: blocked with offender_status
-    await securityShield.maybePromoteTrustRole(guild, offenderMember, settings, now)
-    const rOff = await securityShield.maybePromoteTrustRole(guild, offenderMember, settings, now)
-    assert.equal(rOff.promoted, false)
-    assert.equal(rOff.reason, 'offender_status')
-  })
-
   test('2. User-installed External App burst (Wick bypass) deletes messages and times out the invoking human user', async () => {
     const invokerId = '222222222222222210'
     const invokerMember = { id: invokerId, roles: [], user: { id: invokerId, username: 'raider' } }
@@ -325,59 +216,10 @@ describe('securityShield (comprehensive non-destructive anti-raid defenses)', ()
     assert.match(sentAlerts[0].embeds[0].title, /外部アプリ/)
   })
 
-  test('3A. Cross-channel spam burst ignores short trivial chat and contains rich/identical multi-channel spam', async () => {
-    const spammerId = '222222222222222220'
-    const spammer = { id: spammerId, roles: [], user: { id: spammerId, username: 'hacked_user' } }
-    const { guild, deletedMessages, editedMembers, sentAlerts } = makeEnv({ extraMembers: [spammer] })
-    const now = Date.now()
-
-    // Short greetings ("hi") across 3 channels should NOT trigger
-    for (let i = 1; i <= 3; i++) {
-      const res = await securityShield.onMessage({
-        id: `61000000000000000${i}`,
-        content: 'こんにちは',
-        author: spammer.user,
-        member: spammer,
-        channel: { id: `33333333333333330${i}`, guild },
-        attachments: [],
-        embeds: []
-      }, { now: now + i * 500 })
-      assert.equal(res.handled, false)
-    }
-
-    // Identical scam link across 3 channels -> deletes all 3 + timeouts sender + alerts mods (no kick/ban)
-    let directDeleted = 0
-    for (let i = 1; i <= 3; i++) {
-      const res = await securityShield.onMessage({
-        id: `62000000000000000${i}`,
-        content: 'FREE NITRO CLAIM NOW https://scam.example/nitro-gift',
-        author: spammer.user,
-        member: spammer,
-        channel: { id: `33333333333333331${i}`, guild },
-        attachments: [],
-        embeds: [],
-        delete: async () => { directDeleted++ }
-      }, { now: now + 3000 + i * 500 })
-      if (i < 3) assert.equal(res.handled, false)
-      else {
-        assert.equal(res.handled, true)
-        assert.equal(res.type, 'cross_channel_spam')
-        assert.equal(res.deletedCount, 3)
-        assert.equal(res.actionResult.status, 'timed_out')
-      }
-    }
-    assert.equal(directDeleted, 1)
-    assert.equal(deletedMessages.length, 2)
-    assert.equal(editedMembers.length, 1)
-    assert.equal(editedMembers[0].userID, spammerId)
-    assert.equal(sentAlerts.length, 1)
-  })
-
   test('3B. Dangerous executable attachments (.exe/.scr/.bat) are deleted with alert only while safe files pass', async () => {
     const userId = '222222222222222230'
     const { guild, editedMembers, sentAlerts } = makeEnv()
 
-    // Safe PNG passes
     const safeRes = await securityShield.onMessage({
       id: '630000000000000001',
       content: 'screenshot',
@@ -388,7 +230,6 @@ describe('securityShield (comprehensive non-destructive anti-raid defenses)', ()
     })
     assert.equal(safeRes.handled, false)
 
-    // Dangerous .scr executable is deleted + mod alert only (zero timeout/ban)
     let deleted = false
     const badRes = await securityShield.onMessage({
       id: '630000000000000002',
@@ -407,13 +248,14 @@ describe('securityShield (comprehensive non-destructive anti-raid defenses)', ()
     assert.match(sentAlerts[0].embeds[0].fields[1].value, /MyGame_Setup\.scr/)
   })
 
-  test('4. Edit-to-Ban entrapment alert triggers only when an aged message is edited to introduce bait phrases', async () => {
+  test('4. Edit-to-Ban entrapment alert uses Gemini Decision AI to filter benign edits and confirm traps', async () => {
     const { guild, sentAlerts } = makeEnv()
     const now = Date.now()
     const freshMsgId = makeSnowflakeAt(now - 30 * 1000, 1)
-    const oldMsgId = makeSnowflakeAt(now - 600 * 1000, 2)
+    const benignMsgId = makeSnowflakeAt(now - 600 * 1000, 2)
+    const trapMsgId = makeSnowflakeAt(now - 700 * 1000, 3)
 
-    // Fresh message (< 300s old) does NOT alert
+    // Fresh message (< 300s old) ignored
     const freshRes = await securityShield.onMessageEdit(
       { id: freshMsgId, content: '何歳ですか？', author: { id: '222222222222222240', username: 'bob', bot: false }, channel: { id: '333333333333333301', guild } },
       { content: '好きな数字は？' },
@@ -421,96 +263,39 @@ describe('securityShield (comprehensive non-destructive anti-raid defenses)', ()
     )
     assert.equal(freshRes.detected, false)
 
-    // Aged message edited from benign text to entrapment phrase -> alerts mods (alert only)
+    // With Gemini Decision AI enabled: benign edit is suppressed
+    sokudan.canDecide = () => true
+    sokudan.classifyEditTrap = async () => ({ intent: 'benign_edit', intentConfidence: 0.92, entrapmentProb: 0.08, isEntrapment: false, source: 'gemini-decision' })
+    const benignRes = await securityShield.onMessageEdit(
+      { id: benignMsgId, content: 'このアニメの主人公って何歳ですか？', author: { id: '222222222222222240', username: 'fan', bot: false }, channel: { id: '333333333333333301', guild } },
+      { content: 'このアニメの主人公について質問' },
+      { now }
+    )
+    assert.equal(benignRes.detected, false)
+    assert.equal(benignRes.filteredByAi, true)
+    assert.equal(sentAlerts.length, 0)
+
+    // Malicious trap confirmed by Gemini Decision AI -> alerts mods with AI verdict
+    sokudan.classifyEditTrap = async () => ({ intent: 'malicious_trap', intentConfidence: 0.95, entrapmentProb: 0.91, isEntrapment: true, source: 'gemini-decision' })
     const trapRes = await securityShield.onMessageEdit(
-      { id: oldMsgId, content: '何歳ですか？', author: { id: '222222222222222240', username: 'troll', bot: false }, channel: { id: '333333333333333301', guild } },
+      { id: trapMsgId, content: '何歳ですか？', author: { id: '222222222222222240', username: 'troll', bot: false }, channel: { id: '333333333333333301', guild } },
       { content: '好きな数字は？' },
       { now }
     )
     assert.equal(trapRes.detected, true)
     assert.equal(sentAlerts.length, 1)
-    assert.match(sentAlerts[0].embeds[0].title, /冤罪通報トラップ/)
+    assert.match(sentAlerts[0].embeds[0].description, /Gemini 判定AI評価/)
     assert.equal(sentAlerts[0].embeds[0].fields[1].value, '好きな数字は？')
     assert.equal(sentAlerts[0].embeds[0].fields[2].value, '何歳ですか？')
-
-    // Unchanged phrase already present in old text -> does NOT alert
-    const sameRes = await securityShield.onMessageEdit(
-      { id: makeSnowflakeAt(now - 700 * 1000, 3), content: '何歳ですか？（補足）', author: { id: '222222222222222240', username: 'user', bot: false }, channel: { id: '333333333333333301', guild } },
-      { content: '何歳ですか？' },
-      { now }
-    )
-    assert.equal(sameRes.detected, false)
   })
 
-  test('5. Mass-join raid burst triggers Discord Incident Actions invite pause and moderator alert', async () => {
-    const { guild, restCalls, sentAlerts } = makeEnv()
-    await securityShieldSettings.upsertSettings(GUILD_ID, {
-      joinRaidThreshold: 4,
-      joinRaidWindowSec: 30,
-      joinRaidPauseInvites: true
-    })
-    const now = Date.now()
-
-    for (let i = 1; i <= 4; i++) {
-      const uid = makeSnowflakeAt(now - 3600 * 1000, i)
-      const res = await securityShield.onMemberJoin(guild, { id: uid, username: `raidbot_${i}`, avatar: null }, { now: now + i * 500 })
-      if (i < 4) assert.equal(res.raidDetected, false)
-      else {
-        assert.equal(res.raidDetected, true)
-        assert.equal(res.invitePauseResult.paused, true)
-        assert.equal(res.alerted, true)
-      }
-    }
-    const pauseCall = restCalls.find(c => c.method === 'PUT' && c.url === `/guilds/${GUILD_ID}/incident-actions`)
-    assert.ok(pauseCall, 'expected PUT /guilds/:id/incident-actions')
-    assert.ok(pauseCall.body.invites_disabled_until)
-    assert.equal(sentAlerts.length, 1)
-    assert.match(sentAlerts[0].embeds[0].title, /大量参加レイド/)
-  })
-
-  test('6 & 7. Webhook burst guard ignores RoboPolice log channel, deletes third-party webhook spam, and Thread/Poll flood times out sender', async () => {
+  test('5. Thread / Forum / Poll flood ignores member-sync packets and times out sender on burst', async () => {
     const floodUserId = '222222222222222250'
     const floodMember = { id: floodUserId, roles: [], user: { id: floodUserId, username: 'flooder' } }
-    const { guild, restCalls, deletedMessages, editedMembers, sentAlerts } = makeEnv({ extraMembers: [floodMember] })
-    await securityShieldSettings.upsertSettings(GUILD_ID, {
-      webhookBurstThreshold: 3,
-      webhookAutoDelete: true,
-      threadPollThreshold: 3
-    })
+    const { editedMembers, sentAlerts } = makeEnv({ extraMembers: [floodMember] })
+    await securityShieldSettings.upsertSettings(GUILD_ID, { threadPollThreshold: 3 })
     const now = Date.now()
 
-    // RoboPolice's own audit log channel webhook is ignored
-    for (let i = 1; i <= 4; i++) {
-      const res = await securityShield.onMessage({
-        id: `64000000000000000${i}`,
-        webhookID: '555555555555555501',
-        content: 'audit log entry',
-        author: { id: '555555555555555501', username: 'RoboPolice', bot: true },
-        channel: { id: LOG_CHAN_ID, guild }
-      }, { now: now + i * 200 })
-      assert.equal(res.handled, false)
-    }
-
-    // Third-party hijacked webhook @everyone ping burst in normal channel -> triggers on 2nd ping, deletes spam + deletes webhook + alerts
-    for (let i = 1; i <= 2; i++) {
-      const res = await securityShield.onMessage({
-        id: `65000000000000000${i}`,
-        webhookID: '555555555555555502',
-        content: '@everyone FREE GIFT',
-        author: { id: '555555555555555502', username: 'HijackedHook', bot: true },
-        channel: { id: '333333333333333301', guild }
-      }, { now: now + i * 200 })
-      if (i === 1) assert.equal(res.handled, false)
-      if (i === 2) {
-        assert.equal(res.handled, true)
-        assert.equal(res.type, 'webhook_abuse')
-        assert.equal(res.webhookDeleted, true)
-      }
-    }
-    assert.ok(restCalls.some(c => c.method === 'DELETE' && c.url === '/webhooks/555555555555555502'))
-    assert.ok(deletedMessages.length >= 2)
-
-    // Thread/Poll flood via rawWS: newly_created: false is ignored; 3 new threads/polls timeout sender
     const syncRes = await securityShield.onRawPacket({
       op: 0,
       t: 'THREAD_CREATE',
@@ -539,7 +324,109 @@ describe('securityShield (comprehensive non-destructive anti-raid defenses)', ()
     assert.ok(sentAlerts.some(a => /スレッド／フォーラム／投票/.test(a.embeds[0].title)))
   })
 
-  test('8. /altcheck audit and /altcheck shield status|config|trustrole work end-to-end', async () => {
+  test('6. Gemini Decision AI multimodal moderation screens text + Discord CDN images, respects alert_only / delete_timeout / NSFW channel / daily cap', async () => {
+    const userId = '222222222222222260'
+    const member = { id: userId, roles: [], user: { id: userId, username: 'scammer', bot: false } }
+    const { guild, editedMembers, sentAlerts } = makeEnv({ extraMembers: [member] })
+    const aiCalls = []
+
+    sokudan.canDecide = () => true
+    global.fetch = async url => {
+      assert.match(String(url), /^https:\/\/cdn\.discordapp\.com\//)
+      return {
+        ok: true,
+        headers: { get: () => '16' },
+        arrayBuffer: async () => Buffer.from('89504e470d0a1a0a', 'hex')
+      }
+    }
+
+    // 6a. Trivial short chat is skipped with 0 AI calls
+    sokudan.classifyModerationRisk = async input => {
+      aiCalls.push(input)
+      return { category: 'safe', categoryConfidence: 0.99, violationProb: 0.01, severity: 0.1, isViolation: false, safetyBlocked: false }
+    }
+    const trivial = await securityShield.onMessage({
+      id: '710000000000000001',
+      content: '草',
+      author: member.user,
+      member,
+      channel: { id: '333333333333333301', name: 'general', nsfw: false, guild },
+      attachments: []
+    })
+    assert.equal(trivial.handled, false)
+    assert.equal(aiCalls.length, 0)
+
+    // 6b. Default alert_only flags scam text + image WITHOUT deleting or timing out
+    sokudan.classifyModerationRisk = async input => {
+      aiCalls.push(input)
+      return { category: 'scam_phishing', categoryConfidence: 0.94, violationProb: 0.92, severity: 1.9, isViolation: true, safetyBlocked: false }
+    }
+    let deletedCount = 0
+    const scamAlertOnly = await securityShield.onMessage({
+      id: '710000000000000002',
+      content: '無料Nitro配布中！今すぐここからログイン https://evil.example',
+      author: member.user,
+      member,
+      channel: { id: '333333333333333301', name: 'general', nsfw: false, guild },
+      attachments: [{ filename: 'fake_nitro.png', content_type: 'image/png', size: 1200, url: 'https://cdn.discordapp.com/attachments/1/2/fake_nitro.png' }],
+      delete: async () => { deletedCount++ }
+    })
+    assert.equal(scamAlertOnly.handled, true)
+    assert.equal(scamAlertOnly.type, 'ai_moderation')
+    assert.equal(scamAlertOnly.scannedImages, 1)
+    assert.equal(scamAlertOnly.deleted, false)
+    assert.equal(deletedCount, 0)
+    assert.equal(editedMembers.length, 0)
+    assert.equal(sentAlerts.length, 1)
+    assert.match(sentAlerts[0].embeds[0].title, /Gemini 判定AI/)
+    assert.ok(aiCalls[0].some(b => b.type === 'image' && b.mime_type === 'image/png' && b.resolution === 'low'))
+
+    // 6c. In delete_timeout mode, high-confidence violation deletes + times out (never bans)
+    await securityShieldSettings.upsertSettings(GUILD_ID, { aiModAction: 'delete_timeout', aiModDailyCap: 3 })
+    const scamDelTimeout = await securityShield.onMessage({
+      id: '710000000000000003',
+      content: '仮想通貨2倍キャンペーン！今すぐウォレット接続 https://drain.example',
+      author: member.user,
+      member,
+      channel: { id: '333333333333333301', name: 'general', nsfw: false, guild },
+      attachments: [],
+      delete: async () => { deletedCount++ }
+    })
+    assert.equal(scamDelTimeout.handled, true)
+    assert.equal(scamDelTimeout.deleted, true)
+    assert.equal(deletedCount, 1)
+    assert.equal(editedMembers.length, 1)
+    assert.equal(editedMembers[0].userID, userId)
+
+    // 6d. Adult nsfw_gore inside designated NSFW channel is allowed (no alert/delete)
+    sokudan.classifyModerationRisk = async input => {
+      aiCalls.push(input)
+      return { category: 'nsfw_gore', categoryConfidence: 0.9, violationProb: 0.88, severity: 1.7, isViolation: true, safetyBlocked: false }
+    }
+    const nsfwAllowed = await securityShield.onMessage({
+      id: '710000000000000004',
+      content: 'r18イラスト投稿します',
+      author: member.user,
+      member,
+      channel: { id: '333333333333333399', name: 'nsfw-art', nsfw: true, guild },
+      attachments: []
+    })
+    assert.equal(nsfwAllowed.handled, false)
+
+    // 6e. Daily cap reached (3/3 used) -> 4th call skipped
+    const capped = await securityShield.onMessage({
+      id: '710000000000000005',
+      content: 'これは日次上限到達後のテストメッセージです',
+      author: member.user,
+      member,
+      channel: { id: '333333333333333301', name: 'general', nsfw: false, guild },
+      attachments: []
+    })
+    assert.equal(capped.handled, false)
+    assert.equal(aiCalls.length, 3)
+  })
+
+  test('7. /altcheck audit and /altcheck shield status|config work end-to-end', async () => {
     makeEnv({ everyoneRolePerms: ['useExternalApps'] })
     const replies = []
     const makeInteraction = (options) => ({
@@ -552,17 +439,14 @@ describe('securityShield (comprehensive non-destructive anti-raid defenses)', ()
       editOriginalMessage: async payload => { replies.push(payload) }
     })
 
-    // /altcheck audit
     await altcheckCmd.func(makeInteraction([{ type: 1, name: 'audit', options: [] }]))
     assert.equal(replies.length, 1)
     assert.match(replies[0].embeds[0].title, /サーバーセキュリティ診断/)
 
-    // /altcheck shield status
     await altcheckCmd.func(makeInteraction([{ type: 2, name: 'shield', options: [{ type: 1, name: 'status', options: [] }] }]))
     assert.equal(replies.length, 2)
-    assert.match(replies[1].embeds[0].title, /総合荒らし防御シールド設定/)
+    assert.match(replies[1].embeds[0].title, /荒らし防御シールド＆Gemini 判定AI設定/)
 
-    // /altcheck shield config
     await altcheckCmd.func(makeInteraction([{
       type: 2,
       name: 'shield',
@@ -570,43 +454,88 @@ describe('securityShield (comprehensive non-destructive anti-raid defenses)', ()
         type: 1,
         name: 'config',
         options: [
-          { name: 'cross_channel_action', value: 'delete_role' },
-          { name: 'punish_role', value: PUNISH_ROLE_ID },
-          { name: 'webhook_auto_delete', value: true },
+          { name: 'ai_mod', value: true },
+          { name: 'ai_mod_images', value: true },
+          { name: 'ai_mod_action', value: 'delete_alert' },
+          { name: 'ai_mod_threshold', value: 85 },
+          { name: 'ai_mod_daily_cap', value: 300 },
           { name: 'timeout_sec', value: 7200 }
         ]
       }]
     }]))
     assert.equal(replies.length, 3)
     assert.match(replies[2].embeds[0].title, /設定を保存しました/)
-    const cfg1 = await securityShieldSettings.getSettings(GUILD_ID)
-    assert.equal(cfg1.crossChannelAction, 'delete_role')
-    assert.equal(cfg1.punishRoleId, PUNISH_ROLE_ID)
-    assert.equal(cfg1.webhookAutoDelete, true)
-    assert.equal(cfg1.timeoutSec, 7200)
+    const cfg = await securityShieldSettings.getSettings(GUILD_ID)
+    assert.equal(cfg.aiModAction, 'delete_alert')
+    assert.equal(cfg.aiModThreshold, 85)
+    assert.equal(cfg.aiModDailyCap, 300)
+    assert.equal(cfg.timeoutSec, 7200)
+  })
 
-    // /altcheck shield trustrole
-    await altcheckCmd.func(makeInteraction([{
-      type: 2,
-      name: 'shield',
-      options: [{
-        type: 1,
-        name: 'trustrole',
-        options: [
-          { name: 'role', value: TRUST_ROLE_ID },
-          { name: 'min_member_days', value: 5 },
-          { name: 'min_account_days', value: 14 },
-          { name: 'min_messages', value: 20 }
-        ]
-      }]
-    }]))
-    assert.equal(replies.length, 4)
-    assert.match(replies[3].embeds[0].title, /信頼ロール自動付与の設定を保存しました/)
-    const cfg2 = await securityShieldSettings.getSettings(GUILD_ID)
-    assert.equal(cfg2.trustRoleEnabled, true)
-    assert.equal(cfg2.trustRoleId, TRUST_ROLE_ID)
-    assert.equal(cfg2.trustMinMemberDays, 5)
-    assert.equal(cfg2.trustMinAccountDays, 14)
-    assert.equal(cfg2.trustMinMessages, 20)
+  test('8. sokudan.classifyModerationRisk & classifyEditTrap parse Decisions API responses and HTTP 400 safety blocks', async () => {
+    const prevDecision = process.env.GEMINI_DECISION_API
+    const prevAcc = process.env.CLOUDFLARE_ACCOUNT_ID
+    const prevGw = process.env.CLOUDFLARE_AI_GATEWAY_ID
+    const prevTok = process.env.CLOUDFLARE_AI_GATEWAY_TOKEN
+    const prevKey = process.env.GEMINI_API_KEY
+    fakes.configureGateway()
+    delete process.env.GEMINI_DECISION_API
+    sokudan.canDecide = origCanDecide
+    sokudan.decisionState.usable = null
+    sokudan.decisionState.checkedAt = 0
+
+    try {
+      // 8a. Normal JSON violation response
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          answers: {
+            category: { choice: 'scam_phishing', confidence: 0.91 },
+            is_violation: { noul: 0.89 },
+            severity: { score: 1.8 }
+          }
+        })
+      })
+      const modRes = await sokudan.classifyModerationRisk('無料Nitro配布中 https://evil.example', { threshold: 0.75 })
+      assert.equal(modRes.category, 'scam_phishing')
+      assert.equal(modRes.isViolation, true)
+      assert.equal(modRes.safetyBlocked, false)
+
+      // 8b. HTTP 400 Google safety block maps to high-risk safety_blocked without tripping circuit breaker
+      global.fetch = async () => ({
+        ok: false,
+        status: 400,
+        text: async () => '{"error":{"message":"Request blocked by SAFETY policy"}}'
+      })
+      const blockRes = await sokudan.classifyModerationRisk('unsafe payload')
+      assert.equal(blockRes.safetyBlocked, true)
+      assert.equal(blockRes.category, 'safety_blocked')
+      assert.equal(blockRes.isViolation, true)
+      assert.notEqual(sokudan.decisionState.usable, false)
+
+      // 8c. Edit-trap classifier distinguishes benign_edit vs malicious_trap
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          answers: {
+            intent: { choice: 'benign_edit', confidence: 0.94 },
+            is_entrapment: { noul: 0.05 }
+          }
+        })
+      })
+      const editRes = await sokudan.classifyEditTrap('キャラについて質問', 'このキャラって何歳ですか？', { ageSec: 600 })
+      assert.equal(editRes.intent, 'benign_edit')
+      assert.equal(editRes.isEntrapment, false)
+    } finally {
+      if (prevDecision === undefined) delete process.env.GEMINI_DECISION_API; else process.env.GEMINI_DECISION_API = prevDecision
+      if (prevAcc === undefined) delete process.env.CLOUDFLARE_ACCOUNT_ID; else process.env.CLOUDFLARE_ACCOUNT_ID = prevAcc
+      if (prevGw === undefined) delete process.env.CLOUDFLARE_AI_GATEWAY_ID; else process.env.CLOUDFLARE_AI_GATEWAY_ID = prevGw
+      if (prevTok === undefined) delete process.env.CLOUDFLARE_AI_GATEWAY_TOKEN; else process.env.CLOUDFLARE_AI_GATEWAY_TOKEN = prevTok
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevKey
+      sokudan.decisionState.usable = null
+      sokudan.decisionState.checkedAt = 0
+    }
   })
 })

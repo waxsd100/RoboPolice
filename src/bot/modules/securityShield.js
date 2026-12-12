@@ -1,14 +1,11 @@
-// Generic, per-guild comprehensive Anti-Raid & Security Shield (zero AI cost, zero hardcoded IDs,
-// strictly non-destructive: NO automatic kick/ban):
-//   1. Deleted-message log image redaction (`extractAttachmentSummary`) to prevent secondary server suspension
-//   2. Server security permission & webhook audit (`auditGuildSecurity`) to close blind-spot channels
-//   3. Graduated Trust Role auto-promotion (`maybePromoteTrustRole`) so @everyone media/links can be locked
-//   4. User-installed External App spam burst defense (`onRawPacket` MESSAGE_CREATE) targeting the invoking user
-//   5. Compromised-account cross-channel spam containment & dangerous executable attachment deletion
-//   6. Message-edit entrapment ("Edit-to-Ban") moderator diff alerts (`onMessageEdit`)
-//   7. Mass-join raid burst detection & Discord Incident Actions invite/DM auto-pause (`onMemberJoin`)
-//   8. Non-RoboPolice Webhook abuse / hijack burst containment (`onMessage`)
-//   9. Thread / Forum / Poll flood containment (`onRawPacket` THREAD_CREATE / MESSAGE_CREATE poll)
+// Generic, per-guild slimmed Security Shield (zero hardcoded IDs, strictly non-destructive:
+// NO automatic kick/ban, zero overlap with Wick or Discord built-in features):
+//   1. Server security permission & webhook audit (`auditGuildSecurity`) to close blind-spot channels
+//   2. User-installed External App spam burst defense (`onRawPacket` MESSAGE_CREATE) targeting the invoking user
+//   3. Dangerous executable attachment deletion (.exe, .scr, .bat, etc. — Discord AutoMod cannot filter filenames)
+//   4. Message-edit entrapment ("Edit-to-Ban") moderator diff alerts refined by Gemini Decision AI (`onMessageEdit`)
+//   5. Thread / Forum / Poll flood containment (`onRawPacket` THREAD_CREATE / MESSAGE_CREATE poll)
+//   6. Gemini Decision AI (`gemini-decision-1`) multimodal (text + image) content moderation (`onMessage`)
 
 const altDB = require('../../db/interfaces/postgres/altDetection')
 const securityShieldSettings = require('../../db/interfaces/postgres/securityShieldSettings')
@@ -16,17 +13,28 @@ const tokenBombSettings = require('../../db/interfaces/postgres/tokenBombSetting
 const altDetector = require('./altDetector')
 const tokenBombGuard = require('./tokenBombGuard')
 const wickModeration = require('./wickModeration')
+const sokudan = require('../utils/sokudan')
 const { EMBED_COLORS } = require('../utils/constants')
-const { formatJstDate } = require('../utils/youtube')
 const zenoh = require('../../miscellaneous/zenoh')
 
 const DISCORD_EPOCH = 1420070400000
 const MAX_TRACKED_KEYS = 5000
 const ALERT_COOLDOWN_MS = 2 * 60 * 1000
-const JOIN_RAID_ALERT_COOLDOWN_MS = 5 * 60 * 1000
+const AI_MOD_MAX_IMAGE_BYTES = 4 * 1024 * 1024
+const AI_MOD_IMAGE_TIMEOUT_MS = 4000
+const AI_MOD_MAX_IMAGES = 2
+const AI_MOD_MIN_TEXT_CHARS = 8
 
 const DANGEROUS_EXT_RE = /\.(?:exe|scr|bat|cmd|com|pif|msi|msp|vbs|vbe|jse|wsf|wsh|hta|lnk|cpl|reg|dll|apk|dmg|iso|img)$/i
 const URL_RE = /https?:\/\/\S+|discord(?:\.gg|app\.com\/invite|\.com\/invite)\/[A-Za-z0-9-]+/i
+const DISCORD_CDN_HOSTS = new Set(['cdn.discordapp.com', 'media.discordapp.net'])
+const IMAGE_MIME_BY_EXT = Object.freeze({
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif'
+})
 
 // High-risk entrapment / child-safety bait phrases commonly used in Edit-to-Ban attacks.
 const ENTRAPMENT_PATTERNS = [
@@ -36,13 +44,10 @@ const ENTRAPMENT_PATTERNS = [
   /\b(?:how old are you|are you under\s?1[38]|underage|minor|child\s+safety|predator|csam|cp\b|illegal content to minors)/i
 ]
 
-const crossChannelHistory = new Map() // `${guildID}:${userID}` -> [{ ts, channelID, messageID, sig }]
 const externalAppHistory = new Map() // `${guildID}:${invokingUserID}` -> [{ ts, channelID, messageID, appID }]
-const webhookHistory = new Map() // `${guildID}:${webhookID}` -> [{ ts, channelID, messageID, everyonePing }]
 const threadPollHistory = new Map() // `${guildID}:${userID}` -> [{ ts, kind, refID }]
-const joinHistory = new Map() // guildID -> [{ ts, userID, username, accountCreatedAt, defaultAvatar }]
-const trustMsgCounts = new Map() // `${guildID}:${userID}` -> number
 const alertCooldowns = new Map() // key -> expiresAt
+const aiDailyCounts = new Map() // `${guildID}:${YYYY-MM-DD}` -> number
 
 function setBounded (map, key, value, max = MAX_TRACKED_KEYS) {
   if (map.has(key)) map.delete(key)
@@ -54,13 +59,10 @@ function setBounded (map, key, value, max = MAX_TRACKED_KEYS) {
 }
 
 function resetRuntimeState () {
-  crossChannelHistory.clear()
   externalAppHistory.clear()
-  webhookHistory.clear()
   threadPollHistory.clear()
-  joinHistory.clear()
-  trustMsgCounts.clear()
   alertCooldowns.clear()
+  aiDailyCounts.clear()
 }
 
 function isGloballyEnabled () {
@@ -98,37 +100,36 @@ function snowflakeTimestamp (id) {
 function botHasPerm (guild, permName) {
   const botID = global.bot?.user?.id
   if (!guild?.id || !botID) return false
-  const botMember = guild.members?.get?.(botID)
-  if (!botMember?.permissions) return false
-  if (typeof botMember.permissions.has === 'function') {
-    return Boolean(botMember.permissions.has(permName) || botMember.permissions.has('administrator'))
+  const me = guild.members?.get?.(botID)
+  if (!me?.permissions) return false
+  if (typeof me.permissions.has === 'function') {
+    return me.permissions.has('administrator') || me.permissions.has(permName)
   }
-  return Boolean(botMember.permissions.json?.[permName] || botMember.permissions.json?.administrator)
+  return Boolean(me.permissions.json?.administrator || me.permissions.json?.[permName])
 }
 
 function highestRolePosition (guild, member) {
-  if (!guild?.roles || !member || !Array.isArray(member.roles) || !member.roles.length) return -1
-  let highest = -1
-  for (const rID of member.roles) {
-    const r = guild.roles.get?.(rID)
-    if (r && typeof r.position === 'number' && r.position > highest) highest = r.position
+  if (!guild?.roles || !member?.roles?.length) return -1
+  let max = -1
+  for (const rId of member.roles) {
+    const pos = guild.roles.get?.(rId)?.position
+    if (typeof pos === 'number' && pos > max) max = pos
   }
-  return highest
+  return max
 }
 
-function botOutranksMember (guild, member) {
-  const botID = global.bot?.user?.id
-  if (!guild?.id || !botID) return false
-  if (guild.ownerID && String(member?.id || member?.user?.id) === String(guild.ownerID)) return false
-  const botMember = guild.members?.get?.(botID)
-  if (!botMember) return false
-  const botPos = highestRolePosition(guild, botMember)
+function canModerateTarget (guild, member) {
+  if (!guild?.id || !member?.id) return false
+  if (guild.ownerID && String(guild.ownerID) === String(member.id)) return false
+  if (global.bot?.user?.id && String(global.bot.user.id) === String(member.id)) return false
+  const me = guild.members?.get?.(global.bot?.user?.id)
+  const botPos = highestRolePosition(guild, me)
   const targetPos = highestRolePosition(guild, member)
-  if (botPos < 0 && targetPos < 0) return true
-  return botPos > targetPos
+  if (botPos >= 0 && targetPos >= 0 && botPos <= targetPos) return false
+  return true
 }
 
-async function deleteMessageByIds (channelID, messageID, reason) {
+async function deleteMessageByIds (channelID, messageID, reason = 'RoboPolice Security Shield') {
   if (!channelID || !messageID) return false
   try {
     if (typeof global.bot?.deleteMessage === 'function') {
@@ -143,59 +144,30 @@ async function deleteMessageByIds (channelID, messageID, reason) {
   return false
 }
 
-async function applyReversibleContainment (guild, member, userID, { action = 'delete_timeout', roleId = null, timeoutSec = 3600, reason = 'RoboPolice Security Shield' }) {
-  if (!guild?.id || !userID || action === 'delete_only') {
-    return { applied: false, action, status: 'delete_only' }
+// Strictly reversible timeout helper — NEVER kicks or bans.
+async function applyTimeout (guild, member, userID, { timeoutSec, reason }) {
+  if (!botHasPerm(guild, 'moderateMembers')) {
+    return { applied: false, status: 'missing_permission' }
   }
-  const liveMember = guild.members?.get?.(userID) || member
-  if (!liveMember || liveMember.bot || liveMember.user?.bot) {
-    return { applied: false, action, status: 'not_human_member' }
+  if (member && !canModerateTarget(guild, member)) {
+    return { applied: false, status: 'role_hierarchy' }
   }
-  const auditReason = String(reason).slice(0, 500)
-
-  if (action === 'delete_role') {
-    const role = roleId ? guild.roles?.get?.(roleId) : null
-    if (!roleId || !role) return { applied: false, action, status: 'role_not_found', roleID: roleId }
-    if (role.managed) return { applied: false, action, status: 'managed_role', roleID: roleId }
-    if (!botHasPerm(guild, 'manageRoles')) return { applied: false, action, status: 'missing_permission', roleID: roleId }
-    const botPos = highestRolePosition(guild, guild.members?.get?.(global.bot?.user?.id))
-    if (botPos >= 0 && typeof role.position === 'number' && botPos <= role.position) {
-      return { applied: false, action, status: 'role_hierarchy', roleID: roleId }
+  const until = new Date(Date.now() + Math.max(60, Number(timeoutSec || 3600)) * 1000).toISOString()
+  try {
+    if (typeof guild.editMember === 'function') {
+      await guild.editMember(userID, { communicationDisabledUntil: until }, reason)
+    } else if (typeof global.bot?.requestHandler?.request === 'function') {
+      await global.bot.requestHandler.request('PATCH', `/guilds/${guild.id}/members/${userID}`, true, {
+        communication_disabled_until: until,
+        reason
+      })
+    } else {
+      return { applied: false, status: 'no_api' }
     }
-    try {
-      if (typeof guild.addMemberRole === 'function') {
-        await guild.addMemberRole(userID, roleId, auditReason)
-      } else {
-        await global.bot.requestHandler.request('PUT', `/guilds/${guild.id}/members/${userID}/roles/${roleId}`, true, { reason: auditReason })
-      }
-      return { applied: true, action, status: 'role_assigned', roleID: roleId }
-    } catch (err) {
-      return { applied: false, action, status: 'api_error', roleID: roleId, error: String(err?.message || '') }
-    }
+    return { applied: true, status: 'timed_out', until, timeoutSec }
+  } catch (err) {
+    return { applied: false, status: 'api_error', error: String(err?.message || '') }
   }
-
-  if (action === 'delete_timeout') {
-    if (!botHasPerm(guild, 'moderateMembers')) return { applied: false, action, status: 'missing_permission' }
-    if (!botOutranksMember(guild, liveMember)) return { applied: false, action, status: 'role_hierarchy' }
-    const until = new Date(Date.now() + timeoutSec * 1000).toISOString()
-    try {
-      if (typeof guild.editMember === 'function') {
-        await guild.editMember(userID, { communicationDisabledUntil: until }, auditReason)
-      } else if (typeof global.bot?.requestHandler?.request === 'function') {
-        await global.bot.requestHandler.request('PATCH', `/guilds/${guild.id}/members/${userID}`, true, {
-          communication_disabled_until: until,
-          reason: auditReason
-        })
-      } else {
-        return { applied: false, action, status: 'no_api' }
-      }
-      return { applied: true, action, status: 'timed_out', until, timeoutSec }
-    } catch (err) {
-      return { applied: false, action, status: 'api_error', error: String(err?.message || '') }
-    }
-  }
-
-  return { applied: false, action, status: 'unknown_action' }
 }
 
 async function markRestrictedSafe (guildID, userID, reason, userObj, now = Date.now()) {
@@ -217,26 +189,6 @@ async function markRestrictedSafe (guildID, userID, reason, userObj, now = Date.
   } catch (_) {}
 }
 
-// ==================== 1A. DELETED LOG IMAGE REDACTION ====================
-function extractAttachmentSummary (attachmentUrls) {
-  if (!Array.isArray(attachmentUrls) || !attachmentUrls.length) return []
-  return attachmentUrls.slice(0, 10).map((raw, idx) => {
-    try {
-      const u = new URL(String(raw))
-      const seg = decodeURIComponent(u.pathname.split('/').pop() || '')
-      return seg ? `\`${seg.slice(0, 80)}\`` : `\`attachment-${idx + 1}\``
-    } catch (_) {
-      return `\`attachment-${idx + 1}\``
-    }
-  })
-}
-
-async function shouldRedactDeleteLogImages (guildID) {
-  if (!isGloballyEnabled() || !guildID) return false
-  const cfg = await securityShieldSettings.getSettings(guildID).catch(() => null)
-  return cfg ? Boolean(cfg.redactDeleteLogImages) : true
-}
-
 // ==================== 3B. DANGEROUS EXECUTABLE ATTACHMENTS ====================
 function findDangerousAttachments (attachments) {
   if (!Array.isArray(attachments) || !attachments.length) return []
@@ -251,246 +203,228 @@ function findDangerousAttachments (attachments) {
   return hits
 }
 
-// ==================== 3A. COMPROMISED-ACCOUNT CROSS-CHANNEL SPAM ====================
-function buildCrossChannelSignature (message) {
-  const rawText = String(message?.content || '').trim().toLowerCase().replace(/\s+/g, ' ')
-  const attNames = (message?.attachments || []).map(a => String(a?.filename || '').toLowerCase()).filter(Boolean).sort()
-  const embedParts = (message?.embeds || []).map(e => String(e?.url || e?.title || '').toLowerCase()).filter(Boolean)
-  const hasRich = attNames.length > 0 || embedParts.length > 0 || URL_RE.test(rawText)
-  if (!hasRich && rawText.length < 12) return null
-  return `${rawText.slice(0, 200)}|${attNames.join(',')}|${embedParts.join(',')}`
+// ==================== GEMINI DECISION AI MULTIMODAL MODERATION ====================
+function utcDayKey (guildID, now = Date.now()) {
+  const d = new Date(now).toISOString().slice(0, 10)
+  return `${guildID}:${d}`
 }
 
-async function checkCrossChannelSpam (message, settings, now = Date.now()) {
-  if (!settings.crossChannelSpamEnabled) return { triggered: false }
-  const guild = message.channel.guild
-  const userID = String(message.author.id)
-  const sig = buildCrossChannelSignature(message)
-  if (!sig) return { triggered: false }
-
-  const key = `${guild.id}:${userID}`
-  const cutoff = now - settings.crossChannelWindowSec * 1000
-  const list = (crossChannelHistory.get(key) || []).filter(e => e.ts >= cutoff)
-  list.push({ ts: now, channelID: String(message.channel.id), messageID: String(message.id || ''), sig })
-  setBounded(crossChannelHistory, key, list)
-
-  const matching = list.filter(e => e.sig === sig)
-  const distinctChannels = [...new Set(matching.map(e => e.channelID))]
-  if (distinctChannels.length < settings.crossChannelThreshold) return { triggered: false }
-
-  // Consume matched records so we don't fire twice for the same burst
-  setBounded(crossChannelHistory, key, list.filter(e => e.sig !== sig))
-
-  let deletedCount = 0
-  for (const item of matching) {
-    if (item.messageID === String(message.id || '') && typeof message.delete === 'function') {
-      try {
-        await message.delete('Cross-channel spam containment')
-        deletedCount++
-        continue
-      } catch (_) {}
-    }
-    if (await deleteMessageByIds(item.channelID, item.messageID, 'Cross-channel spam containment')) {
-      deletedCount++
-    }
-  }
-
-  const reason = `複数チャンネル横断スパム検知（${settings.crossChannelWindowSec}秒以内に${distinctChannels.length}チャンネルへ同一投稿）`
-  const actionResult = await applyReversibleContainment(guild, message.member, userID, {
-    action: settings.crossChannelAction,
-    roleId: settings.punishRoleId,
-    timeoutSec: settings.timeoutSec,
-    reason
-  })
-  await markRestrictedSafe(guild.id, userID, reason, message.author, now)
-
-  const wickReason = '乗っ取り／横断スパム検知'
-  const embed = {
-    title: '🚨 乗っ取り疑い・複数チャンネル横断スパムを遮断しました',
-    color: EMBED_COLORS.RED,
-    description: [
-      `✅ **${distinctChannels.length} チャンネル**への連続同一投稿を検知し、**${deletedCount}/${matching.length} 件**を削除しました。`,
-      actionResult.status === 'timed_out'
-        ? `🔇 送信者を **${tokenBombGuard.formatDurationJa(settings.timeoutSec)}** タイムアウトしました。`
-        : actionResult.status === 'role_assigned'
-          ? `🏷️ 処罰ロール <@&${actionResult.roleID}> を付与しました。`
-          : 'ℹ️ 自動削除＋通知のみ実行しました（自動BAN/Kickなし）。'
-    ].join('\n'),
-    fields: [
-      {
-        name: '対象ユーザー',
-        value: `<@${userID}> (**${message.author.username || userID}**)\nID: \`${userID}\``
-      },
-      {
-        name: '投稿先チャンネル',
-        value: clamp(distinctChannels.map(id => `<#${id}>`).join(' '), 1024)
-      },
-      {
-        name: 'Wick コマンド候補（手動処置用・コピペ対応）',
-        value: clamp([
-          `隔離: \`${wickModeration.formatWickSlashCommand('quarantine', { user: userID, reason: wickReason })}\``,
-          `BAN: \`${wickModeration.formatWickSlashCommand('ban', { user: userID, reason: wickReason })}\``
-        ].join('\n'), 1024)
-      }
-    ],
-    footer: { text: 'RoboPolice Security Shield（横断スパム防御）' },
-    timestamp: new Date(now)
-  }
-  await altDetector.postModeratorAlert(guild, embed)
-
-  if (zenoh.isEnabled()) {
-    zenoh.publishEvent({
-      guildId: guild.id,
-      kind: 'security',
-      severity: 'high',
-      title: '複数チャンネル横断スパム遮断',
-      summary: `${message.author.username || userID}: ${distinctChannels.length}ch (${deletedCount}件削除 / ${actionResult.status})`,
-      meta: { action: 'cross_channel_spam', userId: userID, channels: distinctChannels.length, deletedCount }
-    })
-  }
-
-  return { triggered: true, distinctChannels, deletedCount, actionResult }
+function consumeDailyAiQuota (guildID, cap, now = Date.now()) {
+  if (!cap || cap <= 0) return true
+  const key = utcDayKey(guildID, now)
+  const used = aiDailyCounts.get(key) || 0
+  if (used >= cap) return false
+  setBounded(aiDailyCounts, key, used + 1)
+  return true
 }
 
-// ==================== 6. WEBHOOK ABUSE GUARD ====================
-function isRoboPoliceAuditChannel (guildID, channelID) {
-  const gs = global.bot?.guildSettingsCache?.[guildID]
-  if (!gs?.event_logs) return false
-  return Object.values(gs.event_logs).includes(String(channelID))
+function getDailyAiUsage (guildID, now = Date.now()) {
+  return aiDailyCounts.get(utcDayKey(guildID, now)) || 0
 }
 
-async function checkWebhookAbuse (message, settings, now = Date.now()) {
-  if (!settings.webhookGuardEnabled || !message.webhookID) return { triggered: false }
-  const guild = message.channel.guild
-  if (isRoboPoliceAuditChannel(guild.id, message.channel.id)) return { triggered: false }
-
-  const whId = String(message.webhookID)
-  const key = `${guild.id}:${whId}`
-  const cutoff = now - settings.webhookBurstWindowSec * 1000
-  const everyonePing = /@(?:everyone|here)/.test(String(message.content || ''))
-  const list = (webhookHistory.get(key) || []).filter(e => e.ts >= cutoff)
-  list.push({ ts: now, channelID: String(message.channel.id), messageID: String(message.id || ''), everyonePing })
-  setBounded(webhookHistory, key, list)
-
-  const pingCount = list.filter(e => e.everyonePing).length
-  if (list.length < settings.webhookBurstThreshold && pingCount < 2) {
-    return { triggered: false }
+function inferImageMime (att) {
+  const ct = String(att?.content_type || att?.contentType || '').split(';')[0].trim().toLowerCase()
+  if (['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(ct)) return ct
+  const name = String(att?.filename || '').toLowerCase()
+  for (const [ext, mime] of Object.entries(IMAGE_MIME_BY_EXT)) {
+    if (name.endsWith(ext)) return mime
   }
-
-  const batch = [...list]
-  webhookHistory.delete(key)
-
-  let deletedCount = 0
-  for (const item of batch) {
-    if (await deleteMessageByIds(item.channelID, item.messageID, 'Webhook spam burst protection')) {
-      deletedCount++
-    }
-  }
-
-  let webhookDeleted = false
-  if (settings.webhookAutoDelete && botHasPerm(guild, 'manageWebhooks') && typeof global.bot?.requestHandler?.request === 'function') {
-    try {
-      await global.bot.requestHandler.request('DELETE', `/webhooks/${whId}`, true, { reason: 'RoboPolice: Webhook spam burst detected' })
-      webhookDeleted = true
-    } catch (_) {}
-  }
-
-  const cdKey = `webhook:${guild.id}:${whId}`
-  if (!isOnCooldown(cdKey, now)) {
-    markCooldown(cdKey, ALERT_COOLDOWN_MS, now)
-    await altDetector.postModeratorAlert(guild, {
-      title: '🚨 Webhook スパム／乗っ取り連投を検知しました',
-      color: EMBED_COLORS.RED,
-      description: [
-        `Webhook \`${whId}\` から ${settings.webhookBurstWindowSec}秒以内に **${batch.length}件**（\`@everyone/@here\`: ${pingCount}件）の連投を検知し、**${deletedCount}件**を削除しました。`,
-        webhookDeleted
-          ? '🗑️ 自動削除設定により該当 Webhook を削除しました。'
-          : '💡 不正な Webhook の場合はチャンネル設定 → 連携サービス → ウェブフックから削除してください。'
-      ].join('\n'),
-      fields: [{ name: '対象チャンネル', value: `<#${message.channel.id}>` }],
-      footer: { text: 'RoboPolice Security Shield（Webhook 防御）' },
-      timestamp: new Date(now)
-    })
-  }
-
-  return { triggered: true, webhookID: whId, deletedCount, webhookDeleted }
+  return null
 }
 
-// ==================== 1C. GRADUATED TRUST ROLE AUTO-PROMOTION ====================
-async function maybePromoteTrustRole (guild, member, settings, now = Date.now()) {
-  if (!settings.trustRoleEnabled || !settings.trustRoleId || !guild?.id || !member) return { promoted: false }
-  const userID = String(member.id || member.user?.id || '')
-  if (!userID || member.bot || member.user?.bot) return { promoted: false }
-
-  const roleID = settings.trustRoleId
-  const role = guild.roles?.get?.(roleID)
-  if (!role || role.managed) return { promoted: false }
-  if (Array.isArray(member.roles) && member.roles.includes(roleID)) return { promoted: false }
-
-  const countKey = `${guild.id}:${userID}`
-  const count = (trustMsgCounts.get(countKey) || 0) + 1
-  setBounded(trustMsgCounts, countKey, count)
-  if (count < settings.trustMinMessages) return { promoted: false }
-
-  const createdAt = wickModeration.snowflakeToDate(userID)
-  if (createdAt && settings.trustMinAccountDays > 0) {
-    const accountDays = (now - createdAt.getTime()) / 86400000
-    if (accountDays < settings.trustMinAccountDays) return { promoted: false }
+function isSafeDiscordCdnUrl (rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ''))
+    if (u.protocol !== 'https:') return false
+    return DISCORD_CDN_HOSTS.has(u.hostname.toLowerCase())
+  } catch (_) {
+    return false
   }
+}
 
-  const joinedMs = member.joinedAt ? new Date(member.joinedAt).getTime() : null
-  if (settings.trustMinMemberDays > 0) {
-    if (!joinedMs || Number.isNaN(joinedMs)) return { promoted: false }
-    const memberDays = (now - joinedMs) / 86400000
-    if (memberDays < settings.trustMinMemberDays) return { promoted: false }
-  }
-
-  const profile = await altDB.getMemberProfile(guild.id, userID).catch(() => null)
-  if (profile && ['restricted', 'kicked', 'banned'].includes(profile.status)) {
-    return { promoted: false, reason: 'offender_status' }
-  }
-
-  if (!botHasPerm(guild, 'manageRoles')) return { promoted: false, reason: 'missing_permission' }
-  const botPos = highestRolePosition(guild, guild.members?.get?.(global.bot?.user?.id))
-  if (botPos >= 0 && typeof role.position === 'number' && botPos <= role.position) {
-    return { promoted: false, reason: 'role_hierarchy' }
-  }
+async function fetchDiscordImageBase64 (att) {
+  const mime = inferImageMime(att)
+  if (!mime) return null
+  if (typeof att?.size === 'number' && att.size > AI_MOD_MAX_IMAGE_BYTES) return null
+  const url = att?.proxy_url || att?.url
+  if (!isSafeDiscordCdnUrl(url)) return null
 
   try {
-    const reason = `Trust Role auto-promotion (${settings.trustMinMemberDays}d member / ${settings.trustMinAccountDays}d account / ${count} msgs)`
-    if (typeof guild.addMemberRole === 'function') {
-      await guild.addMemberRole(userID, roleID, reason)
-    } else {
-      await global.bot.requestHandler.request('PUT', `/guilds/${guild.id}/members/${userID}/roles/${roleID}`, true, { reason })
-    }
-    if (Array.isArray(member.roles) && !member.roles.includes(roleID)) member.roles.push(roleID)
-    return { promoted: true, roleID }
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(AI_MOD_IMAGE_TIMEOUT_MS)
+    })
+    if (!res.ok) return null
+    const contentLen = Number(res.headers.get('content-length') || 0)
+    if (contentLen > AI_MOD_MAX_IMAGE_BYTES) return null
+    const buf = Buffer.from(await res.arrayBuffer())
+    if (!buf.length || buf.length > AI_MOD_MAX_IMAGE_BYTES) return null
+    return { type: 'image', data: buf.toString('base64'), mime_type: mime, resolution: 'low' }
   } catch (_) {
-    return { promoted: false, reason: 'api_error' }
+    return null
   }
+}
+
+function aiCategoryLabelJa (category) {
+  return {
+    scam_phishing: '詐欺・フィッシング・乗っ取り誘導',
+    harassment_threat: '誹謗中傷・脅迫・ヘイト・荒らし煽動',
+    nsfw_gore: '露骨な不適切画像（NSFW／グロ・暴力）',
+    doxxing_illegal: '個人情報晒し（Doxxing）・違法行為教唆',
+    safety_blocked: 'Google セーフティフィルタ遮断（高リスク疑い）'
+  }[category] || category
+}
+
+function aiModActionLabelJa (action) {
+  return {
+    alert_only: 'モデレーター通知のみ',
+    delete_alert: '高確信度のみ即時削除＋通知',
+    delete_timeout: '高確信度のみ即時削除＋タイムアウト'
+  }[action] || action
+}
+
+async function screenMessageWithDecisionAi (message, settings, now = Date.now()) {
+  if (!settings.aiModEnabled || !sokudan.canDecide()) return { flagged: false }
+  const guild = message.channel.guild
+  const rawText = String(message.content || '').trim()
+  const imageAtts = settings.aiModScanImages
+    ? (message.attachments || []).filter(a => Boolean(inferImageMime(a))).slice(0, AI_MOD_MAX_IMAGES)
+    : []
+
+  const hasUrlOrPing = URL_RE.test(rawText) || /@(?:everyone|here)/.test(rawText)
+  if (!imageAtts.length && [...rawText].length < AI_MOD_MIN_TEXT_CHARS && !hasUrlOrPing) {
+    return { flagged: false, skipped: 'trivial' }
+  }
+
+  if (!consumeDailyAiQuota(guild.id, settings.aiModDailyCap, now)) {
+    return { flagged: false, skipped: 'daily_cap' }
+  }
+
+  const safeText = tokenBombGuard.redactDiscordTokens(rawText)
+  const isNsfwChannel = Boolean(message.channel?.nsfw)
+  const headerLines = [
+    message.channel?.name ? `チャンネル: #${message.channel.name}` : '',
+    isNsfwChannel ? 'チャンネル種別: 年齢制限（NSFW）チャンネル' : 'チャンネル種別: 一般（非NSFW）チャンネル',
+    imageAtts.length ? `添付画像数: ${imageAtts.length}枚` : ''
+  ].filter(Boolean)
+
+  const blocks = [{
+    type: 'text',
+    text: `${headerLines.join('\n')}\n\n投稿本文:\n${safeText || '（テキストなし・画像のみ）'}`
+  }]
+
+  let scannedImages = 0
+  for (const att of imageAtts) {
+    const imgBlock = await fetchDiscordImageBase64(att)
+    if (imgBlock) {
+      blocks.push(imgBlock)
+      scannedImages++
+    }
+  }
+  if (!safeText && scannedImages === 0) return { flagged: false, skipped: 'no_content' }
+
+  const threshold = Math.max(0.5, Math.min(0.99, Number(settings.aiModThreshold || 75) / 100))
+  const verdict = await sokudan.classifyModerationRisk(blocks, { threshold })
+  if (!verdict || !verdict.isViolation) {
+    return { flagged: false, verdict }
+  }
+
+  // Inside designated NSFW channels, allow adult content unless Google safety blocked or non-NSFW violation.
+  if (isNsfwChannel && verdict.category === 'nsfw_gore' && !verdict.safetyBlocked) {
+    return { flagged: false, verdict, skipped: 'nsfw_channel_allowed' }
+  }
+
+  const userID = String(message.author.id)
+  const highConfidence = verdict.safetyBlocked || verdict.severity >= 1.5 || verdict.violationProb >= Math.max(threshold, 0.85)
+  let deleted = false
+  let timeoutResult = { applied: false, status: 'alert_only' }
+
+  if (highConfidence && (settings.aiModAction === 'delete_alert' || settings.aiModAction === 'delete_timeout')) {
+    try {
+      if (typeof message.delete === 'function') {
+        await message.delete(`Gemini Decision AI moderation: ${verdict.category}`)
+        deleted = true
+      } else {
+        deleted = await deleteMessageByIds(message.channel.id, message.id, `Gemini Decision AI moderation: ${verdict.category}`)
+      }
+    } catch (_) {}
+
+    if (settings.aiModAction === 'delete_timeout') {
+      const reason = `Gemini 判定AI モデレーション検知（${aiCategoryLabelJa(verdict.category)}）`
+      timeoutResult = await applyTimeout(guild, message.member, userID, { timeoutSec: settings.timeoutSec, reason })
+      await markRestrictedSafe(guild.id, userID, reason, message.author, now)
+    }
+  }
+
+  const cdKey = `aimod:${guild.id}:${message.id || userID}`
+  if (!isOnCooldown(cdKey, now)) {
+    markCooldown(cdKey, ALERT_COOLDOWN_MS, now)
+    const pct = Math.round(verdict.violationProb * 100)
+    const wickReason = `AI判定アラート: ${verdict.category}`
+    const actionSummary = deleted
+      ? (timeoutResult.status === 'timed_out'
+          ? `✅ 高確信度のためメッセージを削除し、送信者を **${tokenBombGuard.formatDurationJa(settings.timeoutSec)}** タイムアウトしました（自動BAN/Kickなし）。`
+          : '✅ 高確信度のためメッセージを削除しました（自動処罰なし）。')
+      : 'ℹ️ 自動削除・自動処罰は行っていません。内容を確認して必要に応じ対応してください。'
+
+    await altDetector.postModeratorAlert(guild, {
+      title: '🤖 Gemini 判定AIが問題投稿の疑いを検知しました',
+      color: highConfidence ? EMBED_COLORS.RED : EMBED_COLORS.YELLOW_ORANGE,
+      description: [
+        `判定カテゴリ: **${aiCategoryLabelJa(verdict.category)}**`,
+        `違反確信度: **${pct}%** ／ 深刻度スコア: **${Number(verdict.severity || 0).toFixed(2)} / 2.00**${scannedImages > 0 ? `（画像 ${scannedImages} 枚を判定に含む）` : ''}`,
+        actionSummary
+      ].join('\n'),
+      fields: [
+        {
+          name: '送信者 / 場所',
+          value: `<@${userID}> (**${message.author.username || userID}** / \`${userID}\`)\n<#${message.channel.id}>${!deleted && message.id ? ` [メッセージへ移動](https://discord.com/channels/${guild.id}/${message.channel.id}/${message.id})` : ''}`
+        },
+        {
+          name: '投稿内容（抜粋）',
+          value: clamp(safeText || `（画像添付 ${imageAtts.map(a => `\`${a.filename}\``).join(', ')}）`, 512)
+        },
+        {
+          name: 'Wick コマンド候補（手動処置用・コピペ対応）',
+          value: clamp([
+            `タイムアウト: \`${wickModeration.formatWickSlashCommand('timeout', { user: userID, duration: '1h', reason: wickReason })}\``,
+            `隔離: \`${wickModeration.formatWickSlashCommand('quarantine', { user: userID, reason: wickReason })}\``,
+            `BAN: \`${wickModeration.formatWickSlashCommand('ban', { user: userID, reason: wickReason })}\``
+          ].join('\n'), 1024)
+        }
+      ],
+      footer: { text: `RoboPolice Gemini Decision AI (${sokudan.geminiDecisionModel()})` },
+      timestamp: new Date(now)
+    })
+
+    if (zenoh.isEnabled()) {
+      zenoh.publishEvent({
+        guildId: guild.id,
+        kind: 'security',
+        severity: highConfidence ? 'high' : 'warn',
+        title: `Gemini判定AI検知: ${aiCategoryLabelJa(verdict.category)}`,
+        summary: `${message.author.username || userID} (${pct}% / ${deleted ? '削除済' : '通知のみ'})`,
+        meta: { action: 'ai_moderation', category: verdict.category, confidence: pct, userId: userID, deleted }
+      })
+    }
+  }
+
+  return { flagged: true, verdict, deleted, timeoutResult, scannedImages }
 }
 
 // ==================== MAIN MESSAGE HOOK ====================
 async function onMessage (message, { now = Date.now() } = {}) {
   if (!isGloballyEnabled()) return { handled: false }
   const guild = message?.channel?.guild
-  if (!guild?.id || !message?.author) return { handled: false }
+  if (!guild?.id || !message?.author || message.author.bot || message.webhookID) return { handled: false }
   if (global.bot?.user?.id && String(message.author.id) === String(global.bot.user.id)) {
     return { handled: false }
   }
 
   const settings = await securityShieldSettings.getSettings(guild.id)
 
-  // Webhook abuse guard
-  if (message.webhookID) {
-    const whRes = await checkWebhookAbuse(message, settings, now)
-    if (whRes.triggered) return { handled: true, type: 'webhook_abuse', ...whRes }
-    return { handled: false }
-  }
-
-  if (message.author.bot) return { handled: false }
-
-  // Dangerous executable attachment filter (delete + alert only, zero false punishment)
+  // 3B. Dangerous executable attachment filter (delete + alert only, zero false punishment)
   if (settings.dangerousAttachmentEnabled) {
     const dangerous = findDangerousAttachments(message.attachments)
     if (dangerous.length > 0) {
@@ -522,19 +456,16 @@ async function onMessage (message, { now = Date.now() } = {}) {
     }
   }
 
-  // Compromised-account cross-channel spam burst
-  const spamRes = await checkCrossChannelSpam(message, settings, now)
-  if (spamRes.triggered) return { handled: true, type: 'cross_channel_spam', ...spamRes }
-
-  // Graduated Trust Role auto-promotion
-  if (settings.trustRoleEnabled && message.member) {
-    await maybePromoteTrustRole(guild, message.member, settings, now).catch(() => {})
+  // Gemini Decision AI multimodal content moderation
+  if (settings.aiModEnabled) {
+    const aiRes = await screenMessageWithDecisionAi(message, settings, now)
+    if (aiRes.flagged) return { handled: true, type: 'ai_moderation', ...aiRes }
   }
 
   return { handled: false }
 }
 
-// ==================== 4. EDIT-TO-BAN ENTRAPMENT ALERT ====================
+// ==================== 4. EDIT-TO-BAN ENTRAPMENT ALERT (WITH GEMINI DECISION AI) ====================
 function hasEntrapmentPhrase (text) {
   if (!text || typeof text !== 'string') return false
   return ENTRAPMENT_PATTERNS.some(re => re.test(text))
@@ -562,16 +493,29 @@ async function onMessageEdit (newMessage, oldMessage, { now = Date.now() } = {})
     return { detected: false }
   }
 
+  // Refine with Gemini Decision AI when available to suppress benign typo/topic edits.
+  let aiVerdict = null
+  if (sokudan.canDecide()) {
+    aiVerdict = await sokudan.classifyEditTrap(oldText, newText, { ageSec }).catch(() => null)
+    if (aiVerdict && !aiVerdict.isEntrapment) {
+      return { detected: false, filteredByAi: true, aiVerdict }
+    }
+  }
+
   const userID = String(newMessage.author.id)
   const cdKey = `edittrap:${guild.id}:${newMessage.id}`
   if (isOnCooldown(cdKey, now)) return { detected: true, duplicate: true }
   markCooldown(cdKey, ALERT_COOLDOWN_MS, now)
 
+  const aiNote = aiVerdict
+    ? `\n🤖 Gemini 判定AI評価: **${aiVerdict.intent === 'malicious_trap' ? '悪質な罠編集の疑い強' : '要確認'}**（確信度 ${Math.round(aiVerdict.entrapmentProb * 100)}%）`
+    : ''
+
   await altDetector.postModeratorAlert(guild, {
     title: '⚠️ 冤罪通報トラップ（過去メッセージの危険編集）の可能性を検知',
     color: EMBED_COLORS.YELLOW_ORANGE,
     description: [
-      `投稿から **${tokenBombGuard.formatDurationJa(ageSec)}** 経過後に、年齢詐称／児童安全違反の冤罪通報（Edit-to-Ban）に悪用されうる語句へ書き換えられました。`,
+      `投稿から **${tokenBombGuard.formatDurationJa(ageSec)}** 経過後に、年齢詐称／児童安全違反の冤罪通報（Edit-to-Ban）に悪用されうる語句へ書き換えられました。${aiNote}`,
       '自動処罰・自動削除は行っていません。前後の会話（特に他の人の短い返信）を確認し、悪質な場合は削除・対応してください。'
     ].join('\n'),
     fields: [
@@ -592,88 +536,7 @@ async function onMessageEdit (newMessage, oldMessage, { now = Date.now() } = {})
     timestamp: new Date(now)
   })
 
-  return { detected: true, ageSec }
-}
-
-// ==================== 5. MASS-JOIN RAID DETECTION ====================
-async function onMemberJoin (guild, member, { now = Date.now() } = {}) {
-  if (!isGloballyEnabled() || !guild?.id || !member) return { raidDetected: false }
-  const userID = String(member.id || member.user?.id || '')
-  if (!userID || member.bot || member.user?.bot) return { raidDetected: false }
-
-  const settings = await securityShieldSettings.getSettings(guild.id)
-  if (!settings.joinRaidEnabled) return { raidDetected: false }
-
-  const cutoff = now - settings.joinRaidWindowSec * 1000
-  const list = (joinHistory.get(guild.id) || []).filter(e => e.ts >= cutoff)
-  const createdAt = wickModeration.snowflakeToDate(userID)
-  const defaultAvatar = !(member.avatar || member.user?.avatar)
-  list.push({
-    ts: now,
-    userID,
-    username: member.username || member.user?.username || userID,
-    accountCreatedAt: createdAt,
-    defaultAvatar
-  })
-  joinHistory.set(guild.id, list.slice(-250))
-
-  if (list.length < settings.joinRaidThreshold) return { raidDetected: false, count: list.length }
-
-  let invitePauseResult = { paused: false, status: 'disabled' }
-  if (settings.joinRaidPauseInvites) {
-    invitePauseResult = await tokenBombGuard.pauseGuildInvites(guild, { now })
-  }
-
-  const cdKey = `joinraid:${guild.id}`
-  let alerted = false
-  if (!isOnCooldown(cdKey, now)) {
-    markCooldown(cdKey, JOIN_RAID_ALERT_COOLDOWN_MS, now)
-    const newAccountCount = list.filter(e => e.accountCreatedAt && (now - e.accountCreatedAt.getTime()) < 7 * 86400000).length
-    const defaultAvatarCount = list.filter(e => e.defaultAvatar).length
-    const sampleLines = list.slice(-10).map(e => {
-      const createdPart = e.accountCreatedAt ? formatJstDate(e.accountCreatedAt) : '不明'
-      return `・<@${e.userID}> (${e.username} / 作成: ${createdPart})`
-    })
-
-    const delivery = await altDetector.postModeratorAlert(guild, {
-      title: '🚨 大量参加レイド（Join Raid）を検知しました',
-      color: EMBED_COLORS.RED,
-      description: [
-        `直近 **${settings.joinRaidWindowSec}秒** 以内に **${list.length}人** の連続参加を検知しました（自動Kick/BANなし）。`,
-        invitePauseResult.paused
-          ? '🛡️ **Discord Incident Actions により招待リンク・DM を1時間自動一時停止しました。**'
-          : (settings.joinRaidPauseInvites && invitePauseResult.status !== 'cooldown'
-              ? `⚠️ 招待リンク自動一時停止に失敗しました（\`${invitePauseResult.status}\`）。手動で招待を一時停止してください。`
-              : 'ℹ️ 必要に応じてサーバー設定から招待を一時停止してください。')
-      ].join('\n'),
-      fields: [
-        {
-          name: 'レイド特徴',
-          value: `・作成7日未満の新規アカウント: **${newAccountCount}/${list.length}人**\n・初期アイコン率: **${defaultAvatarCount}/${list.length}人**`
-        },
-        {
-          name: '直近の参加者（最新10人）',
-          value: clamp(sampleLines.join('\n'), 1024)
-        }
-      ],
-      footer: { text: 'RoboPolice Security Shield（大量参加レイド防御）' },
-      timestamp: new Date(now)
-    })
-    alerted = Boolean(delivery?.sent)
-
-    if (zenoh.isEnabled()) {
-      zenoh.publishEvent({
-        guildId: guild.id,
-        kind: 'security',
-        severity: 'critical',
-        title: '大量参加レイド検知',
-        summary: `${settings.joinRaidWindowSec}秒以内に${list.length}人参加（招待停止: ${invitePauseResult.paused ? '済' : invitePauseResult.status}）`,
-        meta: { action: 'join_raid', count: list.length, newAccountCount, invitesPaused: invitePauseResult.paused }
-      })
-    }
-  }
-
-  return { raidDetected: true, count: list.length, invitePauseResult, alerted }
+  return { detected: true, ageSec, aiVerdict }
 }
 
 // ==================== 2 & 7. RAW GATEWAY: EXTERNAL APPS & THREAD/POLL FLOOD ====================
@@ -712,8 +575,7 @@ async function handleExternalAppPacket (guild, d, settings, now) {
 
   const reason = `外部アプリ（ユーザーインストール型）連投荒らし検知（${settings.externalAppWindowSec}秒以内に${batch.length}件）`
   const member = guild.members?.get?.(invokingUserID) || { id: invokingUserID, roles: [] }
-  const actionResult = await applyReversibleContainment(guild, member, invokingUserID, {
-    action: 'delete_timeout',
+  const actionResult = await applyTimeout(guild, member, invokingUserID, {
     timeoutSec: settings.timeoutSec,
     reason
   })
@@ -766,8 +628,7 @@ async function handleThreadOrPoll (guild, userID, kind, refID, settings, now) {
   threadPollHistory.delete(key)
 
   const reason = `スレッド／投票（Poll）連続作成爆撃検知（${settings.threadPollWindowSec}秒以内に${batch.length}件）`
-  const actionResult = await applyReversibleContainment(guild, member, userID, {
-    action: 'delete_timeout',
+  const actionResult = await applyTimeout(guild, member, userID, {
     timeoutSec: settings.timeoutSec,
     reason
   })
@@ -816,7 +677,6 @@ async function onRawPacket (packet, { now = Date.now() } = {}) {
   }
 
   if (packet.t === 'THREAD_CREATE' && d.guild_id && d.owner_id) {
-    // Only act on genuinely newly created threads (ignore member-sync packets where newly_created is false)
     if (d.newly_created === false) return { handled: false }
     const guild = global.bot?.guilds?.get?.(String(d.guild_id))
     if (!guild) return { handled: false }
@@ -894,7 +754,7 @@ async function auditGuildSecurity (guild) {
   const nsfwOpenChannels = []
   const channels = [...(guild?.channels?.values?.() || [])]
   for (const ch of channels) {
-    if (!ch || ch.type === 4) continue // skip category headers
+    if (!ch || ch.type === 4) continue
     const ow = ch.permissionOverwrites?.get?.(guild.id) || null
     const viewDenied = overwriteDeniesBit(ow, 'viewChannel') || (ow?.deny !== undefined && (() => {
       try { return (BigInt(ow.deny) & (1n << 10n)) !== 0n } catch (_) { return false }
@@ -950,7 +810,6 @@ async function auditGuildSecurity (guild) {
   if (verificationLevel !== null && verificationLevel < 2) scoreDeductions.push('low_verification')
   if (explicitContentFilter !== null && explicitContentFilter < 2) scoreDeductions.push('explicit_filter_not_all')
   if (!tokenCfg.automodRuleId) scoreDeductions.push('no_token_automod')
-  if (!shieldCfg.redactDeleteLogImages) scoreDeductions.push('delete_log_images_visible')
   if (nsfwOpenChannels.length > 0) scoreDeductions.push('nsfw_open_to_everyone')
 
   return {
@@ -1022,9 +881,8 @@ function buildSecurityAuditEmbed (audit, lang = 'ja') {
     {
       name: lang === 'en' ? 'RoboPolice Shield & AutoMod Status' : '4. RoboPolice 防御シールド連携状態',
       value: [
-        `削除ログ画像プレビュー遮断: ${audit.shieldCfg.redactDeleteLogImages ? '✅ 有効（二次凍結防止）' : '⚠️ 無効'}`,
         `Discord AutoMod トークン防御: ${audit.tokenCfg.automodRuleId ? `✅ 同期済 (\`${audit.tokenCfg.automodRuleId}\`)` : '⚠️ 未設定（`/altcheck tokenguard automod` で有効化）'}`,
-        `信頼ロール自動付与: ${audit.shieldCfg.trustRoleEnabled ? `✅ <@&${audit.shieldCfg.trustRoleId}>` : '⬜ 未設定（`/altcheck shield trustrole` で設定可）'}`
+        `Gemini 判定AIモデレーション: ${audit.shieldCfg.aiModEnabled ? (sokudan.canDecide() ? `✅ 有効（${aiModActionLabelJa(audit.shieldCfg.aiModAction)}／しきい値 ${audit.shieldCfg.aiModThreshold}%）` : '⚠️ 有効（AI Gateway 未接続）') : '⬜ 無効'}`
       ].join('\n')
     }
   ]
@@ -1047,16 +905,15 @@ module.exports = {
   DANGEROUS_EXT_RE,
   ENTRAPMENT_PATTERNS,
   isGloballyEnabled,
-  extractAttachmentSummary,
-  shouldRedactDeleteLogImages,
   findDangerousAttachments,
-  buildCrossChannelSignature,
   hasEntrapmentPhrase,
+  aiCategoryLabelJa,
+  aiModActionLabelJa,
+  getDailyAiUsage,
+  screenMessageWithDecisionAi,
   onMessage,
   onMessageEdit,
-  onMemberJoin,
   onRawPacket,
-  maybePromoteTrustRole,
   auditGuildSecurity,
   buildSecurityAuditEmbed,
   resetRuntimeState

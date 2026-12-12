@@ -7,7 +7,6 @@ const { getRetentionDays, isBeyondRetention, messageTimestamp } = require('../ut
 const discordKnowledge = require('../modules/discordKnowledge')
 const altDetector = require('../modules/altDetector')
 const tokenBombGuard = require('../modules/tokenBombGuard')
-const securityShield = require('../modules/securityShield')
 
 module.exports = {
   name: 'messageDelete',
@@ -107,24 +106,13 @@ module.exports = {
     })
 
     const attUrls = (cachedMessage.attachment_urls || []).slice(0, 10)
-    if (attUrls.length > 0) {
-      const redactImages = await securityShield.shouldRedactDeleteLogImages(message.channel.guild.id)
-      if (redactImages) {
-        const names = securityShield.extractAttachmentSummary(attUrls)
-        messageDeleteEvent.embeds[0].fields.push({
-          name: '添付ファイル（二次凍結防止のため画像非表示）',
-          value: names.join(', ')
-        })
-      } else {
-        attUrls.forEach((url, indx) => {
-          messageDeleteEvent.embeds[indx] = {
-            ...messageDeleteEvent.embeds[indx],
-            image: { url },
-            url: 'https://example.com'
-          }
-        })
+    attUrls.forEach((url, indx) => {
+      messageDeleteEvent.embeds[indx] = {
+        ...messageDeleteEvent.embeds[indx],
+        image: { url },
+        url: 'https://example.com'
       }
-    }
+    })
     await send(messageDeleteEvent)
   }
 }

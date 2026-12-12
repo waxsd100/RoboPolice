@@ -255,16 +255,14 @@ BAN・キック・違反者ロール付与の回避を目的とした再参加�
   - **第2層（AutoMod の死角を塞ぐリアルタイム検知）**: `messageCreate` / `messageUpdate` で本文・Embed・256KB以下のテキスト系添付ファイル（Discord CDN のみ・SSRF 対策済）・ゼロ幅文字／スポイラー難読化を監視します。先頭 Base64 部の Discord Snowflake デコード検証＋エントロピー検証により JWT や通常テキストでの誤検知を排除します。
   - **生トークン完全遮断**: 検知したメッセージは即座に削除し、PostgreSQL のメッセージログ・スナップショット・監査ログ（`messageDelete` / `messageUpdate`）・モデレーター通知のいずれにも生トークンを残さず完全マスクします。
   - **バースト（レイド）エスカレーション＆招待自動停止**: 誤検知による誤BAN・誤Kickを避けるため自動 BAN／Kick は行わず、サーバー別に検知時アクション（即時削除＋タイムアウト／処罰ロール付与／通知のみ）および短時間多発時のタイムアウト昇格・**Discord 公式 Incident Actions（`PUT /guilds/:id/incident-actions`）による招待リンク＆DMの1時間自動一時停止**を `/altcheck tokenguard config` または Web 運用コンソールから設定できます。
-- **総合荒らし防御シールド＆セキュリティ診断（`src/bot/modules/securityShield.js`・`guild_security_shield_settings`）**:
-  - サーバー単位で DB 管理され（ハードコードゼロ・自動 BAN／Kick なし・AI コストゼロ）、`/altcheck shield status|config|trustrole`・`/altcheck audit` および Web 運用コンソール（「サーバー設定」画面）から全ワーカーへ即時反映できます（`SECURITY_SHIELD=false` で全体無効化可）。
-  - **削除ログの画像プレビュー遮断（二次凍結防止・既定オン）**: 違反メディア削除時に `messageDelete` ログへ添付画像を埋め込み再掲せずファイル名のみ記録することで、ログチャンネル起因のサーバー二次凍結を防ぎます。
-  - **サーバーセキュリティ診断（`/altcheck audit`・読取専用）**: `@everyone` の危険権限（外部アプリ使用・ファイル添付・埋め込みリンク・`@everyone` メンション・公開スレッド作成）、VC 内テキストチャット／フォーラム／ステージ等の死角チャンネル権限漏れ、Explicit Content Filter 対象外の NSFW 公開チャンネル、認証レベル、Webhook 棚卸し、AutoMod／信頼ロール連携状態を一括診断します。
-  - **信頼ロール自動付与（`/altcheck shield trustrole`）**: サーバー参加日数・アカウント作成日数・サーバー内発言数の条件を満たしたクリーンなメンバー（`restricted` 違反履歴なし）へ自動で信頼ロールを付与します。これにより `@everyone` のファイル添付・埋め込みリンク・外部アプリ権限を安全に OFF にできます。
+- **荒らし防御シールド＆Gemini 判定用 AI モデレーション（`src/bot/modules/securityShield.js`・`guild_security_shield_settings`）**:
+  - Wick や Discord 公式機能と重複しない死角対策に特化し、サーバー単位で DB 管理されます（ハードコードゼロ・自動 BAN／Kick なし）。`/altcheck shield status|config`・`/altcheck audit` および Web 運用コンソール（「サーバー設定」画面）から全ワーカーへ即時反映できます（`SECURITY_SHIELD=false` で全体無効化可）。
+  - **サーバーセキュリティ診断（`/altcheck audit`・読取専用）**: `@everyone` の危険権限（外部アプリ使用・ファイル添付・埋め込みリンク・`@everyone` メンション・公開スレッド作成）、VC 内テキストチャット／フォーラム／ステージ等の死角チャンネル権限漏れ、Explicit Content Filter 対象外の NSFW 公開チャンネル、認証レベル、Webhook 棚卸し、AutoMod／Gemini 判定 AI 連携状態を一括診断します。
   - **ユーザー導入型外部アプリ（User-Installed Apps）連投防御**: Wick 等を貫通する外部アプリ経由のスパム連投を `rawWS` の `interaction_metadata.authorizing_integration_owners['1']` から捕捉し、連投メッセージを削除した上で**コマンドを実行した人間ユーザー本人**をタイムアウトします。
-  - **乗っ取りアカウント複数チャンネル連投＆危険実行ファイル添付ブロック**: 短時間に複数チャンネルへ同一/長文・URL・添付スパムを連投したアカウントのメッセージを一括削除＋タイムアウト／処罰ロールで封じ込め、`.exe`・`.scr`・`.bat`・`.dll`・`.apk`・`.iso` 等の危険な実行ファイル添付を即時削除＋通知します。
-  - **過去メッセージ編集罠（Edit-to-Ban）アラート**: 投稿から一定時間以上経過したメッセージが未成年・児童安全関連の誘導文言へ編集された場合に、編集前／編集後の差分をモデレーターチャンネルへ通知します（通知のみ・自動処罰なし）。
-  - **短時間一斉参加（Mass-Join）レイド防御**: 短時間内の大量参加を検知すると **Discord 公式 Incident Actions** で招待リンク＆DM を1時間自動一時停止し、新規作成アカウント比率とともに通知します。
-  - **外部 Webhook 暴走・乗っ取り監視＆スレッド／フォーラム／投票フラッド防御**: RoboPolice 以外の Webhook による連投・`@everyone` メンションを検知（設定で Webhook 自動削除も可）し、スレッド・フォーラム・投票の短時間大量作成をタイムアウトで封じ込めます。
+  - **危険な実行ファイル添付ブロック**: Discord 公式 AutoMod では検査できない `.exe`・`.scr`・`.bat`・`.cmd`・`.msi`・`.vbs`・`.hta`・`.lnk`・`.dll`・`.apk`・`.dmg`・`.iso` 等の添付ファイルを即時削除＋モデレーター通知します（自動処罰なし）。
+  - **過去メッセージ編集罠（Edit-to-Ban）アラート（Gemini 判定 AI 精査付）**: 投稿から一定時間以上経過したメッセージが未成年・児童安全関連の誘導文言へ編集された際、`gemini-decision-1` で文脈を精査して誤検知を抑えた上で Before/After 差分をモデレーターチャンネルへ通知します（通知のみ・自動処罰なし）。
+  - **スレッド／フォーラム／投票フラッド防御**: `rawWS` の `THREAD_CREATE`／`MESSAGE_CREATE`（`poll`）の短時間大量作成をタイムアウトで封じ込めます。
+  - **Gemini 判定用 AI（`gemini-decision-1`）マルチモーダル自動審査**: テキストと添付画像（Discord CDN 限定・SSRF 対策済・低解像度）を軽量・超低コストな判定専用モデルで分類（詐欺・フィッシング／誹謗中傷・脅迫／晒し・違法教唆／非 NSFW チャンネルの露骨な性的・グロ画像／Google セーフティ遮断）します。既定は **モデレーター専用チャンネルへの通知のみ（`alert_only`）** で、サーバー設定により高確信度のみ即時削除（`delete_alert`）または削除＋タイムアウト（`delete_timeout`）へ切り替え可能です（1日の上限キャップ付き）。
 
 ## 動作要件
 

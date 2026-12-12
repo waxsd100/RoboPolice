@@ -195,14 +195,14 @@ describe('webDashboard HTTP server & API', () => {
       async getGuildSecurityShieldSettings (gId) {
         calls.push(['getGuildSecurityShieldSettings', gId])
         return gId === '100'
-          ? { settings: { guildID: '100', redactDeleteLogImages: true, crossChannelAction: 'delete_timeout', trustRoleEnabled: false } }
+          ? { settings: { guildID: '100', dangerousAttachmentEnabled: true, aiModEnabled: true, aiModAction: 'alert_only', aiModThreshold: 75 } }
           : { error: 'Guild not found', status: 404 }
       },
       async updateGuildSecurityShieldSettings (gId, body) {
         calls.push(['updateGuildSecurityShieldSettings', gId, body])
         if (gId !== '100') return { error: 'Guild not found', status: 404 }
-        if (body.crossChannelAction === 'bogus') return { error: 'Invalid crossChannelAction', status: 400 }
-        const settings = { guildID: gId, redactDeleteLogImages: body.redactDeleteLogImages !== false, crossChannelAction: body.crossChannelAction || 'delete_timeout', trustRoleEnabled: !!body.trustRoleEnabled }
+        if (body.aiModAction === 'bogus') return { error: 'Invalid aiModAction', status: 400 }
+        const settings = { guildID: gId, aiModEnabled: body.aiModEnabled !== false, aiModAction: body.aiModAction || 'alert_only', aiModThreshold: body.aiModThreshold || 75 }
         return { settings, data: { guild: { id: gId }, securityShieldSettings: settings } }
       }
     }
@@ -401,21 +401,21 @@ describe('webDashboard HTTP server & API', () => {
 
     const getShieldRes = await rawRequest(baseUrl, '/api/guilds/100/security-shield')
     assert.equal(getShieldRes.status, 200)
-    assert.equal(getShieldRes.json.settings.redactDeleteLogImages, true)
+    assert.equal(getShieldRes.json.settings.aiModEnabled, true)
 
     const patchShieldRes = await rawRequest(baseUrl, '/api/guilds/100/security-shield', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ crossChannelAction: 'delete_role', trustRoleEnabled: true })
+      body: JSON.stringify({ aiModAction: 'delete_alert', aiModThreshold: 85 })
     })
     assert.equal(patchShieldRes.status, 200)
-    assert.equal(patchShieldRes.json.settings.crossChannelAction, 'delete_role')
-    assert.equal(patchShieldRes.json.settings.trustRoleEnabled, true)
+    assert.equal(patchShieldRes.json.settings.aiModAction, 'delete_alert')
+    assert.equal(patchShieldRes.json.settings.aiModThreshold, 85)
 
     const badShieldRes = await rawRequest(baseUrl, '/api/guilds/100/security-shield', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ crossChannelAction: 'bogus' })
+      body: JSON.stringify({ aiModAction: 'bogus' })
     })
     assert.equal(badShieldRes.status, 400)
 

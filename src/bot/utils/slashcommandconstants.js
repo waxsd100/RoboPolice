@@ -498,47 +498,18 @@ exports.commands = [
       {
         type: SUB_COMMAND_GROUP,
         name: 'shield',
-        ...describe('Configure comprehensive Anti-Raid & Security Shield defenses and Trust Role auto-promotion', '総合荒らし防御シールド（外部アプリ・クロスチャンネル・乗っ取り・編集罠・一斉参加等）を設定する'),
+        ...describe('Configure Security Shield defenses and Gemini Decision AI content moderation', '荒らし防御シールド（外部アプリ・危険添付・編集罠・スレ/投票・Gemini判定AI）を設定する'),
         options: [
           {
             type: SUB_COMMAND,
             name: 'status',
-            ...describe('Show all Security Shield defense settings and Trust Role status for this server', 'このサーバーの総合荒らし防御シールド設定と信頼ロール設定を表示する')
+            ...describe('Show Security Shield and Gemini Decision AI moderation settings for this server', 'このサーバーの荒らし防御シールドと Gemini 判定AIモデレーション設定を表示する')
           },
           {
             type: SUB_COMMAND,
             name: 'config',
-            ...describe('Update comprehensive Anti-Raid & Security Shield toggles and containment actions', '総合荒らし防御シールドの各防御機能・処置内容を変更する'),
+            ...describe('Update Security Shield toggles and Gemini Decision AI moderation settings', '荒らし防御シールドの各防御機能と Gemini 判定AI設定を変更する'),
             options: [
-              {
-                type: BOOLEAN,
-                name: 'redact_delete_images',
-                ...describe('Hide deleted attachment image previews in logs to prevent secondary suspension', '削除ログから添付画像プレビューを遮断する（二次凍結防止・既定True）'),
-                required: false
-              },
-              {
-                type: BOOLEAN,
-                name: 'cross_channel_spam',
-                ...describe('Detect & contain compromised-account spam across multiple channels', '乗っ取りアカウント等の複数チャンネル連投スパム検知のオン／オフ'),
-                required: false
-              },
-              {
-                type: STRING,
-                name: 'cross_channel_action',
-                ...describe('Containment action for cross-channel spam (no auto kick/ban)', '複数チャンネル連投検知時の処置（自動BAN/Kickなし）'),
-                required: false,
-                choices: [
-                  choice('delete_only', 'Delete burst messages & alert only', '一括削除＋モデレーター通知のみ'),
-                  choice('delete_timeout', 'Delete burst + timeout sender (recommended)', '一括削除＋タイムアウト（推奨）'),
-                  choice('delete_role', 'Delete burst + assign punishment role', '一括削除＋処罰ロール付与')
-                ]
-              },
-              {
-                type: ROLE,
-                name: 'punish_role',
-                ...describe('Punishment role to assign when cross_channel_action is delete_role', '処罰ロール付与モードで付与するロール'),
-                required: false
-              },
               {
                 type: BOOLEAN,
                 name: 'dangerous_files',
@@ -554,31 +525,7 @@ exports.commands = [
               {
                 type: BOOLEAN,
                 name: 'edit_trap',
-                ...describe('Alert moderators on Edit-to-Ban bait edits to older messages (alert only)', '過去メッセージ編集による罠（Edit-to-Ban）検知アラートのオン／オフ'),
-                required: false
-              },
-              {
-                type: BOOLEAN,
-                name: 'join_raid',
-                ...describe('Detect rapid mass-join raid bursts and alert moderators', '短時間の一斉参加（Mass-Join）レイド検知のオン／オフ'),
-                required: false
-              },
-              {
-                type: BOOLEAN,
-                name: 'join_raid_pause',
-                ...describe('Auto-pause invites & DMs for 1h via Discord Incident Actions on join raid', '一斉参加レイド検知時に招待・DMを1時間自動停止する'),
-                required: false
-              },
-              {
-                type: BOOLEAN,
-                name: 'webhook_guard',
-                ...describe('Detect abusive third-party Webhook bursts or @everyone pings', '外部Webhookの乗っ取り・連投スパム監視のオン／オフ'),
-                required: false
-              },
-              {
-                type: BOOLEAN,
-                name: 'webhook_auto_delete',
-                ...describe('Automatically delete abusive third-party webhooks (default False)', '暴走した外部Webhookを自動削除する（既定False）'),
+                ...describe('Alert moderators on Edit-to-Ban bait edits (refined by Gemini Decision AI)', '過去メッセージ編集罠（Edit-to-Ban・Gemini AI精査付）アラートのオン／オフ'),
                 required: false
               },
               {
@@ -594,47 +541,43 @@ exports.commands = [
                 min_value: 60,
                 max_value: 2419200,
                 required: false
-              }
-            ]
-          },
-          {
-            type: SUB_COMMAND,
-            name: 'trustrole',
-            ...describe('Configure automatic Trust Role promotion so @everyone media/link perms can be restricted', '信頼ロール自動付与を設定する（@everyoneの画像添付等を安全に制限可能）'),
-            options: [
+              },
               {
                 type: BOOLEAN,
-                name: 'enabled',
-                ...describe('Enable or disable automatic Trust Role promotion', '信頼ロール自動付与のオン／オフ'),
+                name: 'ai_mod',
+                ...describe('Enable Gemini Decision AI (gemini-decision-1) automatic content risk screening', 'Gemini 判定用AI（gemini-decision-1）による自動アウト判定のオン／オフ'),
                 required: false
               },
               {
-                type: ROLE,
-                name: 'role',
-                ...describe('Trust Role to auto-assign to established clean members', '条件を満たした安全メンバーへ自動付与する信頼ロール'),
+                type: BOOLEAN,
+                name: 'ai_mod_images',
+                ...describe('Also inspect attached images (multimodal) with Gemini Decision AI', '添付画像も Gemini 判定用AIの審査対象に含める（マルチモーダル）'),
+                required: false
+              },
+              {
+                type: STRING,
+                name: 'ai_mod_action',
+                ...describe('Action when Gemini Decision AI flags a violation (default: alert_only, no kick/ban)', 'Gemini 判定用AIがアウトと判定した際の処置（既定: 通知のみ／自動BAN・Kickなし）'),
+                required: false,
+                choices: [
+                  choice('alert_only', 'Alert moderators only (recommended)', 'モデレーター通知のみ（推奨）'),
+                  choice('delete_alert', 'Delete high-confidence violations + alert', '高確信度のみ即時削除＋モデレーター通知'),
+                  choice('delete_timeout', 'Delete high-confidence violations + timeout', '高確信度のみ即時削除＋タイムアウト')
+                ]
+              },
+              {
+                type: INTEGER,
+                name: 'ai_mod_threshold',
+                ...describe('Minimum violation confidence % for Gemini Decision AI (50-99, default 75)', 'Gemini 判定用AIの違反検知しきい値％（50〜99、既定 75）'),
+                min_value: 50,
+                max_value: 99,
                 required: false
               },
               {
                 type: INTEGER,
-                name: 'min_member_days',
-                ...describe('Minimum days since joining this server (0-365, default 3)', 'サーバー参加からの最低経過日数（0〜365、既定 3日）'),
+                name: 'ai_mod_daily_cap',
+                ...describe('Max Gemini Decision AI checks per UTC day (0-10000, 0=unlimited, default 500)', '1日あたりの Gemini 判定用AI上限回数（0〜10000、0で無制限、既定 500）'),
                 min_value: 0,
-                max_value: 365,
-                required: false
-              },
-              {
-                type: INTEGER,
-                name: 'min_account_days',
-                ...describe('Minimum Discord account age in days (0-3650, default 7)', 'Discordアカウント作成からの最低経過日数（0〜3650、既定 7日）'),
-                min_value: 0,
-                max_value: 3650,
-                required: false
-              },
-              {
-                type: INTEGER,
-                name: 'min_messages',
-                ...describe('Minimum messages posted in this server (1-10000, default 10)', 'サーバー内での最低発言回数（1〜10000、既定 10回）'),
-                min_value: 1,
                 max_value: 10000,
                 required: false
               }
