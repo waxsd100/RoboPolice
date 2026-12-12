@@ -1585,6 +1585,85 @@
         </div>
       </section>
 
+      ${(() => {
+        const tb = data.tokenBombSettings || {
+          enabled: true,
+          action: 'delete_timeout',
+          roleId: '',
+          timeoutSec: 86400,
+          banDeleteSec: 3600,
+          burstThreshold: 3,
+          burstWindowSec: 60,
+          burstAction: 'timeout',
+          pauseInvitesOnBurst: true,
+          scanAttachments: true,
+          notifyUserDm: true,
+          exemptModerators: true,
+          automodRuleId: null
+        }
+        return `
+      <section class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">トークン爆撃荒らし対策（guild_token_bomb_settings）</h2>
+          <div style="display:flex;gap:8px;align-items:center">
+            ${tb.automodRuleId ? badge(`AutoMod連携済 #${tb.automodRuleId}`, 'badge-ok') : badge('AutoMod未設定 (/altcheck tokenguard automod)', 'badge-warn')}
+            <button id="save-token-bomb-btn" class="primary-btn btn-sm" type="button">トークン対策を保存</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <p class="small muted" style="margin-top:0;margin-bottom:12px">Discord 認証トークンの大量投下によるサーバー凍結荒らしを即時削除・処罰・バースト時の招待自動停止で防御します（生トークンはログ・DB へ一切保存しません）。</p>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:12px">
+            <label class="field-group">
+              <span class="field-label">検知時アクション</span>
+              <select id="tb-action" class="select-input">
+                <option value="delete_only"${tb.action === 'delete_only' ? ' selected' : ''}>即時削除＋通知のみ (delete_only)</option>
+                <option value="delete_timeout"${tb.action === 'delete_timeout' ? ' selected' : ''}>即時削除＋タイムアウト (delete_timeout)</option>
+                <option value="delete_role"${tb.action === 'delete_role' ? ' selected' : ''}>即時削除＋処罰ロール付与 (delete_role)</option>
+                <option value="delete_kick"${tb.action === 'delete_kick' ? ' selected' : ''}>即時削除＋キック (delete_kick)</option>
+                <option value="delete_ban"${tb.action === 'delete_ban' ? ' selected' : ''}>即時削除＋BAN (delete_ban)</option>
+              </select>
+            </label>
+            <label class="field-group">
+              <span class="field-label">処罰ロールID（delete_role時）</span>
+              <input id="tb-role-id" class="text-input mono" type="text" value="${escapeHtml(tb.roleId || '')}" placeholder="15〜22桁のロールID">
+            </label>
+            <label class="field-group">
+              <span class="field-label">タイムアウト秒数（60〜2419200）</span>
+              <input id="tb-timeout-sec" class="text-input mono" type="number" min="60" max="2419200" value="${escapeHtml(tb.timeoutSec)}">
+            </label>
+            <label class="field-group">
+              <span class="field-label">BAN時メッセージ削除秒数（0〜604800）</span>
+              <input id="tb-ban-delete-sec" class="text-input mono" type="number" min="0" max="604800" value="${escapeHtml(tb.banDeleteSec)}">
+            </label>
+            <label class="field-group">
+              <span class="field-label">バースト判定件数（2〜50）</span>
+              <input id="tb-burst-threshold" class="text-input mono" type="number" min="2" max="50" value="${escapeHtml(tb.burstThreshold)}">
+            </label>
+            <label class="field-group">
+              <span class="field-label">バースト時間窓（10〜3600秒）</span>
+              <input id="tb-burst-window" class="text-input mono" type="number" min="10" max="3600" value="${escapeHtml(tb.burstWindowSec)}">
+            </label>
+            <label class="field-group">
+              <span class="field-label">バースト時の処罰昇格</span>
+              <select id="tb-burst-action" class="select-input">
+                <option value="none"${tb.burstAction === 'none' ? ' selected' : ''}>昇格なし (none)</option>
+                <option value="timeout"${tb.burstAction === 'timeout' ? ' selected' : ''}>タイムアウトへ昇格 (timeout)</option>
+                <option value="kick"${tb.burstAction === 'kick' ? ' selected' : ''}>キックへ昇格 (kick)</option>
+                <option value="ban"${tb.burstAction === 'ban' ? ' selected' : ''}>BANへ昇格 (ban)</option>
+              </select>
+            </label>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:16px">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="tb-enabled" type="checkbox"${tb.enabled ? ' checked' : ''}> <span>リアルタイム監視を有効化</span></label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="tb-pause-invites" type="checkbox"${tb.pauseInvitesOnBurst ? ' checked' : ''}> <span>バースト時に招待・DMを1時間自動停止</span></label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="tb-scan-attachments" type="checkbox"${tb.scanAttachments ? ' checked' : ''}> <span>テキスト添付ファイルも検査</span></label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="tb-notify-dm" type="checkbox"${tb.notifyUserDm ? ' checked' : ''}> <span>単発漏洩時に本人へ注意DM</span></label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="tb-exempt-mods" type="checkbox"${tb.exemptModerators ? ' checked' : ''}> <span>モデレーターの処罰免除（削除は実行）</span></label>
+          </div>
+        </div>
+      </section>`
+      })()}
+
       <section class="panel">
         <div class="panel-header">
           <h2 class="panel-title">監査ログ出力先チャンネル（guild_event_logs）</h2>
@@ -1785,6 +1864,38 @@
           toast(`削除失敗: ${e.message}`, 'error')
         }
       })
+    })
+
+    // Token Bombing Guard settings
+    const syncTokenBombForm = () => {
+      $('tb-role-id').disabled = $('tb-action').value !== 'delete_role'
+    }
+    $('tb-action').addEventListener('change', syncTokenBombForm)
+    syncTokenBombForm()
+
+    $('save-token-bomb-btn').addEventListener('click', async () => {
+      const action = $('tb-action').value
+      const body = {
+        enabled: $('tb-enabled').checked,
+        action,
+        roleId: action === 'delete_role' ? $('tb-role-id').value.trim() : ($('tb-role-id').value.trim() || null),
+        timeoutSec: Number($('tb-timeout-sec').value || 86400),
+        banDeleteSec: Number($('tb-ban-delete-sec').value || 0),
+        burstThreshold: Number($('tb-burst-threshold').value || 3),
+        burstWindowSec: Number($('tb-burst-window').value || 60),
+        burstAction: $('tb-burst-action').value,
+        pauseInvitesOnBurst: $('tb-pause-invites').checked,
+        scanAttachments: $('tb-scan-attachments').checked,
+        notifyUserDm: $('tb-notify-dm').checked,
+        exemptModerators: $('tb-exempt-mods').checked
+      }
+      try {
+        await api(`/api/guilds/${encodeURIComponent(targetGuild)}/token-bomb-settings`, { method: 'PATCH', body })
+        toast('トークン爆撃荒らし対策の設定を保存しました（全ワーカーへ即時反映）', 'ok')
+        renderSettings(root)
+      } catch (e) {
+        toast(`保存失敗: ${e.message}`, 'error')
+      }
     })
 
     // Event logs

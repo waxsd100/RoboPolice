@@ -208,5 +208,21 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
     const deletedRule = await queries.deleteGuildTagRule(gId, createdRule.rule.id)
     assert.equal(deletedRule.deleted.id, createdRule.rule.id)
     assert.equal(deletedRule.data.serverTagRules.length, 0)
+
+    const defaultTb = await queries.getGuildTokenBombSettings(gId)
+    assert.equal(defaultTb.settings.enabled, true)
+    assert.equal(defaultTb.settings.action, 'delete_timeout')
+
+    const updatedTb = await queries.updateGuildTokenBombSettings(gId, {
+      action: 'delete_role',
+      roleId: '888888888888888888',
+      burstThreshold: 4,
+      burstAction: 'ban',
+      pauseInvitesOnBurst: true
+    })
+    assert.equal(updatedTb.settings.action, 'delete_role')
+    assert.equal(updatedTb.settings.roleId, '888888888888888888')
+    assert.equal(updatedTb.settings.burstThreshold, 4)
+    assert.equal(updatedTb.data.tokenBombSettings.burstAction, 'ban')
   })
 })

@@ -2,8 +2,10 @@ const Eris = require('eris')
 const altDetector = require('../modules/altDetector')
 const crossServerBan = require('../modules/crossServerBan')
 const serverTagGuard = require('../modules/serverTagGuard')
+const tokenBombGuard = require('../modules/tokenBombGuard')
 const altDB = require('../../db/interfaces/postgres/altDetection')
 const serverTagRules = require('../../db/interfaces/postgres/serverTagRules')
+const tokenBombSettings = require('../../db/interfaces/postgres/tokenBombSettings')
 const { EMBED_COLORS } = require('../utils/constants')
 const { getEmbedFooter } = require('../utils/embeds')
 const { isGatewayConfigured } = require('../utils/aiGateway')
@@ -350,6 +352,15 @@ async function handleConfig (interaction, guild, sub) {
           ? '⬜ No rules configured yet (add via `/altcheck tagrule add` or Web Console)'
           : '⬜ ルール未設定（`/altcheck tagrule add` または Web コンソールで追加できます）')
 
+  const tokenCfg = await tokenBombSettings.getSettings(guild.id)
+  const tokenGuardSummary = !tokenBombGuard.isGloballyEnabled()
+    ? (lang === 'en' ? '⬜ Globally disabled (`TOKEN_BOMB_GUARD=false`)' : '⬜ グローバル無効（`TOKEN_BOMB_GUARD=false`）')
+    : tokenCfg.enabled
+      ? (lang === 'en'
+          ? `✅ **Enabled** (\`${tokenCfg.action}\`, burst >= ${tokenCfg.burstThreshold}/${tokenCfg.burstWindowSec}s, AutoMod: ${tokenCfg.automodRuleId ? 'synced' : 'not synced'})`
+          : `✅ **有効**（${tokenBombGuard.actionLabelJa(tokenCfg.action)}／バースト ${tokenCfg.burstThreshold}件・${tokenCfg.burstWindowSec}秒／AutoMod: ${tokenCfg.automodRuleId ? '連携済' : '未設定'}）`)
+      : (lang === 'en' ? '⬜ Disabled (`/altcheck tokenguard config enabled:True`)' : '⬜ 無効（`/altcheck tokenguard config enabled:True` で有効化）')
+
   const lines = [
     lang === 'en' ? `Automatic alt-account detection: ${statusText}` : `自動サブ垢検知: ${statusText}`,
     lang === 'en'
@@ -362,11 +373,14 @@ async function handleConfig (interaction, guild, sub) {
       ? `Watched Server Tag rules: ${tagGuardSummary}`
       : `サーバータグ監視ルール: ${tagGuardSummary}`,
     lang === 'en'
+      ? `Token Bombing Raid Guard: ${tokenGuardSummary}`
+      : `トークン爆撃荒らし対策: ${tokenGuardSummary}`,
+    lang === 'en'
       ? `AI precision review: ${isGatewayConfigured() ? `Available (2-stage hybrid — Stage 1 is 0 AI cost; auto AI cap: ${dailyCap === 0 ? 'unlimited' : `${dailyCap}/day`})` : 'Unavailable (heuristic-only fallback)'}`
       : `AI 精密判定: ${isGatewayConfigured() ? `利用可能（2段階方式: 第1段階はAIコスト0・自動AI上限 ${dailyCap === 0 ? '無制限' : `1日${dailyCap}回`}）` : '未接続（ルール判定フォールバックのみ）'}`,
     lang === 'en'
-      ? 'Action on alt detection: **Alert only to moderator channel** (no automatic ban/kick/timeout; per-server Server Tag rules execute their configured action).'
-      : '検知時の動作: サブ垢検知は **モデレーター専用チャンネルへの通知のみ**（サーバータグ監視はサーバー別に設定されたルールに従って動作）'
+      ? 'Action on alt detection: **Alert only to moderator channel** (no automatic ban/kick/timeout; Server Tag & Token Bombing Guards follow per-server settings).'
+      : '検知時の動作: サブ垢検知は **モデレーター専用チャンネルへの通知のみ**（サーバータグ監視・トークン爆撃対策はサーバー別設定に従って動作）'
   ]
   if (globalOff) {
     lines.push(lang === 'en'
@@ -390,6 +404,7 @@ async function handleConfig (interaction, guild, sub) {
           '・`/altcheck compare user1:<A> user2:<B>` — Directly compare two accounts',
           '・`/altcheck tagrule add|list|remove` — Manage Server Tag watch rules for this server',
           '・`/altcheck tagscan [enforce:True/False]` — Scan members matching Server Tag rules',
+          '・`/altcheck tokenguard status|config|automod` — Configure Token Bombing Raid defense & AutoMod',
           '・`/altcheck alerts` — View recent alert history',
           '・`/altcheck config enabled:<True/False>` — Toggle automatic alt detection'
         ].join('\n')
@@ -399,6 +414,7 @@ async function handleConfig (interaction, guild, sub) {
           '・`/altcheck compare user1:<A> user2:<B>` — 全チャンネルの発言をもとに2つのアカウントを直接比較する',
           '・`/altcheck tagrule add|list|remove` — このサーバーのサーバータグ監視ルールを追加・一覧・削除する',
           '・`/altcheck tagscan [enforce:True/False]` — サーバータグ監視ルールに一致する在籍メンバーを一括スキャンする',
+          '・`/altcheck tokenguard status|config|automod` — トークン爆撃荒らし対策の設定・Discord AutoMod 連携',
           '・`/altcheck alerts` — 最近のアラート履歴を表示する',
           '・`/altcheck config enabled:<True/False>` — 自動サブ垢検知のオン／オフを切り替える'
         ].join('\n')
@@ -696,12 +712,171 @@ async function handleTagScan (interaction, guild, sub) {
   }, deferred)
 }
 
+function buildTokenGuardStatusEmbed (guild, cfg, lang) {
+  const burst = tokenBombGuard.getRecentBurstSummary(guild.id, cfg.burstWindowSec)
+  const rolePart = cfg.roleId ? ` (<@&${cfg.roleId}>)` : ''
+  const lines = lang === 'en'
+    ? [
+        `Real-time protection: ${cfg.enabled ? '✅ **Enabled**' : '⬜ **Disabled**'}`,
+        `Action on detection: **\`${cfg.action}\`**${rolePart} (timeout: ${cfg.timeoutSec}s)`,
+        `Burst/Raid escalation: **>= ${cfg.burstThreshold} hit(s) / ${cfg.burstWindowSec}s** → **\`${cfg.burstAction}\`**`,
+        `Auto-pause invites & DMs on burst: ${cfg.pauseInvitesOnBurst ? '✅ Enabled (1h via Discord Incident Actions)' : '⬜ Disabled'}`,
+        `Inspect text attachments: ${cfg.scanAttachments ? '✅ Enabled (<= 256 KB Discord CDN files)' : '⬜ Disabled'}`,
+        `Safety DM on single leak: ${cfg.notifyUserDm ? '✅ Enabled' : '⬜ Disabled'} / Exempt mods from punishment: ${cfg.exemptModerators ? '✅ Yes' : '⬜ No'}`,
+        `Discord Native AutoMod rule: ${cfg.automodRuleId ? `✅ Synced (\`${cfg.automodRuleId}\`)` : '⚠️ Not synced yet — run `/altcheck tokenguard automod` for pre-send blocking'}`,
+        `Recent detections (${cfg.burstWindowSec}s): **${burst.count}** (${burst.uniqueUsers} user(s))`
+      ]
+    : [
+        `リアルタイム監視: ${cfg.enabled ? '✅ **有効**' : '⬜ **無効**'}`,
+        `検知時アクション: **${tokenBombGuard.actionLabelJa(cfg.action)}**${rolePart}（タイムアウト: ${tokenBombGuard.formatDurationJa(cfg.timeoutSec)}）`,
+        `バースト（レイド）判定: **${cfg.burstWindowSec}秒以内に ${cfg.burstThreshold}件以上** → **${tokenBombGuard.burstActionLabelJa(cfg.burstAction)}**`,
+        `バースト時の招待・DM自動停止: ${cfg.pauseInvitesOnBurst ? '✅ 有効（Discord Incident Actions で1時間一時停止）' : '⬜ 無効'}`,
+        `添付テキストファイル検査: ${cfg.scanAttachments ? '✅ 有効（256KB以下のテキスト系添付）' : '⬜ 無効'}`,
+        `誤貼付ユーザーへの注意DM: ${cfg.notifyUserDm ? '✅ 有効' : '⬜ 無効'} ／ モデレーター処罰免除: ${cfg.exemptModerators ? '✅ 有効（メッセージ自体は削除）' : '⬜ 無効'}`,
+        `Discord 公式 AutoMod 連携: ${cfg.automodRuleId ? `✅ 同期済み（ID: \`${cfg.automodRuleId}\`）` : '⚠️ 未設定 — `/altcheck tokenguard automod` で送信前ブロックを追加できます'}`,
+        `直近 ${cfg.burstWindowSec}秒の検知数: **${burst.count}件**（${burst.uniqueUsers}アカウント）`
+      ]
+  if (!tokenBombGuard.isGloballyEnabled()) {
+    lines.push(lang === 'en'
+      ? '⚠️ Global `TOKEN_BOMB_GUARD=false` is set by the bot operator.'
+      : '⚠️ BOT 運営側で `TOKEN_BOMB_GUARD=false` が設定されているため停止中です。')
+  }
+  return {
+    title: lang === 'en' ? '🛡️ Token Bombing Raid Defense' : '🛡️ トークン爆撃荒らし対策（サーバー凍結防御）',
+    color: cfg.enabled ? EMBED_COLORS.GREEN : EMBED_COLORS.PURPLED_BLUE,
+    description: lines.join('\n'),
+    footer: getEmbedFooter(global.bot.user),
+    timestamp: new Date()
+  }
+}
+
+async function handleTokenGuard (interaction, guild, group) {
+  const lang = langOf(interaction)
+  const sub = group?.options?.[0]
+  if (!sub || sub.name === 'status') {
+    const cfg = await tokenBombSettings.getSettings(guild.id)
+    return interaction.createMessage({
+      embeds: [buildTokenGuardStatusEmbed(guild, cfg, lang)],
+      allowedMentions: NO_PINGS
+    }).catch(() => {})
+  }
+
+  if (sub.name === 'config') {
+    const actorId = interaction.member?.user?.id || interaction.member?.id || interaction.user?.id || null
+    const patch = { updatedBy: actorId ? `discord:${actorId}` : null }
+    const enabled = getOption(sub, 'enabled')
+    const action = getOption(sub, 'action')
+    const role = getOption(sub, 'role')
+    const timeoutSec = getOption(sub, 'timeout_sec')
+    const burstThreshold = getOption(sub, 'burst_threshold')
+    const burstWindowSec = getOption(sub, 'burst_window_sec')
+    const burstAction = getOption(sub, 'burst_action')
+    const pauseInvites = getOption(sub, 'pause_invites')
+    const scanAttachments = getOption(sub, 'scan_attachments')
+
+    if (typeof enabled === 'boolean') patch.enabled = enabled
+    if (action !== undefined) patch.action = action
+    if (role !== undefined) patch.roleId = role
+    if (timeoutSec !== undefined) patch.timeoutSec = timeoutSec
+    if (burstThreshold !== undefined) patch.burstThreshold = burstThreshold
+    if (burstWindowSec !== undefined) patch.burstWindowSec = burstWindowSec
+    if (burstAction !== undefined) patch.burstAction = burstAction
+    if (typeof pauseInvites === 'boolean') patch.pauseInvitesOnBurst = pauseInvites
+    if (typeof scanAttachments === 'boolean') patch.scanAttachments = scanAttachments
+
+    try {
+      const saved = await tokenBombSettings.upsertSettings(guild.id, patch)
+      const embed = buildTokenGuardStatusEmbed(guild, saved, lang)
+      embed.title = lang === 'en' ? '✅ Token Bombing Guard Settings Updated' : '✅ トークン爆撃荒らし対策の設定を保存しました'
+      return interaction.createMessage({ embeds: [embed], allowedMentions: NO_PINGS }).catch(() => {})
+    } catch (err) {
+      return interaction.createMessage({
+        content: lang === 'en' ? `❌ Invalid setting: ${err.message}` : `❌ 設定エラー: ${err.message}`,
+        flags: EPHEMERAL
+      }).catch(() => {})
+    }
+  }
+
+  if (sub.name === 'automod') {
+    const remove = getOption(sub, 'remove') === true
+    const actorId = interaction.member?.user?.id || interaction.member?.id || interaction.user?.id || null
+    let deferred = false
+    if (typeof interaction.defer === 'function') {
+      await interaction.defer().catch(() => {})
+      deferred = true
+    }
+
+    if (remove) {
+      const res = await tokenBombGuard.removeAutoModRule(guild, { actorId })
+      if (!res.ok) {
+        return sendReply(interaction, {
+          content: lang === 'en' ? `❌ Failed to remove AutoMod rule: ${res.error}` : `❌ AutoMod ルールの削除に失敗しました: ${res.error}`,
+          flags: EPHEMERAL
+        }, deferred)
+      }
+      return sendReply(interaction, {
+        embeds: [{
+          title: lang === 'en' ? '🗑️ AutoMod Token Rule Removed' : '🗑️ AutoMod トークンブロックルールを削除しました',
+          color: EMBED_COLORS.YELLOW_ORANGE,
+          description: lang === 'en'
+            ? `Removed AutoMod rule \`${res.ruleId}\`. Real-time RoboPolice detection remains active per server settings.`
+            : `AutoMod ルール（ID: \`${res.ruleId}\`）を削除しました。RoboPolice のリアルタイム監視は引き続き設定に従って動作します。`,
+          footer: getEmbedFooter(global.bot.user),
+          timestamp: new Date()
+        }]
+      }, deferred)
+    }
+
+    const res = await tokenBombGuard.syncAutoModRule(guild, { actorId })
+    if (!res.ok) {
+      return sendReply(interaction, {
+        content: lang === 'en'
+          ? `❌ Failed to sync Discord AutoMod rule: ${res.error}`
+          : `❌ Discord AutoMod ルールの同期に失敗しました: ${res.error}`,
+        flags: EPHEMERAL
+      }, deferred)
+    }
+    return sendReply(interaction, {
+      embeds: [{
+        title: lang === 'en' ? '✅ Discord AutoMod Token Shield Synced' : '✅ Discord 公式 AutoMod にトークン爆撃ブロックを設定しました',
+        color: EMBED_COLORS.GREEN,
+        description: lang === 'en'
+          ? [
+              `Status: **${res.status}** (Rule ID: \`${res.ruleId}\`)`,
+              'Discord will now **block messages containing Discord tokens BEFORE they are posted**.',
+              res.alertChannelId ? `AutoMod Alert Channel: <#${res.alertChannelId}>` : 'AutoMod Alert Channel: not set (configure Community Moderator channel to receive AutoMod alerts)',
+              res.hasTimeoutAction ? 'AutoMod Timeout Action: ✅ Enabled' : 'AutoMod Timeout Action: ⬜ Skipped (requires Moderate Members perm & non-delete_only mode)',
+              'RoboPolice real-time guard also remains active to catch obfuscation, text attachments, and bursts.'
+            ].join('\n')
+          : [
+              `ステータス: **${res.status === 'created' ? '新規作成' : '更新完了'}**（ルールID: \`${res.ruleId}\`）`,
+              'Discord 側で **トークンを含むメッセージを送信前にブロック** するようになります。',
+              res.alertChannelId ? `AutoMod 通知先チャンネル: <#${res.alertChannelId}>` : 'AutoMod 通知先: 未設定（サーバー設定のモデレーター専用チャンネルを設定後に再実行すると通知も連携されます）',
+              res.hasTimeoutAction ? 'AutoMod タイムアウト連携: ✅ 有効' : 'AutoMod タイムアウト連携: ⬜ なし',
+              '※AutoMod では検知できない添付ファイル・ゼロ幅文字難読化・バースト対策は引き続き RoboPolice 側でリアルタイム防御します。'
+            ].join('\n'),
+        footer: getEmbedFooter(global.bot.user),
+        timestamp: new Date()
+      }]
+    }, deferred)
+  }
+
+  return interaction.createMessage({
+    content: pick(interaction, {
+      ja: '不明なサブコマンドです。`status`・`config`・`automod` のいずれかを指定してください。',
+      en: 'Unknown subcommand. Please use `status`, `config`, or `automod`.'
+    }),
+    flags: EPHEMERAL
+  }).catch(() => {})
+}
+
 module.exports = {
   name: 'altcheck',
   userPerms: ['banMembers'],
   subcommandPerms: {
     config: { userPerms: ['manageGuild'] },
-    tagrule: { userPerms: ['manageGuild'] }
+    tagrule: { userPerms: ['manageGuild'] },
+    tokenguard: { userPerms: ['manageGuild'] }
   },
   parseUserID,
   func: async interaction => {
@@ -731,6 +906,8 @@ module.exports = {
         return handleTagRule(interaction, guild, sub)
       case 'tagscan':
         return handleTagScan(interaction, guild, sub)
+      case 'tokenguard':
+        return handleTokenGuard(interaction, guild, sub)
       default:
         return handleConfig(interaction, guild, sub)
     }

@@ -1432,6 +1432,42 @@ function installServerTagRuleStore (initialRules = []) {
 }
 installServerTagRuleStore()
 
+// Replaces the token bomb settings store (tokenBombSettings.js) with an in-memory one so no
+// unit test reaches Postgres unless restoreTokenBombStore() is called.
+const realTokenBombStore = { ...require('../../src/db/interfaces/postgres/tokenBombSettings') }
+function restoreTokenBombStore () {
+  Object.assign(require('../../src/db/interfaces/postgres/tokenBombSettings'), realTokenBombStore)
+}
+function installTokenBombStore (initialByGuild = {}) {
+  const store = require('../../src/db/interfaces/postgres/tokenBombSettings')
+  const map = new Map()
+  for (const [gId, raw] of Object.entries(initialByGuild || {})) {
+    const validated = store.validateSettingsInput(raw)
+    if (!validated.error) {
+      map.set(String(gId), { guildID: String(gId), ...validated.value, updatedAt: new Date(), isDefault: false })
+    }
+  }
+  store.resetCache = () => {}
+  store.getSettings = async guildID => {
+    const gId = String(guildID || '')
+    const hit = map.get(gId)
+    return hit ? { ...hit } : store.defaultSettings(gId)
+  }
+  store.upsertSettings = async (guildID, patch = {}) => {
+    const gId = String(guildID || '')
+    if (!gId) throw Object.assign(new Error('guildID is required'), { status: 400 })
+    const existing = await store.getSettings(gId)
+    const validated = store.validateSettingsInput(patch, { existing })
+    if (validated.error) throw Object.assign(new Error(validated.error), { status: 400 })
+    const row = { guildID: gId, ...validated.value, updatedAt: new Date(), isDefault: false }
+    map.set(gId, row)
+    return { ...row }
+  }
+  store.setAutomodRuleId = async (guildID, ruleId, updatedBy = null) => store.upsertSettings(guildID, { automodRuleId: ruleId || null, updatedBy })
+  return map
+}
+installTokenBombStore()
+
 module.exports.installEmbeddingModel = installEmbeddingModel
 module.exports.installReplyLengthStore = installReplyLengthStore
 module.exports.installMentionLogStore = installMentionLogStore
@@ -1439,3 +1475,5 @@ module.exports.installAltDetectionStore = installAltDetectionStore
 module.exports.restoreAltDetectionStore = restoreAltDetectionStore
 module.exports.installServerTagRuleStore = installServerTagRuleStore
 module.exports.restoreServerTagRuleStore = restoreServerTagRuleStore
+module.exports.installTokenBombStore = installTokenBombStore
+module.exports.restoreTokenBombStore = restoreTokenBombStore

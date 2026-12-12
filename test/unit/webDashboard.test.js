@@ -180,6 +180,17 @@ describe('webDashboard HTTP server & API', () => {
         calls.push(['deleteGuildTagRule', gId, ruleId])
         if (ruleId !== 2) return { error: 'Rule not found', status: 404 }
         return { deleted: { id: ruleId }, data: { guild: { id: gId }, serverTagRules: [] } }
+      },
+      getGuildTokenBombSettings: async gId => {
+        if (gId !== '100') return { error: 'Guild not found', status: 404 }
+        return { settings: { guildID: '100', enabled: true, action: 'delete_timeout', timeoutSec: 86400 } }
+      },
+      updateGuildTokenBombSettings: async (gId, body) => {
+        calls.push(['updateGuildTokenBombSettings', gId, body])
+        if (gId !== '100') return { error: 'Guild not found', status: 404 }
+        if (body.action === 'bogus') return { error: 'Invalid action', status: 400 }
+        const settings = { guildID: gId, enabled: body.enabled !== false, action: body.action || 'delete_timeout' }
+        return { settings, data: { guild: { id: gId }, tokenBombSettings: settings } }
       }
     }
 
@@ -356,7 +367,27 @@ describe('webDashboard HTTP server & API', () => {
     assert.equal(delTagRes.json.deleted.id, 2)
     assert.equal((await rawRequest(baseUrl, '/api/guilds/100/tag-rules/999', { method: 'DELETE' })).status, 404)
 
+    const getTbRes = await rawRequest(baseUrl, '/api/guilds/100/token-bomb-settings')
+    assert.equal(getTbRes.status, 200)
+    assert.equal(getTbRes.json.settings.action, 'delete_timeout')
+
+    const patchTbRes = await rawRequest(baseUrl, '/api/guilds/100/token-bomb-settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true, action: 'delete_ban', burstAction: 'ban' })
+    })
+    assert.equal(patchTbRes.status, 200)
+    assert.equal(patchTbRes.json.settings.action, 'delete_ban')
+
+    const badTbRes = await rawRequest(baseUrl, '/api/guilds/100/token-bomb-settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'bogus' })
+    })
+    assert.equal(badTbRes.status, 400)
+
     assert.deepEqual(broadcasted, [
+      { type: 'guildSettingsUpdated', guildID: '100' },
       { type: 'guildSettingsUpdated', guildID: '100' },
       { type: 'guildSettingsUpdated', guildID: '100' },
       { type: 'guildSettingsUpdated', guildID: '100' },

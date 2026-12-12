@@ -373,6 +373,26 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
         return sendJson(res, 405, { error: 'Method not allowed' })
       }
 
+      // GET|PATCH /api/guilds/:guildId/token-bomb-settings
+      const tokenBombMatch = pathname.match(/^\/api\/guilds\/([^/]+)\/token-bomb-settings$/)
+      if (tokenBombMatch) {
+        const gId = decodeSegment(tokenBombMatch[1])
+        if (!gId) return sendJson(res, 400, { error: 'Invalid guild ID' })
+        if (method === 'GET') {
+          const result = await queries.getGuildTokenBombSettings(gId)
+          if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+          return sendJson(res, 200, result)
+        }
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req)
+          const result = await queries.updateGuildTokenBombSettings(gId, body)
+          if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+          broadcast({ type: 'guildSettingsUpdated', guildID: gId })
+          return sendJson(res, 200, { settings: result.settings, ...result.data })
+        }
+        return sendJson(res, 405, { error: 'Method not allowed' })
+      }
+
       return sendJson(res, 404, { error: 'API route not found' })
     } catch (e) {
       if (e.status) return sendJson(res, e.status, { error: e.message })

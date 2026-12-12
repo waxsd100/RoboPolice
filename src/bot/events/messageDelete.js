@@ -6,6 +6,7 @@ const cacheGuild = require('../utils/cacheGuild')
 const { getRetentionDays, isBeyondRetention, messageTimestamp } = require('../utils/retention')
 const discordKnowledge = require('../modules/discordKnowledge')
 const altDetector = require('../modules/altDetector')
+const tokenBombGuard = require('../modules/tokenBombGuard')
 
 module.exports = {
   name: 'messageDelete',
@@ -80,11 +81,12 @@ module.exports = {
       }]
     }
     let messageChunks = []
-    if (cachedMessage.content) {
-      if (cachedMessage.content.length > 1000) {
-        messageChunks = chunkify(cachedMessage.content.replace(/`/g, '')).slice(0, 20)
+    const safeContent = cachedMessage.content ? tokenBombGuard.redactDiscordTokens(cachedMessage.content) : ''
+    if (safeContent) {
+      if (safeContent.length > 1000) {
+        messageChunks = chunkify(safeContent.replace(/`/g, '')).slice(0, 20)
       } else {
-        messageChunks.push(cachedMessage.content)
+        messageChunks.push(safeContent)
       }
     } else {
       messageChunks.push('<本文なし>')

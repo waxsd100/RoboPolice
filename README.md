@@ -249,6 +249,12 @@ BAN・キック・違反者ロール付与の回避を目的とした再参加�
   - **サーバー別 DB ルール管理（ハードコードゼロ）**: 各サーバーごとに `/altcheck tagrule add|list|remove` または Web 運用コンソール（「サーバー設定」画面）から任意の監視ルールを追加・ON/OFF・削除できます（全ワーカーへ即時反映）。照合方式は **タグ元サーバーID一致（`guild_id`）** と **表示タグ文字列一致（`tag_text`・大文字小文字無視）** の両方に対応し、アクションは **ランダム遅延後に指定ロール自動付与（`role`）** または **要注意記録＋モデレーター通知のみ（`alert`）** をルールごとに指定できます。
   - 該当タグを検知すると即座に DB へ `restricted`（要注意）として記録した上で、`role` アクションの場合はルールごとの**ランダムな遅延時間（既定 30〜300 秒）を空けてから**指定ロールを自動付与し、モデレーターチャンネルへコピペ用 Wick V5 スラッシュコマンド付きで通知します。
   - タグを外して一度退室・再参加しても DB 記録と一致する有効な `role` ルールから処罰ロールを再付与（Role Persistence）し、モデレーターが手動で外した場合はタグ未変更での再付与ループを起こしません。Wick 導入サーバーでは Anti-Nuke 誤検知を防ぐため Wick の Anti-Nuke Whitelist に RoboPolice を登録してください（`SERVER_TAG_GUARD=false` で全体無効化可）。
+- **トークン爆撃荒らし（サーバー凍結荒らし）防御（`src/bot/modules/tokenBombGuard.js`・`guild_token_bomb_settings`）**:
+  - 第三者が Discord 認証トークンを大量投下し通報することでサーバー本体・オーナーアカウントを凍結させる「トークン爆撃荒らし」を多層防御します（AIコストゼロ・サーバー別 DB 設定）。
+  - **第1層（送信前ブロック・Discord 公式 AutoMod 連携）**: `/altcheck tokenguard automod` 1コマンドで、Rust 正規表現互換の最新トークン検出ルール（`RoboPolice: Token Bombing Shield`）を Discord 公式 AutoMod へ自動作成・更新・削除できます。
+  - **第2層（AutoMod の死角を塞ぐリアルタイム検知）**: `messageCreate` / `messageUpdate` で本文・Embed・256KB以下のテキスト系添付ファイル（Discord CDN のみ・SSRF 対策済）・ゼロ幅文字／スポイラー難読化を監視します。先頭 Base64 部の Discord Snowflake デコード検証＋エントロピー検証により JWT や通常テキストでの誤検知を排除します。
+  - **生トークン完全遮断**: 検知したメッセージは即座に削除し、PostgreSQL のメッセージログ・スナップショット・監査ログ（`messageDelete` / `messageUpdate`）・モデレーター通知のいずれにも生トークンを残さず完全マスクします。
+  - **バースト（レイド）エスカレーション＆招待自動停止**: サーバー別に検知時アクション（即時削除＋タイムアウト／処罰ロール／キック／BAN／通知のみ）および短時間多発時のバースト昇格処罰・**Discord 公式 Incident Actions（`PUT /guilds/:id/incident-actions`）による招待リンク＆DMの1時間自動一時停止**を `/altcheck tokenguard config` または Web 運用コンソールから設定できます。
 
 ## 動作要件
 

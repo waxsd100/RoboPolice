@@ -2,6 +2,7 @@ const commandHandler = require('../modules/commandhandler')
 const mentionEvent = require('../modules/mentionEvent')
 const discordKnowledge = require('../modules/discordKnowledge')
 const altDetector = require('../modules/altDetector')
+const tokenBombGuard = require('../modules/tokenBombGuard')
 const wickModeration = require('../modules/wickModeration')
 const cacheMessage = require('../../db/interfaces/postgres/create').cacheMessage
 const cacheGuild = require('../utils/cacheGuild')
@@ -11,6 +12,13 @@ module.exports = {
   type: 'on',
   handle: async message => {
     if (message.type === 23 || message.type === 24 || !message.author) return // do not log automod actions
+    if (message.channel?.guild?.id) {
+      const tokenHit = await tokenBombGuard.onMessage(message).catch(e => {
+        global.logger?.warn?.(`[TOKEN-GUARD]: ${e.message}`)
+        return null
+      })
+      if (tokenHit?.detected) return // never cache or re-emit messages containing raw Discord tokens
+    }
     if (message.channel?.guild?.id && wickModeration.isWickMessage(message)) {
       wickModeration.onWickMessage(message).catch(e => global.logger.warn(`[WICK]: ${e.message}`))
     }

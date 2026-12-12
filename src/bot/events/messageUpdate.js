@@ -8,6 +8,7 @@ const cacheGuild = require('../utils/cacheGuild')
 const { getRetentionDays, isBeyondRetention } = require('../utils/retention')
 const discordKnowledge = require('../modules/discordKnowledge')
 const altDetector = require('../modules/altDetector')
+const tokenBombGuard = require('../modules/tokenBombGuard')
 
 // markdown-escape is a single exported function, I probably don't need it as a node module lol
 
@@ -28,6 +29,11 @@ module.exports = {
   handle: async (newMessage, oldMessage) => {
     if (!newMessage?.channel?.guild || !newMessage.author) return
     if (newMessage.author.id === global.bot.user.id) return
+    const tokenHit = await tokenBombGuard.onMessage(newMessage, { isEdit: true }).catch(e => {
+      global.logger?.warn?.(`[TOKEN-GUARD]: ${e.message}`)
+      return null
+    })
+    if (tokenHit?.detected) return // never cache or log edited messages containing raw Discord tokens
     discordKnowledge.onMessage(newMessage).catch(e => global.logger.warn(`[DISCORD]: ${e.message}`))
     if (!isFreshEdit(newMessage)) return
     let guildSettings = global.bot.guildSettingsCache?.[newMessage.channel.guild.id]
@@ -60,8 +66,8 @@ module.exports = {
     await processMessage(newMessage, oldMessage)
 
     async function processMessage (newMessage, oldMessage) {
-      const rawNewContent = newMessage.content ?? ''
-      const rawOldContent = oldMessage.content ?? ''
+      const rawNewContent = tokenBombGuard.redactDiscordTokens(newMessage.content ?? '')
+      const rawOldContent = tokenBombGuard.redactDiscordTokens(oldMessage.content ?? '')
       const escapedNewContents = escape(rawNewContent.replace(/~/g, '\\~'), ['angle brackets']).replace(/`/g, '') || 'なし'
       const cleanedOldContents = rawOldContent.replace(/`/g, '') || '<本文なし>'
 

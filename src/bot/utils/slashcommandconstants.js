@@ -390,6 +390,109 @@ exports.commands = [
             ...describe('List all configured watched Server Tag rules for this server', 'このサーバーに設定されているサーバータグ監視ルール一覧を表示する')
           }
         ]
+      },
+      {
+        type: SUB_COMMAND_GROUP,
+        name: 'tokenguard',
+        ...describe('Configure Token Bombing Raid defense and Discord AutoMod pre-send blocking', 'トークン爆撃荒らし対策（即時削除・処罰・バースト防御・AutoMod連携）を管理する'),
+        options: [
+          {
+            type: SUB_COMMAND,
+            name: 'status',
+            ...describe('Show current Token Bombing Raid defense settings and AutoMod rule status', 'このサーバーのトークン爆撃荒らし対策の設定状況と AutoMod 連携状態を表示する')
+          },
+          {
+            type: SUB_COMMAND,
+            name: 'config',
+            ...describe('Update per-server Token Bombing Raid defense settings', 'このサーバーのトークン爆撃荒らし対策設定を変更する'),
+            options: [
+              {
+                type: BOOLEAN,
+                name: 'enabled',
+                ...describe('Enable or disable real-time Token Bombing Guard', 'トークン爆撃リアルタイム監視のオン／オフ'),
+                required: false
+              },
+              {
+                type: STRING,
+                name: 'action',
+                ...describe('Action when a Discord token is detected', 'トークン検知時のアクション'),
+                required: false,
+                choices: [
+                  choice('delete_only', 'Delete message & alert mods only', '即時削除＋モデレーター通知のみ'),
+                  choice('delete_timeout', 'Delete + timeout sender (recommended)', '即時削除＋タイムアウト（推奨）'),
+                  choice('delete_role', 'Delete + assign punishment role', '即時削除＋処罰ロール付与'),
+                  choice('delete_kick', 'Delete + kick sender', '即時削除＋キック'),
+                  choice('delete_ban', 'Delete + ban sender', '即時削除＋BAN')
+                ]
+              },
+              {
+                type: ROLE,
+                name: 'role',
+                ...describe('Role to assign when action is delete_role', 'action が処罰ロール付与のときに付与するロール'),
+                required: false
+              },
+              {
+                type: INTEGER,
+                name: 'timeout_sec',
+                ...describe('Timeout duration in seconds (60-2419200, default 86400)', 'タイムアウト秒数（60〜2419200、既定 86400=24時間）'),
+                min_value: 60,
+                max_value: 2419200,
+                required: false
+              },
+              {
+                type: INTEGER,
+                name: 'burst_threshold',
+                ...describe('Detections in window to trigger burst escalation (2-50, default 3)', 'バースト（レイド）判定しきい値件数（2〜50、既定 3）'),
+                min_value: 2,
+                max_value: 50,
+                required: false
+              },
+              {
+                type: INTEGER,
+                name: 'burst_window_sec',
+                ...describe('Sliding window in seconds for burst detection (10-3600, default 60)', 'バースト判定の時間窓（10〜3600秒、既定 60）'),
+                min_value: 10,
+                max_value: 3600,
+                required: false
+              },
+              {
+                type: STRING,
+                name: 'burst_action',
+                ...describe('Escalated punishment during an active raid burst', 'バースト検知時の緊急エスカレーション処罰'),
+                required: false,
+                choices: [
+                  choice('none', 'No escalation', '昇格なし'),
+                  choice('timeout', 'Escalate to timeout', 'タイムアウトへ昇格'),
+                  choice('kick', 'Escalate to kick', 'キックへ昇格'),
+                  choice('ban', 'Escalate to ban', 'BANへ昇格')
+                ]
+              },
+              {
+                type: BOOLEAN,
+                name: 'pause_invites',
+                ...describe('Pause invites & DMs for 1h via Discord Incident Actions on burst', 'バースト検知時に招待リンク・DMを1時間自動一時停止する'),
+                required: false
+              },
+              {
+                type: BOOLEAN,
+                name: 'scan_attachments',
+                ...describe('Inspect small text attachments for hidden Discord tokens', 'テキスト系添付ファイル内のトークンも検査する'),
+                required: false
+              }
+            ]
+          },
+          {
+            type: SUB_COMMAND,
+            name: 'automod',
+            ...describe('Create, update, or remove Discord native AutoMod pre-send token filter', 'Discord 公式 AutoMod に送信前トークンブロックルールを自動作成・更新・削除する'),
+            options: [{
+              type: BOOLEAN,
+              name: 'remove',
+              ...describe('True to remove the RoboPolice AutoMod rule (default False: create/update)', 'True で RoboPolice の AutoMod ルールを削除（省略時は作成／更新）'),
+              required: false
+            }]
+          }
+        ]
       }
     ]
   },

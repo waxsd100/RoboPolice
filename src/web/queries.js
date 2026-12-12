@@ -4,6 +4,7 @@ const pool = require('../db/clients/postgres')
 const replySettings = require('../db/interfaces/postgres/replySettings')
 const altDB = require('../db/interfaces/postgres/altDetection')
 const serverTagRules = require('../db/interfaces/postgres/serverTagRules')
+const tokenBombSettings = require('../db/interfaces/postgres/tokenBombSettings')
 const dbUpdate = require('../db/interfaces/postgres/update')
 const youtubeDB = require('../db/interfaces/postgres/youtube')
 const mentionLogsDB = require('../db/interfaces/postgres/mentionLogs')
@@ -994,7 +995,7 @@ async function listGuildEmojis ({ guildID = null, q = '', limit = 100, offset = 
 
 async function getGuildSettingsDetail (guildID) {
   if (!guildID) return null
-  const [guildRes, channelsRes, eventLogsRes, replyCfg, tagRules] = await Promise.all([
+  const [guildRes, channelsRes, eventLogsRes, replyCfg, tagRules, tokenBombCfg] = await Promise.all([
     pool.query('SELECT v.*, g.icon_url FROM v_guilds v JOIN guilds g ON g.id = v.id WHERE v.id = $1', [guildID]),
     pool.query(
       `SELECT id, name, ignored, msg_done, msg_read_count, msg_backfill_at
@@ -1005,7 +1006,8 @@ async function getGuildSettingsDetail (guildID) {
     ),
     pool.query('SELECT event, channel_id FROM guild_event_logs WHERE guild_id = $1 ORDER BY event ASC', [guildID]),
     replySettings.getReplySettings(guildID),
-    serverTagRules.listRules(guildID)
+    serverTagRules.listRules(guildID),
+    tokenBombSettings.getSettings(guildID)
   ])
   const guild = guildRes.rows[0]
   if (!guild) return null
@@ -1062,7 +1064,8 @@ async function getGuildSettingsDetail (guildID) {
     aiTasks,
     channels: channelsRes.rows,
     eventLogs,
-    serverTagRules: tagRules
+    serverTagRules: tagRules,
+    tokenBombSettings: tokenBombCfg
   }
 }
 
@@ -1297,6 +1300,28 @@ async function deleteGuildTagRule (guildID, ruleId) {
   return { deleted, data: await getGuildSettingsDetail(guildID) }
 }
 
+async function getGuildTokenBombSettings (guildID) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  return { settings: await tokenBombSettings.getSettings(guildID) }
+}
+
+async function updateGuildTokenBombSettings (guildID, patch = {}) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  try {
+    const settings = await tokenBombSettings.upsertSettings(guildID, {
+      ...patch,
+      updatedBy: patch?.updatedBy || 'web-console'
+    })
+    return { settings, data: await getGuildSettingsDetail(guildID) }
+  } catch (err) {
+    return { error: err.message || 'Failed to save token bomb settings', status: err.status || 400 }
+  }
+}
+
 module.exports = {
   REVIEW_STATUSES,
   PROFILE_STATUSES,
@@ -1329,5 +1354,7 @@ module.exports = {
   listGuildTagRules,
   createGuildTagRule,
   updateGuildTagRule,
-  deleteGuildTagRule
+  deleteGuildTagRule,
+  getGuildTokenBombSettings,
+  updateGuildTokenBombSettings
 }
