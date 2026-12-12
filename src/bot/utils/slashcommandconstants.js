@@ -294,6 +294,17 @@ exports.commands = [
           max_value: 15,
           required: false
         }]
+      },
+      {
+        type: SUB_COMMAND,
+        name: 'tagscan',
+        ...describe('Scan members wearing watched server tags and schedule punishment roles', '要注意サーバータグを付けている在籍メンバーを一括スキャンし処罰ロールを予約付与する'),
+        options: [{
+          type: BOOLEAN,
+          name: 'enforce',
+          ...describe('True to schedule punishment roles (default), False for dry-run scan only', 'True で処罰ロールをランダム遅延予約付与（初期値）、False で一覧確認のみ'),
+          required: false
+        }]
       }
     ]
   },

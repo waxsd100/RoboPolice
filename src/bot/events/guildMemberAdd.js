@@ -2,6 +2,7 @@ const send = require('../modules/webhooksender')
 const inviteCache = require('../modules/invitecache')
 const altDetector = require('../modules/altDetector')
 const crossServerBan = require('../modules/crossServerBan')
+const serverTagGuard = require('../modules/serverTagGuard')
 
 module.exports = {
   name: 'guildMemberAdd',
@@ -91,6 +92,9 @@ module.exports = {
     })
     crossServerBan.onMemberJoin(guild, member).catch(e => {
       global.logger?.warn(`[XBAN]: onMemberJoin failed in ${guild.id}: ${e.message}`)
+    })
+    serverTagGuard.onMemberJoin(guild, member).catch(e => {
+      global.logger?.warn(`[TAG-GUARD]: onMemberJoin failed in ${guild.id}: ${e.message}`)
     })
   }
 }

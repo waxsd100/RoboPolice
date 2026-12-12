@@ -1,6 +1,7 @@
 const Eris = require('eris')
 const altDetector = require('../modules/altDetector')
 const crossServerBan = require('../modules/crossServerBan')
+const serverTagGuard = require('../modules/serverTagGuard')
 const altDB = require('../../db/interfaces/postgres/altDetection')
 const { EMBED_COLORS } = require('../utils/constants')
 const { getEmbedFooter } = require('../utils/embeds')
@@ -336,6 +337,16 @@ async function handleConfig (interaction, guild, sub) {
     ? offenderRoles.map(id => `<@&${id}> (\`${id}\`)`).join(', ')
     : (lang === 'en' ? 'None' : 'なし')
 
+  const watchedTagGuilds = [...serverTagGuard.watchedTagGuildIds()]
+  const watchedTagText = watchedTagGuilds.length
+    ? watchedTagGuilds.map(id => `\`${id}\``).join(', ')
+    : (lang === 'en' ? 'None (disabled)' : 'なし（無効）')
+  const { minSec: tagDelayMin, maxSec: tagDelayMax } = serverTagGuard.delayRangeSec()
+  const resolvedTagRole = serverTagGuard.resolvePunishRole(guild)
+  const tagRoleText = resolvedTagRole.roleID
+    ? `<@&${resolvedTagRole.roleID}> (\`${resolvedTagRole.roleID}\`${resolvedTagRole.exists ? '' : (lang === 'en' ? ', not in this server' : '・このサーバーに未存在')})`
+    : (lang === 'en' ? 'None' : '未設定')
+
   const lines = [
     lang === 'en' ? `Automatic alt-account detection: ${statusText}` : `自動サブ垢検知: ${statusText}`,
     lang === 'en'
@@ -345,11 +356,14 @@ async function handleConfig (interaction, guild, sub) {
       ? `Offender roles (treated like BAN/kick): ${offenderRolesText}`
       : `違反者扱いロール（BAN/キック同等に照合）: ${offenderRolesText}`,
     lang === 'en'
+      ? `Watched Server Tag auto-punish: ${serverTagGuard.isEnabled() ? `✅ ${watchedTagText} → ${tagRoleText} (random delay: ${tagDelayMin}–${tagDelayMax}s)` : '⬜ Disabled'}`
+      : `要注意サーバータグ自動処罰: ${serverTagGuard.isEnabled() ? `✅ ${watchedTagText} → ${tagRoleText}（ランダム遅延: ${tagDelayMin}〜${tagDelayMax}秒）` : '⬜ 無効'}`,
+    lang === 'en'
       ? `AI precision review: ${isGatewayConfigured() ? `Available (2-stage hybrid — Stage 1 is 0 AI cost; auto AI cap: ${dailyCap === 0 ? 'unlimited' : `${dailyCap}/day`})` : 'Unavailable (heuristic-only fallback)'}`
       : `AI 精密判定: ${isGatewayConfigured() ? `利用可能（2段階方式: 第1段階はAIコスト0・自動AI上限 ${dailyCap === 0 ? '無制限' : `1日${dailyCap}回`}）` : '未接続（ルール判定フォールバックのみ）'}`,
     lang === 'en'
-      ? 'Action on detection: **Alert only to moderator channel** (no automatic ban/kick/timeout).'
-      : '検知時の動作: **モデレーター専用チャンネルへの注意アラート通知のみ**（自動BAN/キックなし）'
+      ? 'Action on alt detection: **Alert only to moderator channel** (no automatic ban/kick/timeout; watched Server Tags auto-assign the punishment role after a random delay).'
+      : '検知時の動作: サブ垢検知は **モデレーター専用チャンネルへの通知のみ**（要注意サーバータグ検知時のみランダム遅延後に処罰ロールを自動付与）'
   ]
   if (globalOff) {
     lines.push(lang === 'en'
@@ -368,6 +382,7 @@ async function handleConfig (interaction, guild, sub) {
             '・`/altcheck find user:<target>` — Search for alt candidates for a user across all channels',
             '・`/altcheck scan` — Scan all channels in the server for suspicious alt pairs',
             '・`/altcheck compare user1:<A> user2:<B>` — Directly compare two accounts across all channels',
+            '・`/altcheck tagscan [enforce:True/False]` — Scan members wearing watched server tags and schedule punishment roles',
             '・`/altcheck alerts` — View recent alert history',
             '・`/altcheck config enabled:<True/False>` — Toggle automatic detection'
           ].join('\n')
@@ -375,6 +390,7 @@ async function handleConfig (interaction, guild, sub) {
             '・`/altcheck find user:<対象>` — 全チャンネルを横断して特定ユーザーのサブ垢候補を探す',
             '・`/altcheck scan` — 全チャンネルを横断スキャンしてサブ垢候補ペアを探す',
             '・`/altcheck compare user1:<A> user2:<B>` — 全チャンネルの発言をもとに2つのアカウントを直接比較する',
+            '・`/altcheck tagscan [enforce:True/False]` — 要注意サーバータグを付けている在籍メンバーを一括スキャンして処罰ロールを予約付与する',
             '・`/altcheck alerts` — 最近のアラート履歴を表示する',
             '・`/altcheck config enabled:<True/False>` — 自動検知のオン／オフを切り替える'
           ].join('\n')
@@ -424,6 +440,84 @@ async function handleAlerts (interaction, guild, sub) {
   }).catch(() => {})
 }
 
+async function handleTagScan (interaction, guild, sub) {
+  const lang = langOf(interaction)
+  const enforceOpt = getOption(sub, 'enforce')
+  const enforce = typeof enforceOpt === 'boolean' ? enforceOpt : true
+
+  let deferred = false
+  if (typeof interaction.defer === 'function') {
+    await interaction.defer().catch(() => {})
+    deferred = true
+  }
+
+  const watched = [...serverTagGuard.watchedTagGuildIds()]
+  if (!serverTagGuard.isEnabled() || !watched.length) {
+    return sendReply(interaction, {
+      embeds: [{
+        title: lang === 'en' ? '🏷️ Watched Server Tag Scan' : '🏷️ 要注意サーバータグ一括スキャン',
+        color: EMBED_COLORS.PURPLED_BLUE,
+        description: lang === 'en'
+          ? 'Watched Server Tag detection is currently disabled (`WATCHED_SERVER_TAG_GUILD_IDS` is empty or `SERVER_TAG_GUARD=false`).'
+          : '要注意サーバータグ検知は現在無効になっています（`WATCHED_SERVER_TAG_GUILD_IDS` が空、または `SERVER_TAG_GUARD=false`）。',
+        footer: getEmbedFooter(global.bot.user),
+        timestamp: new Date()
+      }]
+    }, deferred)
+  }
+
+  const res = await serverTagGuard.scanGuildForWatchedTags(guild, { enforce, notify: enforce })
+  const { minSec, maxSec } = serverTagGuard.delayRangeSec()
+  const modeLabel = enforce
+    ? (lang === 'en' ? `Schedule punishment roles (random delay: ${minSec}–${maxSec}s)` : `処罰ロールをランダム遅延予約付与（${minSec}〜${maxSec}秒後）`)
+    : (lang === 'en' ? 'Dry-run scan only (no roles modified)' : '確認のみ（ロール変更なし）')
+
+  if (!res.matches.length) {
+    return sendReply(interaction, {
+      embeds: [{
+        title: lang === 'en' ? '🏷️ Watched Server Tag Scan' : '🏷️ 要注意サーバータグ一括スキャン結果',
+        color: EMBED_COLORS.GREEN,
+        description: lang === 'en'
+          ? `Scanned **${res.scanned}** member(s) for watched server tags (${watched.map(id => `\`${id}\``).join(', ')}).\nNo non-exempt members are currently wearing a watched server tag.`
+          : `在籍メンバー **${res.scanned} 人**をスキャンしました（監視対象サーバーID: ${watched.map(id => `\`${id}\``).join(', ')}）。\n現在、該当するサーバータグを付けている対象メンバーは見つかりませんでした。`,
+        fields: [{ name: lang === 'en' ? 'Mode' : 'モード', value: modeLabel }],
+        footer: getEmbedFooter(global.bot.user),
+        timestamp: new Date()
+      }]
+    }, deferred)
+  }
+
+  const matchLines = res.matches.slice(0, 15).map(m => {
+    const tagPart = m.primaryGuild?.tag ? ` [${m.primaryGuild.tag}]` : ''
+    let statusPart
+    if (!enforce) statusPart = lang === 'en' ? 'detected (dry-run)' : '検知のみ'
+    else if (m.scheduled) statusPart = lang === 'en' ? `scheduled (${serverTagGuard.formatDelayJa(m.delayMs)})` : `付与予約（${serverTagGuard.formatDelayJa(m.delayMs)}）`
+    else if (m.roleResult?.status === 'applied') statusPart = lang === 'en' ? 'role applied' : '処罰ロール付与済み'
+    else if (m.roleResult?.status === 'already_has_role') statusPart = lang === 'en' ? 'already has role' : '既付与'
+    else statusPart = lang === 'en' ? `skipped (${m.roleResult?.status || 'unknown'})` : `未付与（${m.roleResult?.status || '不明'}）`
+    return `・<@${m.userID}> (${m.username}) — \`${m.primaryGuild?.guildID}\`${tagPart} → **${statusPart}**`
+  })
+  if (res.matches.length > 15) {
+    matchLines.push(lang === 'en' ? `…and ${res.matches.length - 15} more.` : `…他 ${res.matches.length - 15} 人`)
+  }
+
+  return sendReply(interaction, {
+    embeds: [{
+      title: lang === 'en' ? `🏷️ Watched Server Tag Scan (${res.matches.length} matched)` : `🏷️ 要注意サーバータグ一括スキャン結果（${res.matches.length} 人検出）`,
+      color: EMBED_COLORS.RED,
+      description: lang === 'en'
+        ? `Scanned **${res.scanned}** member(s) for watched server tags (${watched.map(id => `\`${id}\``).join(', ')}).\nScheduled: **${res.scheduled}** / Applied immediately: **${res.enforced}** / Already restricted: **${res.alreadyRestricted}** / Failed: **${res.failed}**`
+        : `在籍メンバー **${res.scanned} 人**をスキャンしました（監視対象サーバーID: ${watched.map(id => `\`${id}\``).join(', ')}）。\nランダム遅延予約: **${res.scheduled} 人** ／ 即時付与: **${res.enforced} 人** ／ 既付与: **${res.alreadyRestricted} 人** ／ 未付与・失敗: **${res.failed} 人**`,
+      fields: [
+        { name: lang === 'en' ? 'Mode' : 'モード', value: modeLabel },
+        { name: lang === 'en' ? 'Matched Members' : '検出メンバー一覧', value: clamp(matchLines.join('\n'), 1024) }
+      ],
+      footer: getEmbedFooter(global.bot.user),
+      timestamp: new Date()
+    }]
+  }, deferred)
+}
+
 module.exports = {
   name: 'altcheck',
   userPerms: ['banMembers'],
@@ -454,6 +548,8 @@ module.exports = {
         return handleConfig(interaction, guild, sub)
       case 'alerts':
         return handleAlerts(interaction, guild, sub)
+      case 'tagscan':
+        return handleTagScan(interaction, guild, sub)
       default:
         return handleConfig(interaction, guild, sub)
     }

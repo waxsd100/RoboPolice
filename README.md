@@ -244,6 +244,10 @@ BAN・キック・違反者ロール付与の回避を目的とした再参加�
 - **他サーバーBAN自動警告＆他サーバーBAN者との類似アカウント検知（`src/bot/modules/crossServerBan.js`・`src/bot/modules/altDetector.js`）**:
   - **本人IDの他サーバーBAN警告（AIコストゼロ）**: BOT が導入されている複数サーバー間で BAN 状態を照合（DB `member_activity_profiles` への起動時＋6時間ごとの全シャード自動同期 ＋ BAN権限があるサーバーのページング付き `/bans` 取得 ＋ **BAN権限が無くても「監査ログを表示」権限のみで動く監査ログ `action_type=22/23` 照合**、BAN解除時は自動同期で除外）し、①**他サーバーでBAN済みのユーザーが新規参加したとき**、②**在籍中のメンバーが他サーバーでBANされたとき**に、Discord サーバー設定のモデレーター専用チャンネルへ即座に警告とコピペ用 Wick スラッシュコマンドを通知します（自動処罰なし。`CROSS_GUILD_BAN_ALERT=false` で無効化可）。
   - **他サーバーBAN者との類似・別垢（サブ垢）検知**: 他サーバーでBANされているユーザー（DB履歴＋ページング付きBANリスト＋監査ログBAN＋Wick BANログ）のユーザー名・表示名（`global_name` REST補完・カタカナ⇄ひらがな/装飾記号/日本語サブ垢接尾辞正規化）・アバター・**他サーバーでの過去発言（モデレーター削除済み含む）**・pgvector 意味ベクトルを照合対象に含め、別アカウントで参加・発言した類似人物を自動検知します（別サーバー間でタイミングだけが偶然近い一般新規ユーザーを誤検知しないよう、名前・アバター・文体・行動・意味のいずれかの一致根拠を必須化。サーバー側で AI サブ垢検知がオフの場合でも、カスタムアバター完全一致や高類似名（85%以上）の明確な他鯖BAN類似アカウント参加・他鯖BAN発生時は AI コストゼロでモデレーターチャンネルへ注意喚起します。`CROSS_GUILD_BAN_ALERT=false` で無効化可）。AI モデレーション相談（`get_moderation_dossier`）および `/altcheck find`・`/altcheck scan`（全在籍メンバー対象の高速転置インデックス走査）・`/altcheck compare` でも他サーバーBAN本人と類似候補の両方を自動表示します。
+- **要注意サーバータグ（`User.primary_guild`）自動検知・遅延処罰ロール付与（`src/bot/modules/serverTagGuard.js`）**:
+  - BOT 未加入のサーバーであっても Discord API の `User.primary_guild`（`identity_guild_id`）から取得できるサーバータグを `rawWS`（参加時・タグ変更時・発言時）および REST スキャン（起動時＋`/altcheck tagscan`）で監視します（既定監視サーバーID: `1216303889599565875`、`WATCHED_SERVER_TAG_GUILD_IDS` でカンマ区切り変更可・空文字または `SERVER_TAG_GUARD=false` で無効化）。
+  - 該当タグを検知すると即座に DB へ `restricted`（要注意）として記録した上で、**ランダムな遅延時間（既定 30〜300 秒、`SERVER_TAG_DELAY_MIN_SEC` / `SERVER_TAG_DELAY_MAX_SEC` で変更可）を空けてから**処罰ロール（`SERVER_TAG_PUNISH_ROLE_ID` 未指定時は `ALT_OFFENDER_ROLE_IDS` 既定 `882586674717138954` のうち対象サーバーに存在するロール）を自動付与し、モデレーターチャンネルへコピペ用 Wick V5 スラッシュコマンド付きで通知します。
+  - タグを外して一度退室・再参加しても DB 記録から処罰ロールを再付与（Role Persistence）し、モデレーターが手動で外した場合はタグ未変更での再付与ループを起こしません。Wick 導入サーバーでは Anti-Nuke 誤検知を防ぐため Wick の Anti-Nuke Whitelist に RoboPolice を登録してください。
 
 ## 動作要件
 
