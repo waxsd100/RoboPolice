@@ -1,23 +1,29 @@
-// Watched Server Tag (User.primary_guild) auto-punishment guard (zero AI cost):
+// Generic, per-guild Server Tag (User.primary_guild) guard (zero AI cost):
 //   - Discord's API exposes `User.primary_guild` (`identity_guild_id`, `identity_enabled`, `tag`,
 //     `badge`) even when RoboPolice is NOT a member of the tag's origin guild.
 //   - Eris 0.17 strips `primary_guild` from parsed User objects, so this module captures raw
 //     Gateway packets via `rawWS` (GUILD_MEMBER_ADD, GUILD_MEMBER_UPDATE, MESSAGE_CREATE,
 //     GUILD_CREATE, GUILD_MEMBERS_CHUNK, USER_UPDATE) and also reads raw Discord REST JSON
 //     (GET /users/:id, GET /guilds/:id/members) for fallback checks and full-server scans.
-//   - When a non-exempt member wears a watched server tag (default: 1216303889599565875),
-//     RoboPolice automatically:
+//   - Rules are stored per guild in PostgreSQL (`guild_server_tag_rules`) and managed via
+//     `/altcheck tagrule add|remove|list` or the Web Operations Console (with optional
+//     env-var fallback only when WATCHED_SERVER_TAG_GUILD_IDS is explicitly configured).
+//   - Each rule specifies:
+//       - matchType: 'guild_id' (origin server ID) or 'tag_text' (case-insensitive displayed tag)
+//       - action: 'role' (assign rule.roleId after random delay) or 'alert' (record + alert only)
+//       - delayMinSec / delayMaxSec: randomized delay window before role assignment
+//       - note / enabled
+//   - When matched on a non-exempt member, RoboPolice:
 //       1. Immediately persists `restricted` status in `member_activity_profiles` (so leaving
-//          before the delay finishes and rejoining cannot bypass punishment),
-//       2. Waits a randomized delay (default 30s–300s, configurable via SERVER_TAG_DELAY_MIN_SEC
-//          / SERVER_TAG_DELAY_MAX_SEC) before assigning the punishment role so trolls cannot
-//          easily deduce the trigger and raid bursts do not spike Wick Anti-Nuke rate limits,
-//       3. Assigns the guild's punishment/offender role (SERVER_TAG_PUNISH_ROLE_ID or first
-//          existing role from ALT_OFFENDER_ROLE_IDS, default 882586674717138954),
-//       4. Posts a moderator-channel alert with copy-pasteable Wick Bot V5 slash commands,
-//       5. Emits a Zenoh live event when enabled.
+//          before a delayed role assignment finishes and rejoining still triggers enforcement),
+//       2. For `action === 'role'`, waits a randomized delay (rule.delayMinSec..rule.delayMaxSec)
+//          so trolls cannot deduce the trigger and raid bursts do not spike Wick Anti-Nuke,
+//       3. Assigns `rule.roleId` (if action === 'role') and posts a moderator-channel alert with
+//          copy-pasteable Wick Bot V5 slash commands,
+//       4. Emits a Zenoh live event when enabled.
 
 const altDB = require('../../db/interfaces/postgres/altDetection')
+const serverTagRules = require('../../db/interfaces/postgres/serverTagRules')
 const altDetector = require('./altDetector')
 const wickModeration = require('./wickModeration')
 const { EMBED_COLORS } = require('../utils/constants')
@@ -26,13 +32,13 @@ const { ownerFirst } = require('../utils/priority')
 const { formatJstDate } = require('../utils/youtube')
 const zenoh = require('../../miscellaneous/zenoh')
 
-const DEFAULT_WATCHED_TAG_GUILD_IDS = ['1216303889599565875']
 const SERVER_TAG_REASON_PREFIX = '要注意サーバータグ検知'
-const SNOWFLAKE_RE = /^\d{15,22}$/
-
-const DEFAULT_DELAY_MIN_SEC = 30
-const DEFAULT_DELAY_MAX_SEC = 300
-const MAX_DELAY_SEC = 86400
+const {
+  DEFAULT_DELAY_MIN_SEC,
+  DEFAULT_DELAY_MAX_SEC,
+  MAX_DELAY_SEC,
+  SNOWFLAKE_RE
+} = serverTagRules
 
 const ALERT_COOLDOWN_MS = 6 * 60 * 60 * 1000
 const REST_TAG_CACHE_TTL_MS = 10 * 60 * 1000
@@ -42,9 +48,9 @@ const STARTUP_SCAN_DELAY_MS = 45 * 1000
 
 const userTagCache = new Map() // userID -> { guildID, enabled, rawEnabled, tag, badge, observedAt }
 const restTagCache = new Map() // userID -> { primaryGuild, expiresAt }
-const enforcedCache = new Map() // `${guildID}:${userID}:${tagGuildID}` -> timestamp
+const enforcedCache = new Map() // `${guildID}:${userID}:${ruleKey}` -> timestamp
 const alertCooldowns = new Map() // `${guildID}:${userID}:${scope}` -> expiresAt
-const pendingEnforcements = new Map() // `${guildID}:${userID}` -> { timer, scheduledAt, executeAt, delayMs, tagGuildID, trigger }
+const pendingEnforcements = new Map() // `${guildID}:${userID}` -> { timer, scheduledAt, executeAt, delayMs, ruleId, ruleKey, trigger }
 const inFlight = new Set() // `${guildID}:${userID}`
 let startupScanTimer = null
 
@@ -95,7 +101,7 @@ function parseNonNegSec (raw, fallback) {
   return Math.min(MAX_DELAY_SEC, Math.floor(n))
 }
 
-function delayRangeSec () {
+function defaultDelayRangeSec () {
   const minSec = parseNonNegSec(process.env.SERVER_TAG_DELAY_MIN_SEC, DEFAULT_DELAY_MIN_SEC)
   const maxSec = parseNonNegSec(process.env.SERVER_TAG_DELAY_MAX_SEC, DEFAULT_DELAY_MAX_SEC)
   if (minSec > maxSec) return { minSec: maxSec, maxSec: minSec }
@@ -103,7 +109,7 @@ function delayRangeSec () {
 }
 
 function pickRandomDelayMs ({ minSec, maxSec, randomFn = Math.random } = {}) {
-  const defaults = delayRangeSec()
+  const defaults = defaultDelayRangeSec()
   let lo = minSec !== undefined ? parseNonNegSec(minSec, defaults.minSec) : defaults.minSec
   let hi = maxSec !== undefined ? parseNonNegSec(maxSec, defaults.maxSec) : defaults.maxSec
   if (lo > hi) [lo, hi] = [hi, lo]
@@ -124,31 +130,65 @@ function formatDelayJa (delayMs) {
   return rem > 0 ? `約 ${min} 分 ${rem} 秒後` : `約 ${min} 分後`
 }
 
-function watchedTagGuildIds () {
-  const raw = process.env.WATCHED_SERVER_TAG_GUILD_IDS
-  if (raw === undefined) return new Set(DEFAULT_WATCHED_TAG_GUILD_IDS)
-  return new Set(parseSnowflakeList(raw))
+function formatDelayEn (delayMs) {
+  const sec = Math.max(0, Math.round((Number(delayMs) || 0) / 1000))
+  if (sec <= 0) return 'immediately'
+  if (sec < 60) return `in ~${sec}s`
+  const min = Math.floor(sec / 60)
+  const rem = sec % 60
+  return rem > 0 ? `in ~${min}m ${rem}s` : `in ~${min}m`
 }
 
-function isEnabled () {
-  if (process.env.SERVER_TAG_GUARD === 'false') return false
-  return watchedTagGuildIds().size > 0
+function isGloballyEnabled () {
+  return process.env.SERVER_TAG_GUARD !== 'false'
 }
 
-function configuredPunishRoleIds () {
-  const explicit = parseSnowflakeList(process.env.SERVER_TAG_PUNISH_ROLE_ID)
-  if (explicit.length > 0) return explicit
-  return [...altDetector.offenderRoleIds()].filter(id => SNOWFLAKE_RE.test(String(id)))
+// Optional operator-configured environment fallback rules.
+// Returns [] unless WATCHED_SERVER_TAG_GUILD_IDS is explicitly set.
+function envFallbackRules (guildID) {
+  const ids = parseSnowflakeList(process.env.WATCHED_SERVER_TAG_GUILD_IDS)
+  if (!ids.length) return []
+  const roleCandidates = parseSnowflakeList(process.env.SERVER_TAG_PUNISH_ROLE_ID)
+  const roleId = roleCandidates[0] || null
+  const { minSec, maxSec } = defaultDelayRangeSec()
+  return ids.map(id => ({
+    id: null,
+    guildID: guildID ? String(guildID) : null,
+    matchType: 'guild_id',
+    matchValue: id,
+    action: roleId ? 'role' : 'alert',
+    roleId,
+    delayMinSec: minSec,
+    delayMaxSec: maxSec,
+    note: null,
+    enabled: true,
+    source: 'env'
+  }))
 }
 
-function resolvePunishRole (guild) {
-  const candidates = configuredPunishRoleIds()
-  if (!candidates.length) return { roleID: null, role: null, exists: false }
-  for (const id of candidates) {
-    const role = guild?.roles?.get?.(id) || null
-    if (role) return { roleID: id, role, exists: true }
+async function getActiveRules (guildID) {
+  if (!isGloballyEnabled() || !guildID) return []
+  const gId = String(guildID)
+  let dbRules = []
+  try {
+    dbRules = await serverTagRules.listRules(gId, { enabledOnly: true })
+  } catch (e) {
+    global.logger?.warn?.(`[TAG-GUARD]: Failed to load tag rules for ${gId}: ${e.message}`)
   }
-  return { roleID: candidates[0], role: null, exists: false }
+  const taggedDb = dbRules.map(r => ({ ...r, source: 'db' }))
+  const envRules = envFallbackRules(gId)
+  if (!envRules.length) return taggedDb
+  const dbKeys = new Set(taggedDb.map(r => `${r.matchType}:${r.matchValue}`))
+  const merged = [...taggedDb]
+  for (const er of envRules) {
+    if (!dbKeys.has(`${er.matchType}:${er.matchValue}`)) merged.push(er)
+  }
+  return merged
+}
+
+function ruleIdentityKey (rule) {
+  if (!rule) return 'unknown'
+  return `${rule.matchType}:${rule.matchValue}`
 }
 
 function extractPrimaryGuild (obj) {
@@ -161,24 +201,39 @@ function extractPrimaryGuild (obj) {
     obj.user?.clan ||
     null
   if (!raw || typeof raw !== 'object') return null
-  const guildID = raw.identity_guild_id || raw.identityGuildId || raw.guild_id || raw.guildId || null
-  if (!guildID || !SNOWFLAKE_RE.test(String(guildID))) return null
+  const rawGuildId = raw.identity_guild_id || raw.identityGuildId || raw.guild_id || raw.guildId || null
+  const guildID = rawGuildId && SNOWFLAKE_RE.test(String(rawGuildId)) ? String(rawGuildId) : null
+  const tag = raw.tag ? String(raw.tag).trim() : null
+  if (!guildID && !tag) return null
   const rawEnabled = raw.identity_enabled !== undefined
     ? raw.identity_enabled
     : (raw.identityEnabled !== undefined ? raw.identityEnabled : null)
   const enabled = rawEnabled !== false
   return {
-    guildID: String(guildID),
+    guildID,
     enabled,
     rawEnabled,
-    tag: raw.tag ? String(raw.tag) : null,
+    tag: tag || null,
     badge: raw.badge ? String(raw.badge) : null
   }
 }
 
-function matchesWatchedTag (primaryGuild) {
-  if (!primaryGuild || !primaryGuild.guildID || !primaryGuild.enabled) return false
-  return watchedTagGuildIds().has(primaryGuild.guildID)
+// Matches a member's active User.primary_guild against a guild's enabled rules.
+// Prefers exact `guild_id` rules over `tag_text` rules.
+function findMatchingRule (rules, primaryGuild) {
+  if (!Array.isArray(rules) || !rules.length) return null
+  if (!primaryGuild || !primaryGuild.enabled) return null
+
+  if (primaryGuild.guildID) {
+    const byGuild = rules.find(r => r.enabled !== false && r.matchType === 'guild_id' && r.matchValue === primaryGuild.guildID)
+    if (byGuild) return byGuild
+  }
+  if (primaryGuild.tag) {
+    const normTag = primaryGuild.tag.trim().toLowerCase()
+    const byTag = rules.find(r => r.enabled !== false && r.matchType === 'tag_text' && String(r.matchValue).toLowerCase() === normTag)
+    if (byTag) return byTag
+  }
+  return null
 }
 
 function rememberUserTag (userID, primaryGuild, now = Date.now()) {
@@ -195,7 +250,7 @@ function rememberUserTag (userID, primaryGuild, now = Date.now()) {
 function getCachedUserTag (userID) {
   if (!userID) return null
   const entry = userTagCache.get(String(userID))
-  if (!entry || !entry.guildID) return null
+  if (!entry || (!entry.guildID && !entry.tag)) return null
   return entry
 }
 
@@ -255,23 +310,70 @@ function botHighestRolePosition (guild) {
   return sawPosition ? highest : null
 }
 
-function buildModerationReason (primaryGuild, { trigger = 'join' } = {}) {
-  if (primaryGuild?.guildID) {
-    const tagPart = primaryGuild.tag ? ` [${primaryGuild.tag}]` : ''
-    return `${SERVER_TAG_REASON_PREFIX} (${primaryGuild.guildID}${tagPart})`
-  }
-  if (trigger === 'rejoin_persist') {
-    return `${SERVER_TAG_REASON_PREFIX}（再参加による処罰ロール維持）`
-  }
-  return SERVER_TAG_REASON_PREFIX
+function resolveRuleRole (guild, rule) {
+  const roleID = rule?.roleId || null
+  if (!roleID) return { roleID: null, role: null, exists: false }
+  const role = guild?.roles?.get?.(roleID) || null
+  return { roleID, role, exists: Boolean(role) }
 }
 
-async function applyPunishRole (guild, member, userID, reason) {
-  const resolved = resolvePunishRole(guild)
-  if (!resolved.roleID || !resolved.exists || !resolved.role) {
-    return { applied: false, alreadyHasRole: false, status: 'role_not_found', roleID: resolved.roleID, roleName: null }
+function buildModerationReason (rule, primaryGuild, { trigger = 'join' } = {}) {
+  const parts = [SERVER_TAG_REASON_PREFIX]
+  if (rule) {
+    const idTag = rule.id ? `#${rule.id} ` : ''
+    parts.push(`[${idTag}${rule.matchType}:${rule.matchValue}]`)
   }
-  const { roleID, role } = resolved
+  if (primaryGuild?.guildID || primaryGuild?.tag) {
+    const idPart = primaryGuild.guildID || 'unknown'
+    const tagPart = primaryGuild.tag ? ` [${primaryGuild.tag}]` : ''
+    parts.push(`(${idPart}${tagPart})`)
+  } else if (trigger === 'rejoin_persist') {
+    parts.push('（再参加による処罰ロール維持）')
+  }
+  if (rule?.note) {
+    parts.push(`— ${rule.note}`)
+  }
+  return parts.join(' ').slice(0, 500)
+}
+
+// Finds which active 'role' rule corresponds to a previous SERVER_TAG_REASON_PREFIX record
+// so leaving before delayed enforcement or rejoining without the tag re-applies the exact rule.
+function findRejoinRule (rules, moderationReason) {
+  const roleRules = (rules || []).filter(r => r.enabled !== false && r.action === 'role' && r.roleId)
+  if (!roleRules.length) return null
+  const text = String(moderationReason || '')
+
+  const bracket = text.match(/\[(?:#(\d+)\s+)?(guild_id|tag_text):([^\]]+)\]/)
+  if (bracket) {
+    const ruleId = bracket[1] ? Number(bracket[1]) : null
+    const matchType = bracket[2]
+    const matchValue = bracket[3].trim().toLowerCase()
+    if (ruleId) {
+      const byId = roleRules.find(r => r.id === ruleId)
+      if (byId) return byId
+    }
+    const byMatch = roleRules.find(r => r.matchType === matchType && String(r.matchValue).toLowerCase() === matchValue)
+    if (byMatch) return byMatch
+    return null
+  }
+
+  // Legacy format fallback: e.g. `要注意サーバータグ検知 (123456789012345678 [BAD1])`
+  const legacyId = text.match(/\((\d{15,22})/)
+  if (legacyId) {
+    const byLegacy = roleRules.find(r => r.matchType === 'guild_id' && r.matchValue === legacyId[1])
+    if (byLegacy) return byLegacy
+  }
+  return roleRules[0]
+}
+
+async function applyPunishRole (guild, member, userID, roleID, reason) {
+  if (!roleID) {
+    return { applied: false, alreadyHasRole: false, status: 'role_not_found', roleID: null, roleName: null }
+  }
+  const role = guild?.roles?.get?.(roleID) || null
+  if (!role) {
+    return { applied: false, alreadyHasRole: false, status: 'role_not_found', roleID, roleName: null }
+  }
   const roleName = role.name || roleID
   const memberRoles = Array.isArray(member?.roles)
     ? member.roles
@@ -343,10 +445,26 @@ function clamp (str, max) {
   return s.length <= max ? s : `${s.slice(0, max - 1)}…`
 }
 
+function formatRuleSummary (rule, lang = 'ja') {
+  const idPart = rule.id ? `#${rule.id} ` : '[ENV] '
+  const statusPart = rule.enabled === false ? (lang === 'en' ? '⬜ OFF ' : '⬜ 無効 ') : '✅ '
+  const matchPart = rule.matchType === 'guild_id'
+    ? (lang === 'en' ? `Server ID \`${rule.matchValue}\`` : `サーバーID \`${rule.matchValue}\``)
+    : (lang === 'en' ? `Tag \`${rule.matchValue}\`` : `タグ文字列 \`${rule.matchValue}\``)
+  const actionPart = rule.action === 'role'
+    ? (lang === 'en'
+        ? `Role <@&${rule.roleId}> (delay ${rule.delayMinSec}–${rule.delayMaxSec}s)`
+        : `ロール <@&${rule.roleId}>（遅延 ${rule.delayMinSec}〜${rule.delayMaxSec}秒）`)
+    : (lang === 'en' ? 'Alert only' : '通知のみ')
+  const notePart = rule.note ? ` — ${rule.note}` : ''
+  return `${statusPart}\`${idPart.trim()}\` ${matchPart} → ${actionPart}${notePart}`
+}
+
 function buildServerTagAlertEmbed ({
   guild,
   user,
   member = null,
+  rule = null,
   primaryGuild = null,
   roleResult = null,
   trigger = 'join',
@@ -366,10 +484,19 @@ function buildServerTagAlertEmbed ({
 
   const tagGuildID = primaryGuild?.guildID || null
   const tagLines = []
+  if (rule) {
+    const idLabel = rule.id ? `#${rule.id} ` : ''
+    const typeLabel = rule.matchType === 'guild_id' ? 'サーバーID一致' : 'タグ文字列一致'
+    tagLines.push(`一致ルール: \`${idLabel}${typeLabel}: ${rule.matchValue}\``)
+    if (rule.note) tagLines.push(`ルールメモ: ${rule.note}`)
+  }
   if (tagGuildID) {
     tagLines.push(`タグ元サーバーID: \`${tagGuildID}\``)
-    if (primaryGuild.tag) tagLines.push(`表示タグ: \`${primaryGuild.tag}\``)
-  } else if (previousReason) {
+  }
+  if (primaryGuild?.tag) {
+    tagLines.push(`表示タグ: \`${primaryGuild.tag}\``)
+  }
+  if (!tagGuildID && !primaryGuild?.tag && previousReason) {
     tagLines.push(`過去の検知記録: ${previousReason}`)
   }
   tagLines.push(`検知タイミング: **${triggerLabelJa(trigger)}**`)
@@ -383,6 +510,9 @@ function buildServerTagAlertEmbed ({
     case 'applied':
       actionSummary = `✅ 処罰ロール ${roleMention} を自動付与し、要注意（\`restricted\`）として記録しました。`
       break
+    case 'alert_only':
+      actionSummary = '🔔 通知専用ルールにより要注意（`restricted`）として記録し、モデレーターへ通知しました（ロール自動付与なし）。'
+      break
     case 'already_has_role':
       actionSummary = `ℹ️ 既に処罰ロール ${roleMention} が付与済みです（\`restricted\` 記録を維持）。`
       break
@@ -393,7 +523,7 @@ function buildServerTagAlertEmbed ({
       actionSummary = `⚠️ Bot のロール順位が ${roleMention} 以下のため付与できませんでした。ロール設定で Bot を処罰ロールより上に配置してください。`
       break
     case 'role_not_found':
-      actionSummary = `ℹ️ このサーバーには処罰ロール（${roleMention}）が存在しないため、要注意（\`restricted\`）記録と通知のみ行いました。`
+      actionSummary = `ℹ️ このサーバーには指定ロール（${roleMention}）が存在しないため、要注意（\`restricted\`）記録と通知のみ行いました。`
       break
     case 'api_error':
       actionSummary = `⚠️ 処罰ロール ${roleMention} の付与に失敗しました（${clamp(roleResult.error || 'Discord API エラー', 120)}）。`
@@ -409,18 +539,20 @@ function buildServerTagAlertEmbed ({
 
   const wickReason = tagGuildID
     ? `要注意サーバータグ検知 (${tagGuildID}${primaryGuild?.tag ? ` / ${primaryGuild.tag}` : ''})`
-    : '要注意サーバータグ検知ユーザー'
+    : (primaryGuild?.tag ? `要注意サーバータグ検知 (${primaryGuild.tag})` : '要注意サーバータグ検知ユーザー')
   const quarantineCmd = wickModeration.formatWickSlashCommand('quarantine', { user: userID, reason: wickReason })
   const banCmd = wickModeration.formatWickSlashCommand('ban', { user: userID, reason: wickReason })
   const casesCmd = wickModeration.formatWickSlashCommand('cases', { user: userID })
 
   const title = trigger === 'rejoin_persist'
     ? '🚨 要注意サーバータグ対象の再参加検知（処罰ロール再付与）'
-    : '🚨 要注意サーバータグ検知・自動処罰'
+    : (roleResult?.status === 'alert_only'
+        ? '🔔 要注意サーバータグ検知（通知ルール）'
+        : '🚨 要注意サーバータグ検知・自動処罰')
 
   return {
     title,
-    color: roleResult?.status === 'applied' ? EMBED_COLORS.RED : EMBED_COLORS.YELLOW_ORANGE,
+    color: (roleResult?.status === 'applied' || roleResult?.status === 'alert_only') ? EMBED_COLORS.RED : EMBED_COLORS.YELLOW_ORANGE,
     description: clamp(actionSummary, 2000),
     fields: [
       {
@@ -494,6 +626,7 @@ async function executeEnforcement ({
   member,
   user,
   userID,
+  rule,
   primaryGuild,
   effectiveTrigger,
   previousReason,
@@ -508,16 +641,24 @@ async function executeEnforcement ({
     return { applied: false, skipped: 'exempt', roleResult: null, alerted: false }
   }
 
-  const roleResult = await applyPunishRole(liveGuild, liveMember, userID, reason)
-  const enforceKey = `${liveGuild.id}:${userID}:${primaryGuild?.guildID || 'persist'}`
+  let roleResult
+  if (rule.action === 'alert') {
+    roleResult = { applied: false, alreadyHasRole: false, status: 'alert_only', roleID: null, roleName: null }
+  } else {
+    roleResult = await applyPunishRole(liveGuild, liveMember, userID, rule.roleId, reason)
+  }
+
+  const enforceKey = `${liveGuild.id}:${userID}:${ruleIdentityKey(rule)}`
   setBounded(enforcedCache, enforceKey, nowMs)
 
   const snap = buildProfileSnapshot(liveMember, user, reason, new Date(nowMs))
   await markRestrictedWithoutDowngrade(liveGuild.id, userID, reason, new Date(nowMs), snap)
 
   let delivery = { sent: false }
-  if (notify && !isOnAlertCooldown(liveGuild.id, userID, effectiveTrigger, nowMs)) {
+  const cooldownScope = `${effectiveTrigger}:${ruleIdentityKey(rule)}`
+  if (notify && !isOnAlertCooldown(liveGuild.id, userID, cooldownScope, nowMs)) {
     const shouldAlert = roleResult.applied ||
+      roleResult.status === 'alert_only' ||
       roleResult.status === 'missing_permission' ||
       roleResult.status === 'role_hierarchy' ||
       roleResult.status === 'role_not_found' ||
@@ -529,6 +670,7 @@ async function executeEnforcement ({
         guild: liveGuild,
         user,
         member: liveMember,
+        rule,
         primaryGuild,
         roleResult,
         trigger: effectiveTrigger,
@@ -537,12 +679,12 @@ async function executeEnforcement ({
       })
       delivery = await altDetector.postModeratorAlert(liveGuild, embed)
       if (delivery.sent) {
-        markAlertCooldown(liveGuild.id, userID, effectiveTrigger, nowMs)
+        markAlertCooldown(liveGuild.id, userID, cooldownScope, nowMs)
       }
     }
   }
 
-  if (zenoh.isEnabled() && (roleResult.applied || effectiveTrigger === 'join' || effectiveTrigger === 'rejoin_persist')) {
+  if (zenoh.isEnabled() && (roleResult.applied || roleResult.status === 'alert_only' || effectiveTrigger === 'join' || effectiveTrigger === 'rejoin_persist')) {
     const uname = user?.global_name || user?.globalName || user?.username || liveMember?.username || userID
     zenoh.publishEvent({
       guildId: liveGuild.id,
@@ -551,7 +693,10 @@ async function executeEnforcement ({
       title: `要注意サーバータグ検知: ${uname}`,
       summary: delayMs > 0 ? `${reason}（${formatDelayJa(delayMs)}に付与）` : reason,
       meta: {
-        action: 'server_tag_punish',
+        action: rule.action === 'alert' ? 'server_tag_alert' : 'server_tag_punish',
+        ruleId: rule.id || null,
+        matchType: rule.matchType,
+        matchValue: rule.matchValue,
         trigger: effectiveTrigger,
         userId: userID,
         username: uname,
@@ -569,6 +714,7 @@ async function executeEnforcement ({
 
 async function checkAndEnforceMember (guild, member, {
   trigger = 'join',
+  rules = null,
   primaryGuild = null,
   previousPrimaryGuild = null,
   enforce = true,
@@ -578,7 +724,10 @@ async function checkAndEnforceMember (guild, member, {
   randomFn = Math.random,
   now = Date.now()
 } = {}) {
-  if (!isEnabled() || !guild?.id || !member) return { matched: false }
+  if (!isGloballyEnabled() || !guild?.id || !member) return { matched: false }
+  const activeRules = Array.isArray(rules) ? rules : await getActiveRules(guild.id)
+  if (!activeRules.length) return { matched: false }
+
   const user = member.user || member
   const userID = String(member.id || user?.id || '')
   if (!userID) return { matched: false }
@@ -599,60 +748,71 @@ async function checkAndEnforceMember (guild, member, {
       pg = await fetchUserPrimaryGuild(userID, nowMs)
     }
 
-    let matched = matchesWatchedTag(pg)
+    let matchedRule = findMatchingRule(activeRules, pg)
     let effectiveTrigger = trigger
     let previousReason = null
 
-    if (!matched && trigger === 'join') {
+    if (!matchedRule && trigger === 'join') {
       const existing = await altDB.getMemberProfile(guild.id, userID).catch(() => null)
       if (existing?.status === 'restricted' && String(existing.moderationReason || '').includes(SERVER_TAG_REASON_PREFIX)) {
-        matched = true
-        effectiveTrigger = 'rejoin_persist'
-        previousReason = existing.moderationReason
+        const persistRule = findRejoinRule(activeRules, existing.moderationReason)
+        if (persistRule) {
+          matchedRule = persistRule
+          effectiveTrigger = 'rejoin_persist'
+          previousReason = existing.moderationReason
+        }
       }
     }
 
-    if (!matched) return { matched: false, primaryGuild: pg }
+    if (!matchedRule) return { matched: false, primaryGuild: pg }
 
-    const enforceKey = `${guild.id}:${userID}:${pg?.guildID || 'persist'}`
+    const ruleKey = ruleIdentityKey(matchedRule)
+    const enforceKey = `${guild.id}:${userID}:${ruleKey}`
     if (effectiveTrigger === 'join' || effectiveTrigger === 'rejoin_persist') {
       enforcedCache.delete(enforceKey)
     } else if (effectiveTrigger === 'member_update') {
-      const newlyEquipped = !previousPrimaryGuild ||
-        previousPrimaryGuild.guildID !== pg.guildID ||
-        previousPrimaryGuild.enabled === false
+      const prevMatched = findMatchingRule([matchedRule], previousPrimaryGuild)
+      const newlyEquipped = !prevMatched
       if (!newlyEquipped && enforcedCache.has(enforceKey)) {
-        return { matched: true, skipped: 'already_enforced', primaryGuild: pg }
+        return { matched: true, skipped: 'already_enforced', rule: matchedRule, primaryGuild: pg }
       }
     } else if (effectiveTrigger === 'message' && enforcedCache.has(enforceKey)) {
-      return { matched: true, skipped: 'already_enforced', primaryGuild: pg }
+      return { matched: true, skipped: 'already_enforced', rule: matchedRule, primaryGuild: pg }
     }
 
-    const reason = buildModerationReason(pg, { trigger: effectiveTrigger })
+    const reason = buildModerationReason(matchedRule, pg, { trigger: effectiveTrigger })
     if (!enforce) {
       return {
         matched: true,
+        rule: matchedRule,
         trigger: effectiveTrigger,
         userID,
         primaryGuild: pg,
         reason,
-        roleResult: { applied: false, alreadyHasRole: false, status: 'dry_run', roleID: resolvePunishRole(guild).roleID },
+        roleResult: {
+          applied: false,
+          alreadyHasRole: false,
+          status: 'dry_run',
+          roleID: matchedRule.action === 'role' ? matchedRule.roleId : null
+        },
         alerted: false
       }
     }
 
-    // If the user already has the punishment role, persist immediately without waiting.
-    const resolved = resolvePunishRole(guild)
     const memberRoles = Array.isArray(member?.roles)
       ? member.roles
       : (Array.isArray(guild.members?.get?.(userID)?.roles) ? guild.members.get(userID).roles : [])
-    const alreadyHas = Boolean(resolved.roleID && memberRoles.includes(resolved.roleID))
+    const alreadyHas = matchedRule.action === 'role' && Boolean(matchedRule.roleId && memberRoles.includes(matchedRule.roleId))
 
-    const effectiveDelayMs = alreadyHas
+    const effectiveDelayMs = (matchedRule.action === 'alert' || alreadyHas)
       ? 0
       : (typeof delayMs === 'number' && Number.isFinite(delayMs) && delayMs >= 0
           ? Math.floor(delayMs)
-          : pickRandomDelayMs({ randomFn }))
+          : pickRandomDelayMs({
+            minSec: matchedRule.delayMinSec,
+            maxSec: matchedRule.delayMaxSec,
+            randomFn
+          }))
 
     // Immediately record `restricted` in DB before waiting so leaving during the random delay
     // and rejoining still triggers rejoin persistence.
@@ -668,6 +828,7 @@ async function checkAndEnforceMember (guild, member, {
           member,
           user,
           userID,
+          rule: matchedRule,
           primaryGuild: pg,
           effectiveTrigger,
           previousReason,
@@ -685,7 +846,8 @@ async function checkAndEnforceMember (guild, member, {
         scheduledAt: nowMs,
         executeAt,
         delayMs: effectiveDelayMs,
-        tagGuildID: pg?.guildID || null,
+        ruleId: matchedRule.id || null,
+        ruleKey,
         trigger: effectiveTrigger
       })
       return {
@@ -693,11 +855,18 @@ async function checkAndEnforceMember (guild, member, {
         scheduled: true,
         delayMs: effectiveDelayMs,
         executeAt,
+        rule: matchedRule,
         trigger: effectiveTrigger,
         userID,
         primaryGuild: pg,
         reason,
-        roleResult: { applied: false, alreadyHasRole: false, status: 'scheduled', roleID: resolved.roleID, delayMs: effectiveDelayMs },
+        roleResult: {
+          applied: false,
+          alreadyHasRole: false,
+          status: 'scheduled',
+          roleID: matchedRule.roleId,
+          delayMs: effectiveDelayMs
+        },
         alerted: false
       }
     }
@@ -707,6 +876,7 @@ async function checkAndEnforceMember (guild, member, {
       member,
       user,
       userID,
+      rule: matchedRule,
       primaryGuild: pg,
       effectiveTrigger,
       previousReason,
@@ -720,6 +890,7 @@ async function checkAndEnforceMember (guild, member, {
       matched: true,
       scheduled: false,
       delayMs: 0,
+      rule: matchedRule,
       trigger: effectiveTrigger,
       userID,
       primaryGuild: pg,
@@ -785,12 +956,15 @@ async function onRawPacket (packet, { now = Date.now(), delayMs = null, randomFn
       if (!d.guild_id || !user?.id || user.bot) return { handled: false }
       const pg = extractPrimaryGuild(user)
       rememberUserTag(user.id, pg, now)
-      if (!isEnabled()) return { handled: true, type: packet.t }
+      if (!isGloballyEnabled()) return { handled: true, type: packet.t }
       const guild = global.bot?.guilds?.get?.(String(d.guild_id))
       if (!guild) return { handled: false }
+      const rules = await getActiveRules(guild.id)
+      if (!rules.length) return { handled: true, type: packet.t }
       const memberLike = buildMemberLike(guild, d, user)
       const result = await checkAndEnforceMember(guild, memberLike, {
         trigger: 'join',
+        rules,
         primaryGuild: pg,
         allowRestFallback: false,
         delayMs,
@@ -804,12 +978,15 @@ async function onRawPacket (packet, { now = Date.now(), delayMs = null, randomFn
       if (!d.guild_id || !user?.id || user.bot) return { handled: false }
       const pg = extractPrimaryGuild(user)
       const prev = rememberUserTag(user.id, pg, now)
-      if (!isEnabled() || !matchesWatchedTag(pg)) return { handled: true, type: packet.t }
+      if (!isGloballyEnabled() || !pg) return { handled: true, type: packet.t }
       const guild = global.bot?.guilds?.get?.(String(d.guild_id))
       if (!guild) return { handled: false }
+      const rules = await getActiveRules(guild.id)
+      if (!findMatchingRule(rules, pg)) return { handled: true, type: packet.t }
       const memberLike = buildMemberLike(guild, d, user)
       const result = await checkAndEnforceMember(guild, memberLike, {
         trigger: 'member_update',
+        rules,
         primaryGuild: pg,
         previousPrimaryGuild: prev,
         allowRestFallback: false,
@@ -825,12 +1002,15 @@ async function onRawPacket (packet, { now = Date.now(), delayMs = null, randomFn
       const pg = extractPrimaryGuild(author)
       if (!pg) return { handled: false }
       const prev = rememberUserTag(author.id, pg, now)
-      if (!isEnabled() || !matchesWatchedTag(pg)) return { handled: true, type: packet.t }
+      if (!isGloballyEnabled()) return { handled: true, type: packet.t }
       const guild = global.bot?.guilds?.get?.(String(d.guild_id))
       if (!guild) return { handled: false }
+      const rules = await getActiveRules(guild.id)
+      if (!findMatchingRule(rules, pg)) return { handled: true, type: packet.t }
       const memberLike = buildMemberLike(guild, d.member, author)
       const result = await checkAndEnforceMember(guild, memberLike, {
         trigger: 'message',
+        rules,
         primaryGuild: pg,
         previousPrimaryGuild: prev,
         allowRestFallback: false,
@@ -846,9 +1026,12 @@ async function onRawPacket (packet, { now = Date.now(), delayMs = null, randomFn
 }
 
 async function onMemberJoin (guild, member, { now = Date.now(), delayMs = null, randomFn = Math.random } = {}) {
-  if (!isEnabled() || !guild?.id || !member) return { matched: false }
+  if (!isGloballyEnabled() || !guild?.id || !member) return { matched: false }
+  const rules = await getActiveRules(guild.id)
+  if (!rules.length) return { matched: false }
   return checkAndEnforceMember(guild, member, {
     trigger: 'join',
+    rules,
     allowRestFallback: true,
     delayMs,
     randomFn,
@@ -857,7 +1040,7 @@ async function onMemberJoin (guild, member, { now = Date.now(), delayMs = null, 
 }
 
 // Fetches all guild members via Discord REST GET /guilds/:id/members (which returns raw JSON
-// including User.primary_guild) and scans for members wearing any watched server tag.
+// including User.primary_guild) and scans for members matching any active rule for this guild.
 async function scanGuildForWatchedTags (guild, {
   enforce = true,
   notify = true,
@@ -867,16 +1050,22 @@ async function scanGuildForWatchedTags (guild, {
   now = Date.now()
 } = {}) {
   const summary = {
+    rulesCount: 0,
     scanned: 0,
     usedRest: false,
     matches: [],
     enforced: 0,
     scheduled: 0,
+    alertedOnly: 0,
     alreadyRestricted: 0,
     failed: 0,
     skippedExempt: 0
   }
-  if (!isEnabled() || !guild?.id) return summary
+  if (!isGloballyEnabled() || !guild?.id) return summary
+
+  const activeRules = await getActiveRules(guild.id)
+  summary.rulesCount = activeRules.length
+  if (!activeRules.length) return summary
 
   const rawMembers = []
   if (typeof global.bot?.requestHandler?.request === 'function') {
@@ -910,13 +1099,15 @@ async function scanGuildForWatchedTags (guild, {
     if (!userID || member.bot || member.user?.bot) continue
     summary.scanned++
     if (pg) rememberUserTag(userID, pg, now)
-    if (!matchesWatchedTag(pg)) continue
+    const matchedRule = findMatchingRule(activeRules, pg)
+    if (!matchedRule) continue
     if (isExemptMember(guild, member, userID)) {
       summary.skippedExempt++
       continue
     }
     const res = await checkAndEnforceMember(guild, member, {
       trigger: 'scan',
+      rules: activeRules,
       primaryGuild: pg,
       enforce,
       notify,
@@ -928,6 +1119,7 @@ async function scanGuildForWatchedTags (guild, {
     summary.matches.push({
       userID,
       username: member.username || member.user?.username || userID,
+      rule: matchedRule,
       primaryGuild: pg,
       roleResult: res.roleResult || null,
       scheduled: Boolean(res.scheduled),
@@ -935,6 +1127,7 @@ async function scanGuildForWatchedTags (guild, {
     })
     if (res.scheduled) summary.scheduled++
     else if (res.roleResult?.status === 'applied') summary.enforced++
+    else if (res.roleResult?.status === 'alert_only') summary.alertedOnly++
     else if (res.roleResult?.status === 'already_has_role') summary.alreadyRestricted++
     else if (enforce && res.roleResult && res.roleResult.status !== 'dry_run') summary.failed++
   }
@@ -944,7 +1137,7 @@ async function scanGuildForWatchedTags (guild, {
 
 function startStartupScan () {
   stopStartupScan()
-  if (!isEnabled() || process.env.SERVER_TAG_STARTUP_SCAN === 'false') return
+  if (!isGloballyEnabled() || process.env.SERVER_TAG_STARTUP_SCAN === 'false') return
   startupScanTimer = setTimeout(async () => {
     startupScanTimer = null
     if (!global.bot?.guilds) return
@@ -953,7 +1146,7 @@ function startStartupScan () {
       try {
         const res = await scanGuildForWatchedTags(guild, { enforce: true, notify: true })
         if (res.matches.length > 0) {
-          global.logger?.info?.(`[TAG-GUARD]: Startup scan in ${guild.id} (${guild.name}): scanned=${res.scanned}, matches=${res.matches.length}, scheduled=${res.scheduled}, enforced=${res.enforced}`)
+          global.logger?.info?.(`[TAG-GUARD]: Startup scan in ${guild.id} (${guild.name}): rules=${res.rulesCount}, scanned=${res.scanned}, matches=${res.matches.length}, scheduled=${res.scheduled}, enforced=${res.enforced}, alerted=${res.alertedOnly}`)
         }
       } catch (e) {
         global.logger?.warn?.(`[TAG-GUARD]: Startup scan failed in ${guild.id}: ${e.message}`)
@@ -964,19 +1157,21 @@ function startStartupScan () {
 }
 
 module.exports = {
-  DEFAULT_WATCHED_TAG_GUILD_IDS,
   DEFAULT_DELAY_MIN_SEC,
   DEFAULT_DELAY_MAX_SEC,
   SERVER_TAG_REASON_PREFIX,
-  delayRangeSec,
+  defaultDelayRangeSec,
   pickRandomDelayMs,
   formatDelayJa,
-  watchedTagGuildIds,
-  isEnabled,
-  configuredPunishRoleIds,
-  resolvePunishRole,
+  formatDelayEn,
+  formatRuleSummary,
+  isGloballyEnabled,
+  envFallbackRules,
+  getActiveRules,
+  resolveRuleRole,
   extractPrimaryGuild,
-  matchesWatchedTag,
+  findMatchingRule,
+  findRejoinRule,
   rememberUserTag,
   getCachedUserTag,
   fetchUserPrimaryGuild,

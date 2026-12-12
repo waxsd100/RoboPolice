@@ -1,194 +1,253 @@
 const { test, describe, beforeEach, afterEach } = require('node:test')
 const assert = require('node:assert/strict')
-
+const fakes = require('../helpers/fakes')
 const serverTagGuard = require('../../src/bot/modules/serverTagGuard')
+const serverTagRules = require('../../src/db/interfaces/postgres/serverTagRules')
 const altDetector = require('../../src/bot/modules/altDetector')
-const wickModeration = require('../../src/bot/modules/wickModeration')
-const altcheck = require('../../src/bot/slashcommands/altcheck')
-const { installAltDetectionStore } = require('../helpers/fakes')
+const altcheckCmd = require('../../src/bot/slashcommands/altcheck')
+const rawWS = require('../../src/bot/events/rawWS')
 
-const WATCHED_TAG_GUILD = '1216303889599565875'
-const PUNISH_ROLE_ID = '882586674717138954'
-const BOT_ROLE_ID = '900000000000000001'
+const GUILD_A = '100000000000000001'
+const GUILD_B = '100000000000000002'
+const WATCHED_TAG_GUILD_1 = '222222222222222221'
+const WATCHED_TAG_GUILD_2 = '222222222222222222'
+const ROLE_A = '888888888888888801'
+const ROLE_B = '888888888888888802'
+const MOD_CHAN_A = '777777777777777701'
+const MOD_CHAN_B = '777777777777777702'
+const BOT_ID = '999999999999999999'
 
-const SAVED_ENV_KEYS = [
-  'WATCHED_SERVER_TAG_GUILD_IDS',
-  'SERVER_TAG_PUNISH_ROLE_ID',
-  'SERVER_TAG_GUARD',
-  'SERVER_TAG_DELAY_MIN_SEC',
-  'SERVER_TAG_DELAY_MAX_SEC',
-  'SERVER_TAG_STARTUP_SCAN',
-  'ALT_OFFENDER_ROLE_IDS'
-]
-
-function makePerms (allowed = []) {
-  const set = new Set(allowed)
+function perms (list) {
   return {
-    has: p => set.has(p),
-    json: Object.fromEntries(allowed.map(p => [p, true]))
+    has: name => list.includes(name),
+    json: Object.fromEntries(list.map(n => [n, true]))
   }
 }
 
 function makeGuild ({
-  id = '615170683068219393',
-  name = 'メイン鯖',
-  modChannelID = 'C_MOD',
-  botPerms = ['manageRoles', 'viewChannel', 'sendMessages'],
-  botRolePos = 50,
-  punishRolePos = 10,
-  includePunishRole = true,
-  includeWick = true,
-  members = [],
-  onAddRole = null
+  id = GUILD_A,
+  name = 'テストサーバーA',
+  ownerID = '111111111111111111',
+  punishRoleID = ROLE_A,
+  modChanID = MOD_CHAN_A,
+  botPerms = ['manageRoles', 'sendMessages', 'embedLinks', 'viewChannel'],
+  botRolePosition = 20,
+  punishRolePosition = 5,
+  withWick = true,
+  extraMembers = []
 } = {}) {
+  const assigned = []
+  const sentAlerts = []
   const roles = new Map()
-  roles.set(BOT_ROLE_ID, { id: BOT_ROLE_ID, name: 'RoboPolice', position: botRolePos, managed: true })
-  if (includePunishRole) {
-    roles.set(PUNISH_ROLE_ID, { id: PUNISH_ROLE_ID, name: '処罰ロール', position: punishRolePos, managed: false })
+  roles.set('bot-role', { id: 'bot-role', name: 'RoboPolice', position: botRolePosition, managed: false })
+  if (punishRoleID) {
+    roles.set(punishRoleID, { id: punishRoleID, name: '処罰ロール', position: punishRolePosition, managed: false })
   }
 
-  const memberMap = new Map()
-  memberMap.set('BOT1', {
-    id: 'BOT1',
-    username: 'RoboPolice',
+  const members = new Map()
+  members.set(BOT_ID, {
+    id: BOT_ID,
     bot: true,
-    roles: [BOT_ROLE_ID],
-    permissions: makePerms(botPerms)
+    roles: ['bot-role'],
+    permissions: perms(botPerms)
   })
-  if (includeWick) {
-    memberMap.set(wickModeration.WICK_BOT_ID, {
-      id: wickModeration.WICK_BOT_ID,
-      username: 'Wick',
+  if (withWick) {
+    members.set('536991182035746816', {
+      id: '536991182035746816',
       bot: true,
       roles: [],
-      permissions: makePerms(['administrator'])
+      permissions: perms(['administrator'])
     })
   }
-  for (const m of members) memberMap.set(m.id, m)
+  for (const m of extraMembers) members.set(m.id, m)
 
   const channels = new Map()
-  if (modChannelID) {
-    channels.set(modChannelID, {
-      id: modChannelID,
-      name: 'mod-alerts',
-      type: 0,
-      guild: { id },
-      permissionsOf: () => makePerms(['viewChannel', 'sendMessages', 'readMessageHistory'])
-    })
-  }
+  channels.set(modChanID, {
+    id: modChanID,
+    name: 'mod-alerts',
+    type: 0,
+    permissionsOf: () => perms(['viewChannel', 'sendMessages', 'embedLinks']),
+    createMessage: async payload => {
+      sentAlerts.push(payload)
+      return { id: `msg-${sentAlerts.length}` }
+    }
+  })
 
-  const addedRoles = []
   const guild = {
     id,
     name,
-    ownerID: 'OWNER1',
-    publicUpdatesChannelID: modChannelID,
-    channels,
+    ownerID,
+    publicUpdatesChannelID: modChanID,
     roles,
-    members: memberMap,
-    addedRoles,
+    members,
+    channels,
     addMemberRole: async (userID, roleID, reason) => {
-      if (onAddRole) await onAddRole(userID, roleID, reason)
-      addedRoles.push({ userID, roleID, reason })
+      assigned.push({ userID, roleID, reason })
+      const m = members.get(userID)
+      if (m && Array.isArray(m.roles) && !m.roles.includes(roleID)) m.roles.push(roleID)
     }
   }
-  return guild
+
+  return { guild, assigned, sentAlerts }
 }
 
-describe('serverTagGuard', () => {
-  let prevBot
-  let prevEnv
+function setupBot (guilds, restHandler = null) {
+  const guildMap = new Map(guilds.map(g => [g.id, g]))
+  global.bot = {
+    user: { id: BOT_ID, username: 'RoboPolice', avatarURL: 'https://cdn.example/bot.png', dynamicAvatarURL: () => 'https://cdn.example/bot.png' },
+    guilds: guildMap,
+    guildSettingsCache: {},
+    requestHandler: {
+      request: restHandler || (async () => [])
+    },
+    createMessage: async (channelID, payload) => {
+      for (const g of guilds) {
+        const ch = g.channels.get(channelID)
+        if (ch) return ch.createMessage(payload)
+      }
+      return { id: 'msg-fallback' }
+    }
+  }
+}
+
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+describe('serverTagGuard (generic per-guild rules)', () => {
+  let altStore
 
   beforeEach(() => {
-    prevBot = global.bot
-    prevEnv = Object.fromEntries(SAVED_ENV_KEYS.map(k => [k, process.env[k]]))
-    for (const k of SAVED_ENV_KEYS) delete process.env[k]
+    delete process.env.SERVER_TAG_GUARD
+    delete process.env.WATCHED_SERVER_TAG_GUILD_IDS
+    delete process.env.SERVER_TAG_PUNISH_ROLE_ID
+    delete process.env.SERVER_TAG_DELAY_MIN_SEC
+    delete process.env.SERVER_TAG_DELAY_MAX_SEC
+    delete process.env.SERVER_TAG_STARTUP_SCAN
     serverTagGuard.resetRuntimeState()
     altDetector.resetRuntimeState()
-    wickModeration.resetRuntimeState()
-    installAltDetectionStore({ profiles: [] })
+    altStore = fakes.installAltDetectionStore()
+    fakes.installServerTagRuleStore()
   })
 
   afterEach(() => {
-    global.bot = prevBot
-    for (const [k, v] of Object.entries(prevEnv)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
     serverTagGuard.resetRuntimeState()
     altDetector.resetRuntimeState()
-    wickModeration.resetRuntimeState()
-    installAltDetectionStore()
+    delete process.env.SERVER_TAG_GUARD
+    delete process.env.WATCHED_SERVER_TAG_GUILD_IDS
+    delete process.env.SERVER_TAG_PUNISH_ROLE_ID
+    delete process.env.SERVER_TAG_DELAY_MIN_SEC
+    delete process.env.SERVER_TAG_DELAY_MAX_SEC
+    delete process.env.SERVER_TAG_STARTUP_SCAN
   })
 
-  test('defaults to watching 1216303889599565875 and supports env overrides and empty disable', () => {
-    assert.deepEqual([...serverTagGuard.watchedTagGuildIds()], [WATCHED_TAG_GUILD])
-    assert.equal(serverTagGuard.isEnabled(), true)
+  test('has zero hardcoded defaults and validates rule inputs strictly', async () => {
+    assert.deepEqual(await serverTagGuard.getActiveRules(GUILD_A), [])
+    assert.equal(serverTagGuard.isGloballyEnabled(), true)
 
-    assert.equal(serverTagGuard.matchesWatchedTag(serverTagGuard.extractPrimaryGuild({
-      primary_guild: { identity_guild_id: WATCHED_TAG_GUILD, identity_enabled: true, tag: 'TROL' }
-    })), true)
+    // Validation checks
+    assert.ok(serverTagRules.validateRuleInput({ matchType: 'guild_id', matchValue: 'not-a-snowflake', action: 'alert' }).error)
+    assert.ok(serverTagRules.validateRuleInput({ matchType: 'guild_id', matchValue: WATCHED_TAG_GUILD_1, action: 'role' }).error, 'role action requires roleId')
+    assert.ok(serverTagRules.validateRuleInput({ matchType: 'tag_text', matchValue: 'has space', action: 'alert' }).error)
+    assert.ok(serverTagRules.validateRuleInput({ matchType: 'tag_text', matchValue: 'TAG', action: 'alert', delayMinSec: 200, delayMaxSec: 100 }).error)
 
-    // identity_enabled: false means the user removed/hid the server tag
-    assert.equal(serverTagGuard.matchesWatchedTag(serverTagGuard.extractPrimaryGuild({
-      primary_guild: { identity_guild_id: WATCHED_TAG_GUILD, identity_enabled: false, tag: 'TROL' }
-    })), false)
+    const okGuild = serverTagRules.validateRuleInput({
+      matchType: 'guild_id',
+      matchValue: WATCHED_TAG_GUILD_1,
+      action: 'role',
+      roleId: `<@&${ROLE_A}>`,
+      delayMinSec: 60,
+      delayMaxSec: 180,
+      note: '荒らし拠点'
+    })
+    assert.equal(okGuild.error, undefined)
+    assert.equal(okGuild.value.roleId, ROLE_A)
+    assert.equal(okGuild.value.delayMinSec, 60)
+    assert.equal(okGuild.value.delayMaxSec, 180)
 
-    // Unrelated guild ID must not match
-    assert.equal(serverTagGuard.matchesWatchedTag(serverTagGuard.extractPrimaryGuild({
-      primary_guild: { identity_guild_id: '999999999999999999', identity_enabled: true, tag: 'SAFE' }
-    })), false)
+    const okTag = serverTagRules.validateRuleInput({
+      matchType: 'tag_text',
+      matchValue: 'BaD1',
+      action: 'alert'
+    })
+    assert.equal(okTag.error, undefined)
+    assert.equal(okTag.value.matchValue, 'bad1', 'tag_text normalized lowercase')
+    assert.equal(okTag.value.roleId, null)
 
-    process.env.WATCHED_SERVER_TAG_GUILD_IDS = ''
-    assert.equal(serverTagGuard.isEnabled(), false)
-
-    process.env.WATCHED_SERVER_TAG_GUILD_IDS = '111111111111111111, 222222222222222222'
-    assert.deepEqual([...serverTagGuard.watchedTagGuildIds()], ['111111111111111111', '222222222222222222'])
+    // Random delay calculation
+    assert.equal(serverTagGuard.pickRandomDelayMs({ minSec: 30, maxSec: 300, randomFn: () => 0 }), 30000)
+    assert.equal(serverTagGuard.pickRandomDelayMs({ minSec: 30, maxSec: 300, randomFn: () => 0.5 }), 165000)
+    assert.equal(serverTagGuard.pickRandomDelayMs({ minSec: 30, maxSec: 300, randomFn: () => 1 }), 300000)
   })
 
-  test('pickRandomDelayMs respects default 30-300s range, env overrides, and swapped bounds', () => {
-    assert.deepEqual(serverTagGuard.delayRangeSec(), { minSec: 30, maxSec: 300 })
-    assert.equal(serverTagGuard.pickRandomDelayMs({ randomFn: () => 0 }), 30000)
-    assert.equal(serverTagGuard.pickRandomDelayMs({ randomFn: () => 0.5 }), 165000)
-    assert.equal(serverTagGuard.pickRandomDelayMs({ randomFn: () => 1 }), 300000)
+  test('enforces per-guild isolation: guild A rule does not affect guild B', async () => {
+    await serverTagRules.upsertRule(GUILD_A, {
+      matchType: 'guild_id',
+      matchValue: WATCHED_TAG_GUILD_1,
+      action: 'role',
+      roleId: ROLE_A,
+      delayMinSec: 0,
+      delayMaxSec: 0,
+      note: 'A鯖のみ監視'
+    })
+    const a = makeGuild({ id: GUILD_A, punishRoleID: ROLE_A, modChanID: MOD_CHAN_A })
+    const b = makeGuild({ id: GUILD_B, punishRoleID: ROLE_B, modChanID: MOD_CHAN_B })
+    setupBot([a.guild, b.guild])
 
-    process.env.SERVER_TAG_DELAY_MIN_SEC = '120'
-    process.env.SERVER_TAG_DELAY_MAX_SEC = '60'
-    assert.deepEqual(serverTagGuard.delayRangeSec(), { minSec: 60, maxSec: 120 })
-    assert.equal(serverTagGuard.pickRandomDelayMs({ randomFn: () => 0 }), 60000)
-    assert.equal(serverTagGuard.pickRandomDelayMs({ randomFn: () => 1 }), 120000)
-
-    process.env.SERVER_TAG_DELAY_MIN_SEC = '0'
-    process.env.SERVER_TAG_DELAY_MAX_SEC = '0'
-    assert.equal(serverTagGuard.pickRandomDelayMs({ randomFn: () => 0.9 }), 0)
-  })
-
-  test('rawWS GUILD_MEMBER_ADD persists restricted immediately, waits random delay, assigns role, and posts Wick alert', async () => {
-    const userID = '222222222222222222'
-    const storeState = installAltDetectionStore({ profiles: [] })
-    const guild = makeGuild()
-    const posted = []
-    global.bot = {
-      user: { id: 'BOT1' },
-      guildSettingsCache: {},
-      guilds: new Map([[guild.id, guild]]),
-      createMessage: async (chID, payload) => posted.push({ chID, payload })
+    const packetB = {
+      op: 0,
+      t: 'GUILD_MEMBER_ADD',
+      d: {
+        guild_id: GUILD_B,
+        roles: [],
+        user: {
+          id: '500000000000000001',
+          username: 'tagged_user',
+          primary_guild: { identity_guild_id: WATCHED_TAG_GUILD_1, identity_enabled: true, tag: 'BAD1' }
+        }
+      }
     }
+    await serverTagGuard.onRawPacket(packetB)
+    assert.equal(b.assigned.length, 0)
+    assert.equal(b.sentAlerts.length, 0)
+
+    const packetA = {
+      ...packetB,
+      d: { ...packetB.d, guild_id: GUILD_A }
+    }
+    await serverTagGuard.onRawPacket(packetA)
+    assert.equal(a.assigned.length, 1)
+    assert.equal(a.assigned[0].roleID, ROLE_A)
+    assert.equal(a.sentAlerts.length, 1)
+  })
+
+  test('rawWS GUILD_MEMBER_ADD schedules delayed role assignment per rule, immediately records restricted, and sends Wick alert after delay', async () => {
+    const rule = await serverTagRules.upsertRule(GUILD_A, {
+      matchType: 'guild_id',
+      matchValue: WATCHED_TAG_GUILD_1,
+      action: 'role',
+      roleId: ROLE_A,
+      delayMinSec: 30,
+      delayMaxSec: 300,
+      note: '要注意グループ'
+    })
+    const { guild, assigned, sentAlerts } = makeGuild()
+    setupBot([guild])
 
     const res = await serverTagGuard.onRawPacket({
       op: 0,
       t: 'GUILD_MEMBER_ADD',
       d: {
-        guild_id: guild.id,
+        guild_id: GUILD_A,
         roles: [],
+        joined_at: new Date().toISOString(),
         user: {
-          id: userID,
-          username: 'troll_user',
+          id: '555555555555555555',
+          username: 'troll_tagged',
           global_name: '荒らし太郎',
           primary_guild: {
-            identity_guild_id: WATCHED_TAG_GUILD,
+            identity_guild_id: WATCHED_TAG_GUILD_1,
             identity_enabled: true,
-            tag: 'BAD1'
+            tag: 'BAD1',
+            badge: 'abc123'
           }
         }
       }
@@ -197,123 +256,176 @@ describe('serverTagGuard', () => {
     assert.equal(res.handled, true)
     assert.equal(res.result.matched, true)
     assert.equal(res.result.scheduled, true)
+    assert.equal(res.result.rule.id, rule.id)
     assert.equal(res.result.delayMs, 25)
+    assert.equal(assigned.length, 0, 'role is NOT assigned yet during delay')
     assert.equal(serverTagGuard._pendingCount(), 1)
-    // Role is NOT assigned yet before the delay elapses
-    assert.equal(guild.addedRoles.length, 0)
-    assert.equal(posted.length, 0)
-    // DB already records `restricted` immediately (rejoin persistence safety)
-    const saved = storeState.profiles.get(`${guild.id}:${userID}`)
-    assert.equal(saved.status, 'restricted')
-    assert.match(saved.moderationReason, /要注意サーバータグ検知.*1216303889599565875.*BAD1/)
 
-    // A follow-up MESSAGE_CREATE while pending does NOT schedule a duplicate timer
+    // Immediately recorded as restricted before delay finishes
+    const saved = altStore.profiles.get(`${GUILD_A}:555555555555555555`)
+    assert.equal(saved.status, 'restricted')
+    assert.match(saved.moderationReason, new RegExp(`#${rule.id} guild_id:${WATCHED_TAG_GUILD_1}`))
+    assert.match(saved.moderationReason, /要注意グループ/)
+
+    // Duplicate packet while pending does not schedule a second timer
     const dup = await serverTagGuard.onRawPacket({
       op: 0,
       t: 'MESSAGE_CREATE',
       d: {
-        guild_id: guild.id,
+        guild_id: GUILD_A,
         author: {
-          id: userID,
-          username: 'troll_user',
-          primary_guild: { identity_guild_id: WATCHED_TAG_GUILD, identity_enabled: true, tag: 'BAD1' }
-        }
+          id: '555555555555555555',
+          username: 'troll_tagged',
+          primary_guild: { identity_guild_id: WATCHED_TAG_GUILD_1, identity_enabled: true, tag: 'BAD1' }
+        },
+        member: { roles: [] }
       }
     }, { delayMs: 25 })
     assert.equal(dup.result.skipped, 'pending_delay')
     assert.equal(serverTagGuard._pendingCount(), 1)
 
-    // Wait for the delayed timer to fire
-    await new Promise(resolve => setTimeout(resolve, 60))
+    await wait(60)
     assert.equal(serverTagGuard._pendingCount(), 0)
-    assert.equal(guild.addedRoles.length, 1)
-    assert.equal(guild.addedRoles[0].userID, userID)
-    assert.equal(guild.addedRoles[0].roleID, PUNISH_ROLE_ID)
-    assert.equal(posted.length, 1)
-    assert.equal(posted[0].chID, 'C_MOD')
-    const embed = posted[0].payload.embeds[0]
-    assert.match(embed.description, /処罰ロール/)
-    assert.match(embed.description, /Wick の Anti-Nuke Whitelist/)
-    const wickField = embed.fields.find(f => f.name.includes('Wick'))
-    assert.ok(wickField)
-    assert.match(wickField.value, /\/quarantine add user:222222222222222222/)
+    assert.equal(assigned.length, 1)
+    assert.equal(assigned[0].userID, '555555555555555555')
+    assert.equal(assigned[0].roleID, ROLE_A)
+
+    assert.equal(sentAlerts.length, 1)
+    const embed = sentAlerts[0].embeds[0]
+    assert.match(embed.description, new RegExp(ROLE_A))
+    assert.match(embed.description, /Anti-Nuke Whitelist/)
+    assert.match(embed.fields[1].value, /要注意グループ/)
+    assert.match(embed.fields[2].value, /\/quarantine add user:555555555555555555/)
   })
 
-  test('GUILD_MEMBER_UPDATE triggers when member equips watched tag, and does NOT fight moderator removing role while tag unchanged', async () => {
-    const userID = '333333333333333333'
-    const guild = makeGuild()
-    const posted = []
-    global.bot = {
-      user: { id: 'BOT1' },
-      guildSettingsCache: {},
-      guilds: new Map([[guild.id, guild]]),
-      createMessage: async (chID, payload) => posted.push({ chID, payload })
-    }
-
-    // Member equips watched server tag after joining
-    const first = await serverTagGuard.onRawPacket({
-      op: 0,
-      t: 'GUILD_MEMBER_UPDATE',
-      d: {
-        guild_id: guild.id,
-        roles: [],
-        user: {
-          id: userID,
-          username: 'late_equipper',
-          primary_guild: { identity_guild_id: WATCHED_TAG_GUILD, identity_enabled: true, tag: 'EVIL' }
-        }
-      }
-    }, { delayMs: 0 })
-    assert.equal(first.result.matched, true)
-    assert.equal(first.result.roleResult.status, 'applied')
-    assert.equal(guild.addedRoles.length, 1)
-
-    // Moderator manually removes the punishment role; GUILD_MEMBER_UPDATE fires with unchanged tag
-    const second = await serverTagGuard.onRawPacket({
-      op: 0,
-      t: 'GUILD_MEMBER_UPDATE',
-      d: {
-        guild_id: guild.id,
-        roles: [],
-        user: {
-          id: userID,
-          username: 'late_equipper',
-          primary_guild: { identity_guild_id: WATCHED_TAG_GUILD, identity_enabled: true, tag: 'EVIL' }
-        }
-      }
-    }, { delayMs: 0 })
-    assert.equal(second.result.skipped, 'already_enforced')
-    assert.equal(guild.addedRoles.length, 1)
-  })
-
-  test('rejoin persistence re-applies punishment role even if user removes server tag before rejoining', async () => {
-    const userID = '444444444444444444'
-    installAltDetectionStore({
-      profiles: [{
-        guildID: '615170683068219393',
-        userID,
-        username: 'evader',
-        status: 'restricted',
-        moderationReason: `${serverTagGuard.SERVER_TAG_REASON_PREFIX} (${WATCHED_TAG_GUILD} [BAD1])`
-      }]
+  test('supports tag_text case-insensitive rules with alert-only action (no role assigned)', async () => {
+    await serverTagRules.upsertRule(GUILD_A, {
+      matchType: 'tag_text',
+      matchValue: 'RAID',
+      action: 'alert',
+      note: 'タグ文字列監視'
     })
-    const guild = makeGuild()
-    const posted = []
-    global.bot = {
-      user: { id: 'BOT1' },
-      guildSettingsCache: {},
-      guilds: new Map([[guild.id, guild]]),
-      createMessage: async (chID, payload) => posted.push({ chID, payload })
-    }
+    const { guild, assigned, sentAlerts } = makeGuild()
+    setupBot([guild])
 
     const res = await serverTagGuard.onRawPacket({
       op: 0,
       t: 'GUILD_MEMBER_ADD',
       d: {
-        guild_id: guild.id,
+        guild_id: GUILD_A,
         roles: [],
         user: {
-          id: userID,
+          id: '566666666666666666',
+          username: 'tag_text_user',
+          primary_guild: {
+            identity_guild_id: '333333333333333333',
+            identity_enabled: true,
+            tag: 'rAiD'
+          }
+        }
+      }
+    })
+
+    assert.equal(res.result.matched, true)
+    assert.equal(res.result.scheduled, false)
+    assert.equal(res.result.roleResult.status, 'alert_only')
+    assert.equal(assigned.length, 0, 'alert-only rule assigns no role')
+    assert.equal(sentAlerts.length, 1)
+    assert.match(sentAlerts[0].embeds[0].title, /通知ルール/)
+    assert.equal(altStore.profiles.get(`${GUILD_A}:566666666666666666`).status, 'restricted')
+  })
+
+  test('guild_id rule takes priority over tag_text rule when both match', async () => {
+    const guildRule = await serverTagRules.upsertRule(GUILD_A, {
+      matchType: 'guild_id',
+      matchValue: WATCHED_TAG_GUILD_1,
+      action: 'role',
+      roleId: ROLE_A
+    })
+    await serverTagRules.upsertRule(GUILD_A, {
+      matchType: 'tag_text',
+      matchValue: 'BAD1',
+      action: 'alert'
+    })
+    const active = await serverTagGuard.getActiveRules(GUILD_A)
+    const matched = serverTagGuard.findMatchingRule(active, {
+      guildID: WATCHED_TAG_GUILD_1,
+      enabled: true,
+      tag: 'BAD1'
+    })
+    assert.equal(matched.id, guildRule.id)
+  })
+
+  test('GUILD_MEMBER_UPDATE punishes newly equipped tag and avoids mod fight-loop if manually un-roled', async () => {
+    await serverTagRules.upsertRule(GUILD_A, {
+      matchType: 'guild_id',
+      matchValue: WATCHED_TAG_GUILD_1,
+      action: 'role',
+      roleId: ROLE_A
+    })
+    const { guild, assigned } = makeGuild()
+    setupBot([guild])
+
+    const first = await serverTagGuard.onRawPacket({
+      op: 0,
+      t: 'GUILD_MEMBER_UPDATE',
+      d: {
+        guild_id: GUILD_A,
+        roles: [],
+        user: {
+          id: '600000000000000001',
+          username: 'switcher',
+          primary_guild: { identity_guild_id: WATCHED_TAG_GUILD_1, identity_enabled: true, tag: 'BAD1' }
+        }
+      }
+    }, { delayMs: 0 })
+    assert.equal(first.result.roleResult.status, 'applied')
+    assert.equal(assigned.length, 1)
+
+    // Mod manually removes role; next GUILD_MEMBER_UPDATE with unchanged tag does NOT fight mod
+    const second = await serverTagGuard.onRawPacket({
+      op: 0,
+      t: 'GUILD_MEMBER_UPDATE',
+      d: {
+        guild_id: GUILD_A,
+        roles: [],
+        user: {
+          id: '600000000000000001',
+          username: 'switcher',
+          primary_guild: { identity_guild_id: WATCHED_TAG_GUILD_1, identity_enabled: true, tag: 'BAD1' }
+        }
+      }
+    }, { delayMs: 0 })
+    assert.equal(second.result.skipped, 'already_enforced')
+    assert.equal(assigned.length, 1)
+  })
+
+  test('rejoin persistence re-applies the matched rule role even if user hides tag, and stops if rule is deleted', async () => {
+    const rule = await serverTagRules.upsertRule(GUILD_A, {
+      matchType: 'guild_id',
+      matchValue: WATCHED_TAG_GUILD_1,
+      action: 'role',
+      roleId: ROLE_A
+    })
+    const { guild, assigned, sentAlerts } = makeGuild()
+    setupBot([guild])
+
+    altStore.profiles.set(`${GUILD_A}:600000000000000002`, {
+      guildID: GUILD_A,
+      userID: '600000000000000002',
+      username: 'evader',
+      status: 'restricted',
+      moderationReason: `${serverTagGuard.SERVER_TAG_REASON_PREFIX} [#${rule.id} guild_id:${WATCHED_TAG_GUILD_1}] (${WATCHED_TAG_GUILD_1} [BAD1])`
+    })
+
+    const res = await serverTagGuard.onRawPacket({
+      op: 0,
+      t: 'GUILD_MEMBER_ADD',
+      d: {
+        guild_id: GUILD_A,
+        roles: [],
+        user: {
+          id: '600000000000000002',
           username: 'evader',
           primary_guild: null
         }
@@ -322,164 +434,257 @@ describe('serverTagGuard', () => {
 
     assert.equal(res.result.matched, true)
     assert.equal(res.result.trigger, 'rejoin_persist')
-    assert.equal(res.result.roleResult.status, 'applied')
-    assert.equal(guild.addedRoles.length, 1)
-    assert.equal(posted.length, 1)
-    assert.match(posted[0].payload.embeds[0].title, /再参加検知/)
+    assert.equal(assigned.length, 1)
+    assert.equal(assigned[0].roleID, ROLE_A)
+    assert.equal(sentAlerts.length, 1)
+    assert.match(sentAlerts[0].embeds[0].title, /再参加検知/)
+
+    // Now delete the rule: rejoining no longer re-applies the role
+    await serverTagRules.deleteRule(GUILD_A, rule.id)
+    const afterDelete = await serverTagGuard.onRawPacket({
+      op: 0,
+      t: 'GUILD_MEMBER_ADD',
+      d: {
+        guild_id: GUILD_A,
+        roles: [],
+        user: {
+          id: '600000000000000002',
+          username: 'evader',
+          primary_guild: null
+        }
+      }
+    }, { delayMs: 0 })
+    assert.equal(afterDelete.result, undefined)
+    assert.equal(assigned.length, 1)
   })
 
-  test('exempts moderators, guild owner, and bots from punishment', async () => {
-    const modID = '555555555555555555'
-    const guild = makeGuild({
-      members: [{
-        id: modID,
-        username: 'mod_user',
-        roles: [],
-        permissions: makePerms(['manageMessages'])
-      }]
+  test('exempts guild owner and moderators, and handles role hierarchy & member leaving during delay', async () => {
+    await serverTagRules.upsertRule(GUILD_A, {
+      matchType: 'guild_id',
+      matchValue: WATCHED_TAG_GUILD_1,
+      action: 'role',
+      roleId: ROLE_A
     })
-    global.bot = {
-      user: { id: 'BOT1' },
-      guildSettingsCache: {},
-      guilds: new Map([[guild.id, guild]])
+    const modMember = {
+      id: '600000000000000010',
+      username: 'mod_user',
+      roles: [],
+      permissions: perms(['banMembers'])
     }
+    const { guild, assigned } = makeGuild({ ownerID: '600000000000000011', extraMembers: [modMember] })
+    setupBot([guild])
 
     const resMod = await serverTagGuard.onRawPacket({
       op: 0,
       t: 'GUILD_MEMBER_ADD',
       d: {
-        guild_id: guild.id,
+        guild_id: GUILD_A,
         roles: [],
-        user: {
-          id: modID,
-          username: 'mod_user',
-          primary_guild: { identity_guild_id: WATCHED_TAG_GUILD, identity_enabled: true, tag: 'BAD1' }
-        }
+        user: { id: modMember.id, username: 'mod_user', primary_guild: { identity_guild_id: WATCHED_TAG_GUILD_1, identity_enabled: true } }
       }
     }, { delayMs: 0 })
     assert.equal(resMod.result.exempt, true)
-    assert.equal(guild.addedRoles.length, 0)
 
     const resOwner = await serverTagGuard.onRawPacket({
       op: 0,
       t: 'GUILD_MEMBER_ADD',
       d: {
-        guild_id: guild.id,
+        guild_id: GUILD_A,
         roles: [],
-        user: {
-          id: 'OWNER1',
-          username: 'owner',
-          primary_guild: { identity_guild_id: WATCHED_TAG_GUILD, identity_enabled: true, tag: 'BAD1' }
-        }
+        user: { id: '600000000000000011', username: 'owner', primary_guild: { identity_guild_id: WATCHED_TAG_GUILD_1, identity_enabled: true } }
       }
     }, { delayMs: 0 })
     assert.equal(resOwner.result.exempt, true)
-    assert.equal(guild.addedRoles.length, 0)
-  })
+    assert.equal(assigned.length, 0)
 
-  test('gracefully alerts with Wick commands when punishment role is absent or hierarchy is insufficient', async () => {
-    const userID = '666666666666666666'
-    const guild = makeGuild({ includePunishRole: false })
-    const posted = []
-    global.bot = {
-      user: { id: 'BOT1' },
-      guildSettingsCache: {},
-      guilds: new Map([[guild.id, guild]]),
-      createMessage: async (chID, payload) => posted.push({ chID, payload })
-    }
-
-    const res = await serverTagGuard.onRawPacket({
+    // Role hierarchy warning
+    const low = makeGuild({ id: GUILD_B, punishRoleID: ROLE_B, modChanID: MOD_CHAN_B, botRolePosition: 3, punishRolePosition: 10 })
+    await serverTagRules.upsertRule(GUILD_B, {
+      matchType: 'guild_id',
+      matchValue: WATCHED_TAG_GUILD_1,
+      action: 'role',
+      roleId: ROLE_B
+    })
+    setupBot([guild, low.guild])
+    const resLow = await serverTagGuard.onRawPacket({
       op: 0,
       t: 'GUILD_MEMBER_ADD',
       d: {
-        guild_id: guild.id,
+        guild_id: GUILD_B,
         roles: [],
-        user: {
-          id: userID,
-          username: 'other_server_user',
-          primary_guild: { identity_guild_id: WATCHED_TAG_GUILD, identity_enabled: true, tag: 'BAD1' }
-        }
+        user: { id: '600000000000000012', username: 'troll', primary_guild: { identity_guild_id: WATCHED_TAG_GUILD_1, identity_enabled: true } }
       }
     }, { delayMs: 0 })
+    assert.equal(resLow.result.roleResult.status, 'role_hierarchy')
+    assert.equal(low.sentAlerts.length, 1)
 
-    assert.equal(res.result.matched, true)
-    assert.equal(res.result.roleResult.status, 'role_not_found')
-    assert.equal(posted.length, 1)
-    assert.match(posted[0].payload.embeds[0].description, /存在しない/)
+    // Member leaves before delayed timer fires -> graceful member_left
+    guild.addMemberRole = async () => {
+      throw Object.assign(new Error('Unknown Member'), { code: 10007, status: 404 })
+    }
+    const resLeft = await serverTagGuard.onRawPacket({
+      op: 0,
+      t: 'GUILD_MEMBER_ADD',
+      d: {
+        guild_id: GUILD_A,
+        roles: [],
+        user: { id: '600000000000000013', username: 'quick_leaver', primary_guild: { identity_guild_id: WATCHED_TAG_GUILD_1, identity_enabled: true } }
+      }
+    }, { delayMs: 15 })
+    assert.equal(resLeft.result.scheduled, true)
+    assert.equal(altStore.profiles.get(`${GUILD_A}:600000000000000013`).status, 'restricted')
+    await wait(50)
+    assert.equal(serverTagGuard._pendingCount(), 0)
   })
 
-  test('scanGuildForWatchedTags reads paginated REST /guilds/:id/members and /altcheck tagscan + config render cleanly', async () => {
-    const guild = makeGuild()
-    const posted = []
-    global.bot = {
-      user: { id: 'BOT1', username: 'RoboPolice', discriminator: '0', avatarURL: 'https://example.com/a.png', dynamicAvatarURL: () => 'https://example.com/a.png' },
-      guildSettingsCache: {},
-      guilds: new Map([[guild.id, guild]]),
-      createMessage: async (chID, payload) => posted.push({ chID, payload }),
-      requestHandler: {
-        request: async (method, path) => {
-          if (method === 'GET' && path.startsWith(`/guilds/${guild.id}/members`)) {
-            return [
-              {
-                roles: [],
-                user: {
-                  id: '777777777777777777',
-                  username: 'tagged_member',
-                  primary_guild: { identity_guild_id: WATCHED_TAG_GUILD, identity_enabled: true, tag: 'BAD1' }
-                }
-              },
-              {
-                roles: [],
-                user: {
-                  id: '888888888888888888',
-                  username: 'clean_member',
-                  primary_guild: { identity_guild_id: '100000000000000000', identity_enabled: true, tag: 'OK' }
-                }
-              }
-            ]
-          }
-          return null
+  test('supports optional env fallback only when WATCHED_SERVER_TAG_GUILD_IDS is explicitly set', async () => {
+    process.env.WATCHED_SERVER_TAG_GUILD_IDS = WATCHED_TAG_GUILD_2
+    process.env.SERVER_TAG_PUNISH_ROLE_ID = ROLE_A
+    const rules = await serverTagGuard.getActiveRules(GUILD_A)
+    assert.equal(rules.length, 1)
+    assert.equal(rules[0].source, 'env')
+    assert.equal(rules[0].matchValue, WATCHED_TAG_GUILD_2)
+    assert.equal(rules[0].action, 'role')
+    assert.equal(rules[0].roleId, ROLE_A)
+
+    // DB rule with same matchValue overrides env fallback
+    await serverTagRules.upsertRule(GUILD_A, {
+      matchType: 'guild_id',
+      matchValue: WATCHED_TAG_GUILD_2,
+      action: 'alert',
+      note: 'DB優先'
+    })
+    const merged = await serverTagGuard.getActiveRules(GUILD_A)
+    assert.equal(merged.length, 1)
+    assert.equal(merged[0].source, 'db')
+    assert.equal(merged[0].action, 'alert')
+  })
+
+  test('/altcheck tagrule add|list|remove, /altcheck config, /altcheck tagscan, and rawWS event work end-to-end', async () => {
+    const { guild, assigned, sentAlerts } = makeGuild()
+    const restMembers = [
+      {
+        roles: [],
+        user: {
+          id: '700000000000000001',
+          username: 'tagged_role',
+          primary_guild: { identity_guild_id: WATCHED_TAG_GUILD_1, identity_enabled: true, tag: 'BAD1' }
+        }
+      },
+      {
+        roles: [],
+        user: {
+          id: '700000000000000002',
+          username: 'tagged_alert',
+          primary_guild: { identity_guild_id: '333333333333333333', identity_enabled: true, tag: 'SPAM' }
+        }
+      },
+      {
+        roles: [],
+        user: {
+          id: '700000000000000003',
+          username: 'clean_user',
+          primary_guild: { identity_guild_id: '444444444444444444', identity_enabled: true, tag: 'OK' }
         }
       }
+    ]
+    setupBot([guild], async (method, url) => {
+      if (method === 'GET' && url.startsWith(`/guilds/${GUILD_A}/members`)) return restMembers
+      return []
+    })
+
+    const invokeCmd = async (options) => {
+      let reply = null
+      await altcheckCmd.func({
+        locale: 'ja',
+        guildID: GUILD_A,
+        member: { id: '900000000000000001', user: { id: '900000000000000001' } },
+        data: { options },
+        defer: async () => {},
+        createMessage: async payload => { reply = payload },
+        editOriginalMessage: async payload => { reply = payload }
+      })
+      return reply
     }
 
-    // Dry-run via /altcheck tagscan enforce:false
-    let dryReply = null
-    await altcheck.func({
-      locale: 'ja',
-      guildID: guild.id,
-      data: {
-        options: [{
-          name: 'tagscan',
-          type: 1,
-          options: [{ name: 'enforce', value: false }]
-        }]
-      },
-      createMessage: async payload => { dryReply = payload }
-    })
-    assert.ok(dryReply)
-    assert.match(dryReply.embeds[0].title, /1 人検出/)
-    assert.equal(guild.addedRoles.length, 0)
+    // 1. Initially list shows empty
+    const emptyList = await invokeCmd([{ name: 'tagrule', type: 2, options: [{ name: 'list', type: 1 }] }])
+    assert.match(emptyList.embeds[0].description, /設定されていません/)
 
-    // Scheduled enforcement via scanGuildForWatchedTags with random delay
-    const scanRes = await serverTagGuard.scanGuildForWatchedTags(guild, { enforce: true, delayMs: 20 })
-    assert.equal(scanRes.scanned, 2)
-    assert.equal(scanRes.matches.length, 1)
-    assert.equal(scanRes.scheduled, 1)
-    await new Promise(resolve => setTimeout(resolve, 50))
-    assert.equal(guild.addedRoles.length, 1)
-    assert.equal(guild.addedRoles[0].userID, '777777777777777777')
+    // 2. Add a guild_id role rule via /altcheck tagrule add
+    const addRes1 = await invokeCmd([{
+      name: 'tagrule',
+      type: 2,
+      options: [{
+        name: 'add',
+        type: 1,
+        options: [
+          { name: 'target', value: WATCHED_TAG_GUILD_1 },
+          { name: 'role', value: ROLE_A },
+          { name: 'delay_min', value: 0 },
+          { name: 'delay_max', value: 0 },
+          { name: 'note', value: '荒らし拠点A' }
+        ]
+      }]
+    }])
+    assert.match(addRes1.embeds[0].title, /保存しました/)
+    assert.match(addRes1.embeds[0].description, new RegExp(WATCHED_TAG_GUILD_1))
+    assert.match(addRes1.embeds[0].description, new RegExp(ROLE_A))
 
-    // /altcheck config displays watched server tag guard status
-    let cfgReply = null
-    await altcheck.func({
-      locale: 'ja',
-      guildID: guild.id,
-      data: { options: [{ name: 'config', type: 1, options: [] }] },
-      createMessage: async payload => { cfgReply = payload }
+    // 3. Add a tag_text alert rule (auto-detects match_type=tag_text, action=alert)
+    const addRes2 = await invokeCmd([{
+      name: 'tagrule',
+      type: 2,
+      options: [{
+        name: 'add',
+        type: 1,
+        options: [
+          { name: 'target', value: 'SPAM' },
+          { name: 'note', value: 'スパムタグ' }
+        ]
+      }]
+    }])
+    assert.match(addRes2.embeds[0].title, /保存しました/)
+    assert.match(addRes2.embeds[0].description, /spam/)
+    assert.match(addRes2.embeds[0].description, /通知のみ/)
+
+    // 4. List shows 2 rules & /altcheck config shows active rules
+    const listRes = await invokeCmd([{ name: 'tagrule', type: 2, options: [{ name: 'list', type: 1 }] }])
+    assert.match(listRes.embeds[0].title, /2件/)
+
+    const cfgReply = await invokeCmd([{ name: 'config', options: [] }])
+    assert.match(cfgReply.embeds[0].description, /有効ルール 2 件/)
+    assert.match(cfgReply.embeds[0].fields[0].value, new RegExp(WATCHED_TAG_GUILD_1))
+
+    // 5. /altcheck tagscan enforces both rules cleanly
+    const scanReply = await invokeCmd([{ name: 'tagscan', options: [{ name: 'enforce', value: true }] }])
+    assert.match(scanReply.embeds[0].title, /2 人検出/)
+    assert.equal(assigned.length, 1)
+    assert.equal(assigned[0].userID, '700000000000000001')
+    assert.equal(sentAlerts.length, 2)
+
+    // 6. Remove first rule by server ID and second rule by tag text
+    const rm1 = await invokeCmd([{
+      name: 'tagrule',
+      type: 2,
+      options: [{ name: 'remove', type: 1, options: [{ name: 'target', value: WATCHED_TAG_GUILD_1 }] }]
+    }])
+    assert.match(rm1.embeds[0].title, /削除しました/)
+
+    const rm2 = await invokeCmd([{
+      name: 'tagrule',
+      type: 2,
+      options: [{ name: 'remove', type: 1, options: [{ name: 'target', value: 'spam' }] }]
+    }])
+    assert.match(rm2.embeds[0].title, /削除しました/)
+    assert.equal((await serverTagRules.listRules(GUILD_A)).length, 0)
+
+    // 7. rawWS event module safely forwards packets
+    await rawWS.handle({
+      op: 0,
+      t: 'USER_UPDATE',
+      d: { id: '700000000000000099', primary_guild: { identity_guild_id: WATCHED_TAG_GUILD_1, identity_enabled: true, tag: 'Z' } }
     })
-    assert.ok(cfgReply)
-    assert.match(cfgReply.embeds[0].description, /1216303889599565875/)
-    assert.match(cfgReply.embeds[0].description, /ランダム遅延/)
+    assert.equal(serverTagGuard.getCachedUserTag('700000000000000099')?.guildID, WATCHED_TAG_GUILD_1)
   })
 })

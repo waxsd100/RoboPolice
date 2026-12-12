@@ -1515,6 +1515,78 @@
 
       <section class="panel">
         <div class="panel-header">
+          <h2 class="panel-title">サーバータグ監視ルール（guild_server_tag_rules）</h2>
+          <span class="small muted">BOT 未加入サーバーのタグも Discord API 経由で検知・ランダム遅延でロール付与または通知</span>
+        </div>
+        <div class="panel-body">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px;padding-bottom:14px;border-bottom:1px solid var(--border);align-items:end">
+            <label class="field-group">
+              <span class="field-label">照合方式</span>
+              <select id="tagrule-match-type" class="select-input">
+                <option value="guild_id">サーバーID一致 (guild_id)</option>
+                <option value="tag_text">タグ文字列一致 (tag_text)</option>
+              </select>
+            </label>
+            <label class="field-group">
+              <span class="field-label">対象サーバーID / タグ文字列</span>
+              <input id="tagrule-match-value" class="text-input mono" type="text" placeholder="例: 123456789012345678">
+            </label>
+            <label class="field-group">
+              <span class="field-label">検知時アクション</span>
+              <select id="tagrule-action" class="select-input">
+                <option value="role">ランダム遅延後にロール付与 (role)</option>
+                <option value="alert">要注意記録＋通知のみ (alert)</option>
+              </select>
+            </label>
+            <label class="field-group">
+              <span class="field-label">付与ロールID（action=role時）</span>
+              <input id="tagrule-role-id" class="text-input mono" type="text" placeholder="15〜22桁のロールID">
+            </label>
+            <label class="field-group">
+              <span class="field-label">遅延 最小〜最大（秒）</span>
+              <div style="display:flex;gap:6px;align-items:center">
+                <input id="tagrule-delay-min" class="text-input mono" type="number" min="0" max="86400" value="30" style="width:86px">
+                <span class="muted">〜</span>
+                <input id="tagrule-delay-max" class="text-input mono" type="number" min="0" max="86400" value="300" style="width:86px">
+              </div>
+            </label>
+            <label class="field-group">
+              <span class="field-label">メモ（任意）</span>
+              <input id="tagrule-note" class="text-input" type="text" maxlength="200" placeholder="荒らし拠点タグ等">
+            </label>
+            <div>
+              <button id="add-tagrule-btn" class="primary-btn" type="button" style="width:100%">ルールを追加 / 更新</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>ID</th><th>照合条件</th><th>アクション / ロールID</th><th>ランダム遅延</th><th>メモ</th><th>有効</th><th>操作</th></tr></thead>
+              <tbody>
+                ${(data.serverTagRules || []).map(r => `
+                  <tr>
+                    <td class="mono small">#${escapeHtml(r.id)}</td>
+                    <td>${r.matchType === 'guild_id' ? badge('サーバーID', 'badge-info') : badge('タグ文字列', 'badge-warn')} <span class="mono">${escapeHtml(r.matchValue)}</span></td>
+                    <td>${r.action === 'role' ? `${badge('ロール付与', 'badge-danger')} <span class="mono small">${escapeHtml(r.roleId || '')}</span>` : badge('通知のみ', 'badge-neutral')}</td>
+                    <td class="mono small">${r.action === 'role' ? `${escapeHtml(r.delayMinSec)}〜${escapeHtml(r.delayMaxSec)}秒` : '即時'}</td>
+                    <td class="small muted">${escapeHtml(r.note || '—')}</td>
+                    <td>
+                      <label class="switch">
+                        <input type="checkbox" data-toggle-tagrule="${escapeHtml(r.id)}"${r.enabled ? ' checked' : ''}>
+                        <span class="switch-slider"></span>
+                      </label>
+                    </td>
+                    <td>
+                      <button class="danger-btn btn-sm" type="button" data-delete-tagrule="${escapeHtml(r.id)}">削除</button>
+                    </td>
+                  </tr>`).join('') || '<tr><td colspan="7"><div class="empty-state">このサーバーのサーバータグ監視ルールはまだ登録されていません</div></td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
           <h2 class="panel-title">監査ログ出力先チャンネル（guild_event_logs）</h2>
           <button id="clear-event-logs-btn" class="danger-btn btn-sm" type="button">すべての出力先を解除</button>
         </div>
@@ -1649,6 +1721,70 @@
       } catch (e) {
         toast(`保存失敗: ${e.message}`, 'error')
       }
+    })
+
+    // Server Tag watch rules
+    const syncTagRuleForm = () => {
+      const isRole = $('tagrule-action').value === 'role'
+      $('tagrule-role-id').disabled = !isRole
+      $('tagrule-delay-min').disabled = !isRole
+      $('tagrule-delay-max').disabled = !isRole
+      $('tagrule-match-value').placeholder = $('tagrule-match-type').value === 'guild_id'
+        ? '例: 123456789012345678'
+        : '例: ABCD（大文字小文字無視）'
+    }
+    $('tagrule-action').addEventListener('change', syncTagRuleForm)
+    $('tagrule-match-type').addEventListener('change', syncTagRuleForm)
+    syncTagRuleForm()
+
+    $('add-tagrule-btn').addEventListener('click', async () => {
+      const action = $('tagrule-action').value
+      const body = {
+        matchType: $('tagrule-match-type').value,
+        matchValue: $('tagrule-match-value').value.trim(),
+        action,
+        roleId: action === 'role' ? $('tagrule-role-id').value.trim() : null,
+        delayMinSec: Number($('tagrule-delay-min').value || 0),
+        delayMaxSec: Number($('tagrule-delay-max').value || 0),
+        note: $('tagrule-note').value.trim() || null
+      }
+      try {
+        await api(`/api/guilds/${encodeURIComponent(targetGuild)}/tag-rules`, { method: 'POST', body })
+        toast('サーバータグ監視ルールを保存しました（全ワーカーへ即時反映）', 'ok')
+        renderSettings(root)
+      } catch (e) {
+        toast(`保存失敗: ${e.message}`, 'error')
+      }
+    })
+
+    root.querySelectorAll('[data-toggle-tagrule]').forEach(cb => {
+      cb.addEventListener('change', async () => {
+        const ruleId = cb.dataset.toggleTagrule
+        try {
+          await api(`/api/guilds/${encodeURIComponent(targetGuild)}/tag-rules/${encodeURIComponent(ruleId)}`, {
+            method: 'PATCH',
+            body: { enabled: cb.checked }
+          })
+          toast(cb.checked ? `ルール #${ruleId} を有効化しました` : `ルール #${ruleId} を無効化しました`, 'ok')
+        } catch (e) {
+          cb.checked = !cb.checked
+          toast(`更新失敗: ${e.message}`, 'error')
+        }
+      })
+    })
+
+    root.querySelectorAll('[data-delete-tagrule]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const ruleId = btn.dataset.deleteTagrule
+        if (!window.confirm(`サーバータグ監視ルール #${ruleId} を削除しますか？`)) return
+        try {
+          await api(`/api/guilds/${encodeURIComponent(targetGuild)}/tag-rules/${encodeURIComponent(ruleId)}`, { method: 'DELETE' })
+          toast(`ルール #${ruleId} を削除しました`, 'ok')
+          renderSettings(root)
+        } catch (e) {
+          toast(`削除失敗: ${e.message}`, 'error')
+        }
+      })
     })
 
     // Event logs

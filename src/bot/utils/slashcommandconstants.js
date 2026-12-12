@@ -3,7 +3,7 @@
 // (description_localizations, name_localizations); the replies follow the client's language too
 // (utils/i18n.js).
 const ERIS_CONSTANTS = require('eris').Constants
-const { STRING, INTEGER, BOOLEAN, USER, CHANNEL, SUB_COMMAND } = ERIS_CONSTANTS.ApplicationCommandOptionTypes
+const { STRING, INTEGER, BOOLEAN, USER, CHANNEL, ROLE, SUB_COMMAND, SUB_COMMAND_GROUP } = ERIS_CONSTANTS.ApplicationCommandOptionTypes
 
 // A description in English and Japanese.
 const describe = (en, ja) => ({ description: en, description_localizations: { ja } })
@@ -298,13 +298,98 @@ exports.commands = [
       {
         type: SUB_COMMAND,
         name: 'tagscan',
-        ...describe('Scan members wearing watched server tags and schedule punishment roles', '要注意サーバータグを付けている在籍メンバーを一括スキャンし処罰ロールを予約付与する'),
+        ...describe('Scan members matching this server\'s Server Tag rules and apply actions', 'このサーバーのサーバータグ監視ルールに一致する在籍メンバーを一括スキャンする'),
         options: [{
           type: BOOLEAN,
           name: 'enforce',
-          ...describe('True to schedule punishment roles (default), False for dry-run scan only', 'True で処罰ロールをランダム遅延予約付与（初期値）、False で一覧確認のみ'),
+          ...describe('True to enforce matching rules (default), False for dry-run scan only', 'True でルールに従いロール予約付与・通知（初期値）、False で一覧確認のみ'),
           required: false
         }]
+      },
+      {
+        type: SUB_COMMAND_GROUP,
+        name: 'tagrule',
+        ...describe('Manage per-server watched Server Tag rules (add, remove, list)', 'このサーバーの要注意サーバータグ監視ルールを管理する（追加・削除・一覧）'),
+        options: [
+          {
+            type: SUB_COMMAND,
+            name: 'add',
+            ...describe('Add or update a watched Server Tag rule for this server', 'このサーバーに要注意サーバータグ監視ルールを追加・更新する'),
+            options: [
+              {
+                type: STRING,
+                name: 'target',
+                ...describe('Target origin server ID (15-22 digits) or displayed tag text', '監視対象のサーバーID（15〜22桁）または表示タグ文字列'),
+                required: true
+              },
+              {
+                type: STRING,
+                name: 'match_type',
+                ...describe('Match by origin server ID or displayed tag text (auto-detected if omitted)', '照合方式（省略時は数値ならサーバーID、それ以外はタグ文字列として自動判定）'),
+                required: false,
+                choices: [
+                  choice('guild_id', 'Origin Server ID (recommended)', 'タグ元サーバーID一致（推奨）'),
+                  choice('tag_text', 'Displayed Tag Text (case-insensitive)', '表示タグ文字列一致（大文字小文字無視）')
+                ]
+              },
+              {
+                type: STRING,
+                name: 'action',
+                ...describe('Action on match: assign role or alert only (defaults to role if role is given)', '検知時の動作（ロール指定時は自動付与、未指定時は通知のみ）'),
+                required: false,
+                choices: [
+                  choice('role', 'Assign role after random delay + alert', 'ランダム遅延後にロール付与＋通知'),
+                  choice('alert', 'Record restricted + alert only (no role)', '要注意記録＋モデレーター通知のみ')
+                ]
+              },
+              {
+                type: ROLE,
+                name: 'role',
+                ...describe('Role to auto-assign when action is role', '自動付与する処罰ロール（action がロール付与のとき指定）'),
+                required: false
+              },
+              {
+                type: INTEGER,
+                name: 'delay_min',
+                ...describe('Minimum random delay in seconds before assigning role (default 30)', 'ロール付与までのランダム遅延・最小秒数（0〜86400、初期値 30）'),
+                min_value: 0,
+                max_value: 86400,
+                required: false
+              },
+              {
+                type: INTEGER,
+                name: 'delay_max',
+                ...describe('Maximum random delay in seconds before assigning role (default 300)', 'ロール付与までのランダム遅延・最大秒数（0〜86400、初期値 300）'),
+                min_value: 0,
+                max_value: 86400,
+                required: false
+              },
+              {
+                type: STRING,
+                name: 'note',
+                ...describe('Optional staff memo shown in alerts (up to 200 chars)', 'アラートに表示するメモ（任意・最大200文字）'),
+                max_length: 200,
+                required: false
+              }
+            ]
+          },
+          {
+            type: SUB_COMMAND,
+            name: 'remove',
+            ...describe('Remove a watched Server Tag rule by rule ID, server ID, or tag text', 'ルールID・サーバーID・タグ文字列を指定してサーバータグ監視ルールを削除する'),
+            options: [{
+              type: STRING,
+              name: 'target',
+              ...describe('Rule #ID, origin server ID, or tag text to remove', '削除するルールID（例: 1）、サーバーID、またはタグ文字列'),
+              required: true
+            }]
+          },
+          {
+            type: SUB_COMMAND,
+            name: 'list',
+            ...describe('List all configured watched Server Tag rules for this server', 'このサーバーに設定されているサーバータグ監視ルール一覧を表示する')
+          }
+        ]
       }
     ]
   },
