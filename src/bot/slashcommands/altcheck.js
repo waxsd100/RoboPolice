@@ -935,9 +935,19 @@ async function handleAudit (interaction, guild) {
     await interaction.defer().catch(() => {})
     deferred = true
   }
-  const audit = await securityShield.auditGuildSecurity(guild)
-  const embed = securityShield.buildSecurityAuditEmbed(audit, lang)
-  return sendReply(interaction, { embeds: [embed] }, deferred)
+  try {
+    const audit = await securityShield.auditGuildSecurity(guild)
+    const embed = securityShield.buildSecurityAuditEmbed(audit, lang)
+    return await sendReply(interaction, { embeds: [embed] }, deferred)
+  } catch (err) {
+    // Never leave a deferred interaction stuck on "thinking…".
+    global.logger?.warn?.(`[ALTCHECK]: audit failed in ${guild.id}: ${err?.stack || err?.message || err}`)
+    return sendReply(interaction, {
+      content: lang === 'en'
+        ? '⚠️ The security audit failed. Please try again later.'
+        : '⚠️ セキュリティ診断に失敗しました。時間をおいて再度お試しください。'
+    }, deferred)
+  }
 }
 
 async function handleShield (interaction, guild, group) {

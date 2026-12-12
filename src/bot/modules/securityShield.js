@@ -598,50 +598,42 @@ async function onRawPacket (packet, { now = Date.now() } = {}) {
 }
 
 // ==================== 1B. FULL-SERVER SECURITY AUDIT (/altcheck audit) ====================
+// Raw Discord permission bits. Checked directly on the BigInt bitfield instead of Eris'
+// `Permission#has(name)`: Eris 0.16 has no `useExternalApps` constant, and `has()` on an unknown
+// name evaluates `BigInt & undefined`, which throws a TypeError (this crashed /altcheck audit).
 const PERM_BITS = Object.freeze({
-  mentionEveryone: 1n << 17n,
+  viewChannel: 1n << 10n,
   embedLinks: 1n << 14n,
   attachFiles: 1n << 15n,
+  mentionEveryone: 1n << 17n,
   createPublicThreads: 1n << 35n,
   useExternalApps: 1n << 50n
 })
 
+function bitSet (raw, permKey) {
+  const bit = PERM_BITS[permKey]
+  if (raw === null || raw === undefined || !bit) return false
+  try {
+    return (BigInt(raw) & bit) !== 0n
+  } catch (_) {
+    return false
+  }
+}
+
 function roleHasBit (role, permKey) {
-  if (!role?.permissions) return false
-  if (typeof role.permissions.has === 'function') {
-    if (role.permissions.has(permKey)) return true
-  }
-  if (role.permissions.json?.[permKey]) return true
-  const raw = role.permissions.allow ?? role.permissions.bitfield ?? null
-  if (raw !== null && raw !== undefined && PERM_BITS[permKey]) {
-    try {
-      return (BigInt(raw) & PERM_BITS[permKey]) !== 0n
-    } catch (_) {}
-  }
-  return false
+  const perms = role?.permissions
+  if (!perms) return false
+  const raw = typeof perms === 'object' ? (perms.allow ?? perms.bitfield ?? null) : perms
+  if (raw !== null && raw !== undefined) return bitSet(raw, permKey)
+  return Boolean(perms.json?.[permKey])
 }
 
 function overwriteAllowsBit (ow, permKey) {
-  if (!ow) return false
-  if (ow.json?.[permKey]) return true
-  const raw = ow.allow
-  if (raw !== null && raw !== undefined && PERM_BITS[permKey]) {
-    try {
-      return (BigInt(raw) & PERM_BITS[permKey]) !== 0n
-    } catch (_) {}
-  }
-  return false
+  return Boolean(ow) && bitSet(ow.allow, permKey)
 }
 
 function overwriteDeniesBit (ow, permKey) {
-  if (!ow) return false
-  const raw = ow.deny
-  if (raw !== null && raw !== undefined && PERM_BITS[permKey]) {
-    try {
-      return (BigInt(raw) & PERM_BITS[permKey]) !== 0n
-    } catch (_) {}
-  }
-  return false
+  return Boolean(ow) && bitSet(ow.deny, permKey)
 }
 
 function channelKindLabel (type) {
@@ -666,10 +658,7 @@ async function auditGuildSecurity (guild) {
   for (const ch of channels) {
     if (!ch || ch.type === 4) continue
     const ow = ch.permissionOverwrites?.get?.(guild.id) || null
-    const viewDenied = overwriteDeniesBit(ow, 'viewChannel') || (ow?.deny !== undefined && (() => {
-      try { return (BigInt(ow.deny) & (1n << 10n)) !== 0n } catch (_) { return false }
-    })())
-    if (viewDenied) continue
+    if (overwriteDeniesBit(ow, 'viewChannel')) continue
 
     if (ch.nsfw) {
       nsfwOpenChannels.push({ id: ch.id, name: ch.name || ch.id, kind: channelKindLabel(ch.type) })
