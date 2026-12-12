@@ -103,6 +103,30 @@ describe('moderationActions (shared non-destructive primitives)', () => {
 
       const del = await moderation.deleteMessage({ delete: async () => { throw Object.assign(new Error('Unknown Message'), { code: 10008 }) } })
       assert.deepEqual(del, { deleted: true, status: 'already_deleted' })
+
+      const del404 = await moderation.deleteMessage({ delete: async () => { throw Object.assign(new Error('Not Found'), { code: -1, res: { statusCode: 404 } }) } })
+      assert.deepEqual(del404, { deleted: true, status: 'already_deleted' })
+
+      // Real Eris Permission with unknown perm name must never throw in botHasPerm
+      const { Permission } = require('eris')
+      members.set('100000000000000001', { id: '100000000000000001', roles: ['200000000000000002'], permissions: new Permission(String(1n << 40n)) })
+      assert.equal(moderation.botHasPerm(guild, 'useExternalApps'), false)
+
+      // 28-day timeout leaves safety margin below Discord's hard ceiling
+      let capturedUntil = null
+      guild.editMember = async (_u, opts) => { capturedUntil = opts.communicationDisabledUntil }
+      const tRes = await moderation.timeoutMember(guild, null, '300000000000000001', { timeoutSec: moderation.MAX_TIMEOUT_SEC })
+      assert.equal(tRes.applied, true)
+      assert.ok(Date.parse(capturedUntil) <= Date.now() + (moderation.MAX_TIMEOUT_SEC - 5) * 1000)
+
+      // Profile snapshot prefers global user avatar over guild-specific member.avatar and ignores invalid dates
+      const snap = moderation.buildProfileSnapshot(
+        { id: '300000000000000001', avatar: 'guild_only_hash', joinedAt: 'not-a-date' },
+        { id: '300000000000000001', avatar: 'global_hash', username: 'u' }
+      )
+      assert.equal(snap.avatarHash, 'global_hash')
+      assert.match(snap.avatarURL, /global_hash\.png/)
+      assert.equal(snap.joinedAt, null)
     } finally {
       global.bot = prevBot
     }

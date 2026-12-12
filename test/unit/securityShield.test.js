@@ -108,10 +108,12 @@ describe('securityShield (slimmed defenses + Gemini Decision AI moderation)', ()
   const origClassifyEdit = sokudan.classifyEditTrap
   const origFetch = global.fetch
 
+  let altStore
+
   beforeEach(() => {
     delete process.env.SECURITY_SHIELD
     securityShield.resetRuntimeState()
-    fakes.installAltDetectionStore()
+    altStore = fakes.installAltDetectionStore()
     fakes.installTokenBombStore()
     fakes.installSecurityShieldStore()
     sokudan.canDecide = () => false
@@ -544,5 +546,66 @@ describe('securityShield (slimmed defenses + Gemini Decision AI moderation)', ()
       sokudan.decisionState.usable = null
       sokudan.decisionState.checkedAt = 0
     }
+  })
+
+  test('9. guild-installed bot missing from member cache is not flagged as external app; failed timeout does not mark restricted; audit handles private parent categories & English output', async () => {
+    const invokerId = '222222222222222277'
+    const privateCat = {
+      id: '333333333333333390',
+      name: 'staff-cat',
+      type: 4,
+      permissionOverwrites: new Map([[GUILD_ID, { allow: 0n, deny: 1n << 10n }]])
+    }
+    const nsfwInPrivateCat = {
+      id: '333333333333333391',
+      name: 'staff-nsfw',
+      type: 0,
+      nsfw: true,
+      parentID: privateCat.id,
+      permissionOverwrites: new Map()
+    }
+    const { guild, deletedMessages } = makeEnv({
+      botPerms: ['manageMessages', 'manageGuild', 'viewChannel', 'sendMessages'], // no moderateMembers
+      extraChannels: [privateCat, nsfwInPrivateCat],
+      everyoneRolePerms: ['useExternalApps']
+    })
+
+    // Guild-installed bot ('0' in authorizing_integration_owners) absent from guild.members cache must NOT trigger external app guard
+    const now = Date.now()
+    for (let i = 0; i < 4; i++) {
+      const r = await securityShield.onRawPacket({
+        op: 0,
+        t: 'MESSAGE_CREATE',
+        d: {
+          id: `9990000000000000${i}`,
+          guild_id: GUILD_ID,
+          channel_id: '333333333333333302',
+          author: { id: '777777777777777777', username: 'GuildBot', bot: true },
+          interaction_metadata: {
+            user: { id: invokerId, username: 'member' },
+            authorizing_integration_owners: { 0: GUILD_ID }
+          }
+        }
+      }, { now: now + i * 1000 })
+      assert.equal(r.handled, false)
+    }
+    assert.equal(deletedMessages.length, 0)
+
+    // When timeout fails (missing moderateMembers), thread/poll burst must NOT mark user restricted
+    await securityShieldSettings.upsertSettings(GUILD_ID, { threadPollThreshold: 2 })
+    for (let i = 0; i < 2; i++) {
+      await securityShield.onRawPacket({
+        op: 0,
+        t: 'THREAD_CREATE',
+        d: { id: `8880000000000000${i}`, guild_id: GUILD_ID, owner_id: invokerId, newly_created: true }
+      }, { now: now + i * 1000 })
+    }
+    assert.equal(altStore.profiles.has(`${GUILD_ID}:${invokerId}`), false, 'failed timeout must not mark restricted')
+
+    // Private category child NSFW channel is skipped; English embed contains no Japanese leftovers
+    const audit = await securityShield.auditGuildSecurity(guild)
+    assert.equal(audit.nsfwOpenChannels.length, 0)
+    const enEmbed = securityShield.buildSecurityAuditEmbed(audit, 'en')
+    assert.doesNotMatch(JSON.stringify(enEmbed), /[ぁ-んァ-ヶ一-龯]/, 'English audit embed must not contain Japanese text')
   })
 })

@@ -1890,6 +1890,11 @@
     $('tagrule-match-type').addEventListener('change', syncTagRuleForm)
     syncTagRuleForm()
 
+    const parseNumInput = (id, fallback) => {
+      const raw = String($(id)?.value ?? '').trim()
+      return raw === '' ? fallback : Number(raw)
+    }
+
     $('add-tagrule-btn').addEventListener('click', async () => {
       const action = $('tagrule-action').value
       const body = {
@@ -1897,8 +1902,8 @@
         matchValue: $('tagrule-match-value').value.trim(),
         action,
         roleId: action === 'role' ? $('tagrule-role-id').value.trim() : null,
-        delayMinSec: Number($('tagrule-delay-min').value || 0),
-        delayMaxSec: Number($('tagrule-delay-max').value || 0),
+        delayMinSec: parseNumInput('tagrule-delay-min', 0),
+        delayMaxSec: parseNumInput('tagrule-delay-max', 0),
         note: $('tagrule-note').value.trim() || null
       }
       try {
@@ -1953,9 +1958,9 @@
         enabled: $('tb-enabled').checked,
         action,
         roleId: action === 'delete_role' ? $('tb-role-id').value.trim() : ($('tb-role-id').value.trim() || null),
-        timeoutSec: Number($('tb-timeout-sec').value || 86400),
-        burstThreshold: Number($('tb-burst-threshold').value || 3),
-        burstWindowSec: Number($('tb-burst-window').value || 60),
+        timeoutSec: parseNumInput('tb-timeout-sec', 86400),
+        burstThreshold: parseNumInput('tb-burst-threshold', 3),
+        burstWindowSec: parseNumInput('tb-burst-window', 60),
         burstAction: $('tb-burst-action').value,
         pauseInvitesOnBurst: $('tb-pause-invites').checked,
         scanAttachments: $('tb-scan-attachments').checked
@@ -1974,19 +1979,19 @@
       const body = {
         dangerousAttachmentEnabled: $('sh-dangerous-files').checked,
         externalAppGuardEnabled: $('sh-external-app').checked,
-        externalAppThreshold: Number($('sh-ext-threshold').value || 3),
-        externalAppWindowSec: Number($('sh-ext-window').value || 15),
+        externalAppThreshold: parseNumInput('sh-ext-threshold', 3),
+        externalAppWindowSec: parseNumInput('sh-ext-window', 15),
         editTrapAlertEnabled: $('sh-edit-trap').checked,
-        editTrapMinAgeSec: Number($('sh-edit-age').value || 300),
+        editTrapMinAgeSec: parseNumInput('sh-edit-age', 300),
         threadPollGuardEnabled: $('sh-thread-poll').checked,
-        threadPollThreshold: Number($('sh-tp-threshold').value || 4),
-        threadPollWindowSec: Number($('sh-tp-window').value || 30),
-        timeoutSec: Number($('sh-timeout-sec').value || 3600),
+        threadPollThreshold: parseNumInput('sh-tp-threshold', 4),
+        threadPollWindowSec: parseNumInput('sh-tp-window', 30),
+        timeoutSec: parseNumInput('sh-timeout-sec', 3600),
         aiModEnabled: $('sh-ai-mod').checked,
         aiModScanImages: $('sh-ai-images').checked,
         aiModAction: $('sh-ai-action').value,
-        aiModThreshold: Number($('sh-ai-threshold').value || 75),
-        aiModDailyCap: Number($('sh-ai-cap').value ?? 500)
+        aiModThreshold: parseNumInput('sh-ai-threshold', 75),
+        aiModDailyCap: parseNumInput('sh-ai-cap', 500)
       }
       try {
         await api(`/api/guilds/${encodeURIComponent(targetGuild)}/security-shield`, { method: 'PATCH', body })

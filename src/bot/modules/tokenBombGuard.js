@@ -215,8 +215,11 @@ async function fetchAttachmentText (att, fetchFn = global.fetch) {
   const timer = controller ? setTimeout(() => controller.abort(), ATTACHMENT_FETCH_TIMEOUT_MS) : null
   timer?.unref?.()
   try {
-    const res = await fetchFn(urlStr, controller ? { signal: controller.signal } : {})
+    const opts = controller ? { redirect: 'error', signal: controller.signal } : { redirect: 'error' }
+    const res = await fetchFn(urlStr, opts)
     if (!res || !res.ok) return null
+    const contentLen = Number(res.headers?.get?.('content-length') || 0)
+    if (contentLen > MAX_ATTACHMENT_BYTES) return null
     const text = await res.text()
     return text.length > MAX_ATTACHMENT_BYTES ? text.slice(0, MAX_ATTACHMENT_BYTES) : text
   } catch (_) {
@@ -310,21 +313,23 @@ function resolveEffectiveAction (baseAction, burstInfo, burstAction) {
 
 const DELETE_REASON = 'Token bombing protection: Discord authentication token detected'
 
-async function applyMemberAction (guild, member, userID, action, settings, auditReason) {
+async function applyMemberAction (guild, member, userID, action, settings, auditReason, { author = null, webhookID = null } = {}) {
   if (!userID || action === 'delete_only') {
     return { applied: false, action, status: 'delete_only' }
   }
-  const liveMember = guild.members?.get?.(userID) || member
-  if (!liveMember || liveMember.bot || liveMember.user?.bot) {
+  const liveMember = guild.members?.get?.(userID) || member || null
+  const isBotOrWebhook = Boolean(webhookID || author?.bot || liveMember?.bot || liveMember?.user?.bot)
+  if (isBotOrWebhook || (!liveMember && !author)) {
     return { applied: false, action, status: 'not_human_member' }
   }
+  const targetMember = liveMember || { id: userID, roles: [], user: author }
   const reason = auditReason || TOKEN_BOMB_REASON_PREFIX
   if (action === 'delete_role') {
-    const res = await moderation.addRole(guild, liveMember, userID, settings.roleId, reason)
+    const res = await moderation.addRole(guild, targetMember, userID, settings.roleId, reason)
     return { ...res, action, status: res.status === 'applied' ? 'role_assigned' : res.status }
   }
   if (action === 'delete_timeout') {
-    const res = await moderation.timeoutMember(guild, liveMember, userID, { timeoutSec: settings.timeoutSec, reason })
+    const res = await moderation.timeoutMember(guild, targetMember, userID, { timeoutSec: settings.timeoutSec, reason })
     return { ...res, action }
   }
   return { applied: false, action, status: 'unknown_action' }
@@ -496,7 +501,10 @@ async function handleDetection (guild, message, settings, hits, { isEdit, now })
 
   const effectiveAction = resolveEffectiveAction(settings.action, burstInfo, settings.burstAction)
   const auditReason = `${TOKEN_BOMB_REASON_PREFIX} (${hits.length} token(s)${burstInfo.active ? ` / BURST ${burstInfo.count}` : ''})`
-  const actionResult = await applyMemberAction(guild, message.member, userID, effectiveAction, settings, auditReason)
+  const actionResult = await applyMemberAction(guild, message.member, userID, effectiveAction, settings, auditReason, {
+    author: message.author,
+    webhookID: message.webhookID
+  })
 
   const [invitePauseResult] = await Promise.all([
     burstInfo.active && settings.pauseInvitesOnBurst
@@ -614,23 +622,24 @@ async function syncAutoModRule (guild, { actorId = null } = {}) {
       }
     }
   ]
-  if (dest?.channelID) {
+  const destChannel = dest?.channelID ? guild.channels?.get?.(dest.channelID) : null
+  const validAlertChannel = Boolean(dest?.channelID && (!destChannel || destChannel.type === undefined || destChannel.type === 0 || destChannel.type === 5))
+  if (validAlertChannel) {
     actions.push({
       type: 2, // SEND_ALERT_MESSAGE
       metadata: { channel_id: dest.channelID }
     })
   }
-  if (botHasPerm(guild, 'moderateMembers') && settings.action !== 'delete_only') {
+  if (botHasPerm(guild, 'moderateMembers') && settings.action === 'delete_timeout') {
     actions.push({
       type: 3, // TIMEOUT
       metadata: { duration_seconds: Math.min(2419200, Math.max(60, settings.timeoutSec || 3600)) }
     })
   }
 
-  const payload = {
+  const basePayload = {
     name: AUTOMOD_RULE_NAME,
     event_type: 1, // MESSAGE_SEND
-    trigger_type: 1, // KEYWORD
     trigger_metadata: {
       regex_patterns: [...AUTOMOD_TOKEN_REGEX_PATTERNS]
     },
@@ -654,9 +663,13 @@ async function syncAutoModRule (guild, { actorId = null } = {}) {
   try {
     let rule
     if (existing) {
-      rule = await global.bot.requestHandler.request('PATCH', `/guilds/${guild.id}/auto-moderation/rules/${existing.id}`, true, payload)
+      // PATCH /auto-moderation/rules/:id does not accept trigger_type (create-only field).
+      rule = await global.bot.requestHandler.request('PATCH', `/guilds/${guild.id}/auto-moderation/rules/${existing.id}`, true, basePayload)
     } else {
-      rule = await global.bot.requestHandler.request('POST', `/guilds/${guild.id}/auto-moderation/rules`, true, payload)
+      rule = await global.bot.requestHandler.request('POST', `/guilds/${guild.id}/auto-moderation/rules`, true, {
+        ...basePayload,
+        trigger_type: 1 // KEYWORD
+      })
     }
     const ruleId = String(rule?.id || existing?.id || '')
     if (ruleId) {
@@ -666,7 +679,7 @@ async function syncAutoModRule (guild, { actorId = null } = {}) {
       ok: true,
       status: existing ? 'updated' : 'created',
       ruleId,
-      alertChannelId: dest?.channelID || null,
+      alertChannelId: validAlertChannel ? dest.channelID : null,
       hasTimeoutAction: actions.some(a => a.type === 3)
     }
   } catch (err) {
@@ -699,7 +712,7 @@ async function removeAutoModRule (guild, { actorId = null } = {}) {
     await tokenBombSettings.setAutomodRuleId(guild.id, null, actorId ? `discord:${actorId}` : null)
     return { ok: true, status: 'deleted', ruleId: targetId }
   } catch (err) {
-    if (err?.code === 10066 || err?.status === 404) {
+    if (err?.code === 10066 || err?.code === 404 || err?.status === 404 || err?.statusCode === 404 || err?.res?.statusCode === 404) {
       await tokenBombSettings.setAutomodRuleId(guild.id, null, actorId ? `discord:${actorId}` : null)
       return { ok: true, status: 'already_deleted', ruleId: targetId }
     }

@@ -395,4 +395,48 @@ describe('tokenBombGuard', () => {
     assert.match(amRemove.embeds[0].title, /削除しました/)
     assert.equal(automodRules.length, 0)
   })
+
+  test('times out uncached human members, omits trigger_type on AutoMod PATCH, skips AutoMod timeout for delete_role, and handles Eris 404', async () => {
+    const uncachedId = '555555555555555599'
+    const { guild, editedMembers, restCalls } = makeEnv()
+    const deletedMessages = []
+
+    // Uncached human (message.member === null, not in guild.members) must still be timed out
+    const msg = {
+      id: '777777777777777799',
+      content: makeSyntheticToken(uncachedId),
+      author: { id: uncachedId, username: 'uncached_raider', bot: false },
+      member: null,
+      channel: { id: '333333333333333302', guild },
+      embeds: [],
+      attachments: [],
+      delete: async reason => deletedMessages.push({ id: '777777777777777799', reason })
+    }
+    const hit = await tokenBombGuard.onMessage(msg)
+    assert.equal(hit.detected, true)
+    assert.equal(hit.actionResult.status, 'timed_out')
+    assert.equal(editedMembers.length, 1)
+    assert.equal(deletedMessages.length, 1)
+
+    // Create once, then switch to delete_role and update: PATCH must omit trigger_type and skip TIMEOUT
+    await tokenBombGuard.syncAutoModRule(guild)
+    await tokenBombSettings.upsertSettings(GUILD_ID, { action: 'delete_role', roleId: ROLE_ID })
+    const synced = await tokenBombGuard.syncAutoModRule(guild)
+    assert.equal(synced.ok, true)
+    assert.equal(synced.status, 'updated')
+    assert.equal(synced.hasTimeoutAction, false)
+    const patchCall = restCalls.find(c => c.method === 'PATCH')
+    assert.equal('trigger_type' in patchCall.body, false, 'PATCH must not send create-only trigger_type')
+
+    // Eris DiscordRESTError 404 (err.res.statusCode === 404) treated as already_deleted
+    global.bot.requestHandler.request = async (method, url) => {
+      if (method === 'DELETE' && url.includes('/auto-moderation/rules/')) {
+        throw Object.assign(new Error('404 Not Found'), { code: -1, res: { statusCode: 404 } })
+      }
+      return []
+    }
+    const removed = await tokenBombGuard.removeAutoModRule(guild)
+    assert.equal(removed.ok, true)
+    assert.equal(removed.status, 'already_deleted')
+  })
 })

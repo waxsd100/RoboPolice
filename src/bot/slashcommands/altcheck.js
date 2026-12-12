@@ -33,12 +33,35 @@ function getOption (sub, name) {
   return sub?.options?.find(o => o.name === name)?.value
 }
 
+async function deferInteraction (interaction) {
+  if (typeof interaction?.defer !== 'function') return false
+  try {
+    await interaction.defer()
+    return true
+  } catch (err) {
+    global.logger?.warn?.(`[ALTCHECK]: defer failed: ${err?.message || err}`)
+    return false
+  }
+}
+
 async function sendReply (interaction, payload, deferred) {
   const safePayload = { allowedMentions: NO_PINGS, ...payload }
   if (deferred && typeof interaction.editOriginalMessage === 'function') {
-    return interaction.editOriginalMessage(safePayload).catch(() => {})
+    // PATCH @original cannot retroactively change flags (e.g. EPHEMERAL); strip them to avoid 400s.
+    const { flags: _ignoredFlags, ...editPayload } = safePayload
+    try {
+      return await interaction.editOriginalMessage(editPayload)
+    } catch (err) {
+      global.logger?.warn?.(`[ALTCHECK]: editOriginalMessage failed: ${err?.message || err}`)
+      const fallback = langOf(interaction) === 'en'
+        ? '⚠️ Failed to display the response (Discord rejected the message format). Please try again.'
+        : '⚠️ 結果の表示に失敗しました（Discord の送信エラー）。時間をおいて再度お試しください。'
+      return interaction.editOriginalMessage({ content: fallback, embeds: [], components: [], allowedMentions: NO_PINGS }).catch(() => {})
+    }
   }
-  return interaction.createMessage(safePayload).catch(() => {})
+  return interaction.createMessage(safePayload).catch(err => {
+    global.logger?.warn?.(`[ALTCHECK]: createMessage failed: ${err?.message || err}`)
+  })
 }
 
 function clamp (str, max) {
@@ -78,11 +101,7 @@ async function handleFind (interaction, guild, sub) {
     }).catch(() => {})
   }
 
-  let deferred = false
-  if (typeof interaction.defer === 'function') {
-    await interaction.defer().catch(() => {})
-    deferred = true
-  }
+  const deferred = await deferInteraction(interaction)
 
   const [res, otherBans] = await Promise.all([
     altDetector.investigateUser(guild, userID),
@@ -170,11 +189,7 @@ async function handleScan (interaction, guild, sub) {
   const rawLimit = Number(getOption(sub, 'limit'))
   const limit = Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 10 ? rawLimit : 5
 
-  let deferred = false
-  if (typeof interaction.defer === 'function') {
-    await interaction.defer().catch(() => {})
-    deferred = true
-  }
+  const deferred = await deferInteraction(interaction)
 
   const [res, crossBanHits] = await Promise.all([
     altDetector.scanServer(guild, { scope, limit, aiVerifyTop: 2 }),
@@ -245,7 +260,7 @@ async function handleScan (interaction, guild, sub) {
     }
     return {
       name: lang === 'en' ? `#${idx + 1} Candidate Pair` : `候補ペア #${idx + 1}`,
-      value: clamp(lines.join('\n'), 1024)
+      value: clamp(lines.join('\n'), 450)
     }
   })
   if (crossBanField) fields.unshift(crossBanField)
@@ -286,11 +301,7 @@ async function handleCompare (interaction, guild, sub) {
     }).catch(() => {})
   }
 
-  let deferred = false
-  if (typeof interaction.defer === 'function') {
-    await interaction.defer().catch(() => {})
-    deferred = true
-  }
+  const deferred = await deferInteraction(interaction)
 
   const res = await altDetector.compareUsers(guild, id1, id2)
   const chanNote = res.channelsScanned > 0
@@ -315,14 +326,15 @@ async function handleCompare (interaction, guild, sub) {
 async function handleConfig (interaction, guild, sub) {
   const lang = langOf(interaction)
   const enabledOpt = getOption(sub, 'enabled')
-  let enabled
-  if (typeof enabledOpt === 'boolean') {
-    enabled = await altDB.setAltDetection(guild.id, enabledOpt)
-  } else {
-    enabled = await altDB.isAltDetectionEnabled(guild.id)
-  }
-
-  const dest = await altDetector.resolveAlertDestination(guild)
+  const [enabled, dest, activeTagRules, tokenCfg, shieldCfg] = await Promise.all([
+    typeof enabledOpt === 'boolean'
+      ? altDB.setAltDetection(guild.id, enabledOpt)
+      : altDB.isAltDetectionEnabled(guild.id),
+    altDetector.resolveAlertDestination(guild),
+    serverTagGuard.getActiveRules(guild.id),
+    tokenBombSettings.getSettings(guild.id),
+    securityShieldSettings.getSettings(guild.id)
+  ])
   const alertChannelId = dest?.channelID || null
   const destSourceLabel = dest?.source === 'public_updates'
     ? (lang === 'en' ? ' (from Discord Server Settings: Moderator-only / Community Updates channel)' : '（Discord サーバー設定「モデレーター専用チャンネル」から自動取得）')
@@ -343,7 +355,6 @@ async function handleConfig (interaction, guild, sub) {
     ? offenderRoles.map(id => `<@&${id}> (\`${id}\`)`).join(', ')
     : (lang === 'en' ? 'None' : 'なし')
 
-  const activeTagRules = await serverTagGuard.getActiveRules(guild.id)
   const tagGuardSummary = !serverTagGuard.isGloballyEnabled()
     ? (lang === 'en' ? '⬜ Globally disabled (`SERVER_TAG_GUARD=false`)' : '⬜ グローバル無効（`SERVER_TAG_GUARD=false`）')
     : activeTagRules.length > 0
@@ -354,7 +365,6 @@ async function handleConfig (interaction, guild, sub) {
           ? '⬜ No rules configured yet (add via `/altcheck tagrule add` or Web Console)'
           : '⬜ ルール未設定（`/altcheck tagrule add` または Web コンソールで追加できます）')
 
-  const tokenCfg = await tokenBombSettings.getSettings(guild.id)
   const tokenGuardSummary = !tokenBombGuard.isGloballyEnabled()
     ? (lang === 'en' ? '⬜ Globally disabled (`TOKEN_BOMB_GUARD=false`)' : '⬜ グローバル無効（`TOKEN_BOMB_GUARD=false`）')
     : tokenCfg.enabled
@@ -363,7 +373,6 @@ async function handleConfig (interaction, guild, sub) {
           : `✅ **有効**（${tokenBombGuard.actionLabelJa(tokenCfg.action)}／バースト ${tokenCfg.burstThreshold}件・${tokenCfg.burstWindowSec}秒／AutoMod: ${tokenCfg.automodRuleId ? '連携済' : '未設定'}）`)
       : (lang === 'en' ? '⬜ Disabled (`/altcheck tokenguard config enabled:True`)' : '⬜ 無効（`/altcheck tokenguard config enabled:True` で有効化）')
 
-  const shieldCfg = await securityShieldSettings.getSettings(guild.id)
   const shieldActiveCount = [
     shieldCfg.dangerousAttachmentEnabled,
     shieldCfg.externalAppGuardEnabled,
@@ -446,7 +455,7 @@ async function handleConfig (interaction, guild, sub) {
   const embed = {
     title: lang === 'en' ? '🛡️ Alt-Account Detection Settings' : '🛡️ AI サブ垢検知・タグ監視の設定',
     color: enabled ? EMBED_COLORS.GREEN : EMBED_COLORS.PURPLED_BLUE,
-    description: lines.join('\n'),
+    description: clamp(lines.join('\n'), 4000),
     fields,
     footer: getEmbedFooter(global.bot.user),
     timestamp: new Date()
@@ -654,11 +663,7 @@ async function handleTagScan (interaction, guild, sub) {
   const enforceOpt = getOption(sub, 'enforce')
   const enforce = typeof enforceOpt === 'boolean' ? enforceOpt : true
 
-  let deferred = false
-  if (typeof interaction.defer === 'function') {
-    await interaction.defer().catch(() => {})
-    deferred = true
-  }
+  const deferred = await deferInteraction(interaction)
 
   const activeRules = await serverTagGuard.getActiveRules(guild.id)
   if (!serverTagGuard.isGloballyEnabled() || !activeRules.length) {
@@ -806,6 +811,20 @@ async function handleTokenGuard (interaction, guild, group) {
       const saved = await tokenBombSettings.upsertSettings(guild.id, patch)
       const embed = buildTokenGuardStatusEmbed(guild, saved, lang)
       embed.title = lang === 'en' ? '✅ Token Bombing Guard Settings Updated' : '✅ トークン爆撃荒らし対策の設定を保存しました'
+      if (saved.action === 'delete_role' && saved.roleId) {
+        const targetRole = guild.roles?.get?.(saved.roleId)
+        if (!targetRole) {
+          embed.color = EMBED_COLORS.YELLOW_ORANGE
+          embed.description += lang === 'en'
+            ? `\n⚠️ Role \`${saved.roleId}\` was not found in this server.`
+            : `\n⚠️ 指定ロール \`${saved.roleId}\` はこのサーバーに見つかりませんでした。`
+        } else if (targetRole.managed) {
+          embed.color = EMBED_COLORS.YELLOW_ORANGE
+          embed.description += lang === 'en'
+            ? `\n⚠️ <@&${saved.roleId}> is a managed/integration role and cannot be assigned by bots.`
+            : `\n⚠️ <@&${saved.roleId}> は連携/管理ロールのため BOT から付与できません。`
+        }
+      }
       return interaction.createMessage({ embeds: [embed], allowedMentions: NO_PINGS }).catch(() => {})
     } catch (err) {
       return interaction.createMessage({
@@ -818,18 +837,13 @@ async function handleTokenGuard (interaction, guild, group) {
   if (sub.name === 'automod') {
     const remove = getOption(sub, 'remove') === true
     const actorId = interaction.member?.user?.id || interaction.member?.id || interaction.user?.id || null
-    let deferred = false
-    if (typeof interaction.defer === 'function') {
-      await interaction.defer().catch(() => {})
-      deferred = true
-    }
+    const deferred = await deferInteraction(interaction)
 
     if (remove) {
       const res = await tokenBombGuard.removeAutoModRule(guild, { actorId })
       if (!res.ok) {
         return sendReply(interaction, {
-          content: lang === 'en' ? `❌ Failed to remove AutoMod rule: ${res.error}` : `❌ AutoMod ルールの削除に失敗しました: ${res.error}`,
-          flags: EPHEMERAL
+          content: lang === 'en' ? `❌ Failed to remove AutoMod rule: ${res.error}` : `❌ AutoMod ルールの削除に失敗しました: ${res.error}`
         }, deferred)
       }
       return sendReply(interaction, {
@@ -850,8 +864,7 @@ async function handleTokenGuard (interaction, guild, group) {
       return sendReply(interaction, {
         content: lang === 'en'
           ? `❌ Failed to sync Discord AutoMod rule: ${res.error}`
-          : `❌ Discord AutoMod ルールの同期に失敗しました: ${res.error}`,
-        flags: EPHEMERAL
+          : `❌ Discord AutoMod ルールの同期に失敗しました: ${res.error}`
       }, deferred)
     }
     return sendReply(interaction, {
@@ -863,7 +876,7 @@ async function handleTokenGuard (interaction, guild, group) {
               `Status: **${res.status}** (Rule ID: \`${res.ruleId}\`)`,
               'Discord will now **block messages containing Discord tokens BEFORE they are posted**.',
               res.alertChannelId ? `AutoMod Alert Channel: <#${res.alertChannelId}>` : 'AutoMod Alert Channel: not set (configure Community Moderator channel to receive AutoMod alerts)',
-              res.hasTimeoutAction ? 'AutoMod Timeout Action: ✅ Enabled' : 'AutoMod Timeout Action: ⬜ Skipped (requires Moderate Members perm & non-delete_only mode)',
+              res.hasTimeoutAction ? 'AutoMod Timeout Action: ✅ Enabled' : 'AutoMod Timeout Action: ⬜ Skipped (requires Moderate Members perm & `delete_timeout` mode)',
               'RoboPolice real-time guard also remains active to catch obfuscation, text attachments, and bursts.'
             ].join('\n')
           : [
@@ -888,10 +901,10 @@ async function handleTokenGuard (interaction, guild, group) {
   }).catch(() => {})
 }
 
-async function buildShieldStatusEmbed (guild, cfg, lang) {
+async function buildShieldStatusEmbed (guild, cfg, lang, preloadedAiUsed = null) {
   const on = lang === 'en' ? '✅ ON' : '✅ 有効'
   const off = lang === 'en' ? '⬜ OFF' : '⬜ 無効'
-  const aiUsed = await securityShield.getDailyAiUsage(guild.id)
+  const aiUsed = preloadedAiUsed !== null ? preloadedAiUsed : await securityShield.getDailyAiUsage(guild.id)
   const capLabel = cfg.aiModDailyCap === 0
     ? (lang === 'en' ? 'unlimited' : '無制限')
     : `${aiUsed}/${cfg.aiModDailyCap}`
@@ -930,11 +943,7 @@ async function buildShieldStatusEmbed (guild, cfg, lang) {
 
 async function handleAudit (interaction, guild) {
   const lang = langOf(interaction)
-  let deferred = false
-  if (typeof interaction.defer === 'function') {
-    await interaction.defer().catch(() => {})
-    deferred = true
-  }
+  const deferred = await deferInteraction(interaction)
   try {
     const audit = await securityShield.auditGuildSecurity(guild)
     const embed = securityShield.buildSecurityAuditEmbed(audit, lang)
@@ -954,9 +963,12 @@ async function handleShield (interaction, guild, group) {
   const lang = langOf(interaction)
   const sub = group?.options?.[0]
   if (!sub || sub.name === 'status') {
-    const cfg = await securityShieldSettings.getSettings(guild.id)
+    const [cfg, aiUsed] = await Promise.all([
+      securityShieldSettings.getSettings(guild.id),
+      securityShield.getDailyAiUsage(guild.id)
+    ])
     return interaction.createMessage({
-      embeds: [await buildShieldStatusEmbed(guild, cfg, lang)],
+      embeds: [await buildShieldStatusEmbed(guild, cfg, lang, aiUsed)],
       allowedMentions: NO_PINGS
     }).catch(() => {})
   }

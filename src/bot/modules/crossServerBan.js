@@ -106,7 +106,11 @@ function hasGuildPerm (guild, permName) {
   const botMember = guild.members?.get?.(botID)
   if (!botMember?.permissions) return false
   if (typeof botMember.permissions.has === 'function') {
-    return Boolean(botMember.permissions.has(permName) || botMember.permissions.has('administrator'))
+    try {
+      return Boolean(botMember.permissions.has(permName) || botMember.permissions.has('administrator'))
+    } catch (_) {
+      return Boolean(botMember.permissions.json?.[permName] || botMember.permissions.json?.administrator)
+    }
   }
   return Boolean(botMember.permissions.json?.[permName] || botMember.permissions.json?.administrator)
 }
@@ -121,7 +125,7 @@ function canViewAuditLog (guild) {
 
 function isUnknownBanError (err) {
   if (!err) return false
-  return err.code === 10026 || err.status === 404 || err.statusCode === 404 || /unknown ban|404/i.test(String(err.message || ''))
+  return err.code === 10026 || err.code === 404 || err.status === 404 || err.statusCode === 404 || err.res?.statusCode === 404 || /unknown ban|404/i.test(String(err.message || ''))
 }
 
 async function checkSingleGuildBanLive (otherGuild, userID, now = Date.now()) {

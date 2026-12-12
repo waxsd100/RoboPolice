@@ -123,6 +123,8 @@ const field = ([name, value], inline) => ({ name, value, inline })
 
 function buildGuideEmbed (tab, { lang, text, name, user }) {
   const base = { color: EMBED_COLORS.PURPLED_BLUE, footer: getEmbedFooter(global.bot.user) }
+  const author = user ? getAuthorField(user) : undefined
+  const thumbnail = user?.dynamicAvatarURL ? { url: user.dynamicAvatarURL(null, 64) } : undefined
   if (tab === 'usage') {
     return {
       ...base,
@@ -132,8 +134,8 @@ function buildGuideEmbed (tab, { lang, text, name, user }) {
         field(text.joinPerms, true),
         field([text.messageScope[0], `${text.messageScope[1](name)}${retentionWindowClause(name, lang)}`], true)
       ],
-      author: getAuthorField(user),
-      thumbnail: { url: user.dynamicAvatarURL(null, 64) }
+      author,
+      thumbnail
     }
   }
   if (tab === 'assistant') {
@@ -142,15 +144,15 @@ function buildGuideEmbed (tab, { lang, text, name, user }) {
       title: text.assistantTitle,
       description: text.assistantGuide(name),
       fields: [field(text.assistantConfig, false)],
-      author: getAuthorField(user),
-      thumbnail: { url: user.dynamicAvatarURL(null, 64) }
+      author,
+      thumbnail
     }
   }
   return {
     ...base,
     title: text.title,
     description: text.intro(name),
-    thumbnail: { url: user.dynamicAvatarURL(null, 64) },
+    thumbnail,
     fields: [
       field(text.quickCommands, false),
       field(text.source, true),
@@ -233,16 +235,24 @@ module.exports = {
     const lang = langOf(interaction)
     const text = TEXT[lang]
     const name = global.bot.user.username
-    const user = interaction.member.user
+    const user = interaction.member?.user || interaction.user
     const option = which => interaction.data.options?.find(o => o.name === which)
     if (option('event')) {
       const eventName = option('event').value
-      if (!ALL_EVENTS.includes(eventName)) return
+      if (!ALL_EVENTS.includes(eventName)) {
+        await interaction.createMessage({
+          content: lang === 'en'
+            ? `Unknown event \`${eventName}\`.`
+            : `不明なイベント名 \`${eventName}\` です。`,
+          flags: Eris.Constants.MessageFlags.EPHEMERAL
+        }).catch(() => {})
+        return
+      }
       const embed = {
         color: EMBED_COLORS.PURPLED_BLUE,
         footer: getEmbedFooter(global.bot.user),
         title: text.eventTitle(eventName),
-        author: getAuthorField(user),
+        author: user ? getAuthorField(user) : undefined,
         description: text.eventBody(text.events[eventName] || EVENT_HELP[eventName])
       }
       await interaction.createMessage({
@@ -256,7 +266,7 @@ module.exports = {
     const tab = guideValue === 'assistant' ? 'assistant' : guideValue ? 'usage' : 'overview'
     const ctx = { lang, text, name, user }
     const id = uuidv4()
-    const interactive = typeof interaction.editOriginalMessage === 'function' && Boolean(user.id)
+    const interactive = typeof interaction.editOriginalMessage === 'function' && Boolean(user?.id)
     await interaction.createMessage({
       embeds: [buildGuideEmbed(tab, ctx)],
       ...(interactive ? { components: buildHelpComponents(text, id, tab) } : {}),

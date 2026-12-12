@@ -1,5 +1,6 @@
 const Eris = require('eris')
 const { clearEventByID, setAllEventsOneId } = require('../../db/interfaces/postgres/update')
+const cacheGuild = require('../utils/cacheGuild')
 const { EMBED_COLORS, ALL_EVENTS } = require('../utils/constants.js')
 const { getAuthorField, getEmbedFooter } = require('../utils/embeds.js')
 const { formatEventName } = require('../utils/displayLabels')
@@ -31,7 +32,22 @@ module.exports = {
       }).catch(() => {})
     } else {
       const targetId = channelToStopLogging || interaction.channel.id
-      const eventsLoggingHere = global.bot.guildSettingsCache[interaction.guildID].eventLogByNames(targetId)
+      if (!global.bot.guildSettingsCache?.[interaction.guildID]) {
+        await cacheGuild(interaction.guildID).catch(() => {})
+      }
+      const guildSettings = global.bot.guildSettingsCache?.[interaction.guildID]
+      if (!guildSettings) {
+        interaction.createMessage({
+          embeds: [{
+            title: pick(interaction, { ja: '失敗', en: 'Failed' }),
+            description: pick(interaction, { ja: 'サーバー設定を読み込めませんでした。', en: 'Could not load server settings.' }),
+            color: EMBED_COLORS.RED
+          }],
+          flags: Eris.Constants.MessageFlags.EPHEMERAL
+        }).catch(() => {})
+        return
+      }
+      const eventsLoggingHere = guildSettings.eventLogByNames(targetId)
       if (eventsLoggingHere.length === 0) {
         interaction.createMessage({
           embeds: [{

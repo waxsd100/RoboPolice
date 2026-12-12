@@ -18,6 +18,7 @@ module.exports = {
     const recommended = `https://discord.com/oauth2/authorize?client_id=${id}&scope=bot+applications.commands&permissions=${PERM_RECOMMENDED}`
     const tracking = `https://discord.com/oauth2/authorize?client_id=${id}&scope=bot+applications.commands&permissions=${PERM_TRACKING}`
     const basic = `https://discord.com/oauth2/authorize?client_id=${id}&scope=bot+applications.commands&permissions=${PERM_BASIC}`
+    const actor = interaction.member?.user || interaction.user
     return interaction.createMessage({
       embeds: [{
         title: pick(interaction, { ja: '招待リンク', en: 'Invite links' }),
@@ -26,9 +27,9 @@ module.exports = {
           en: 'Invite links by use case. Choose **Recommended (all features)** to have automatic log setup, invite tracking, and AI event & forum creation ready right away.\n\nRun `/setup status` after inviting to verify everything.'
         }),
         color: EMBED_COLORS.PURPLED_BLUE,
-        thumbnail: {
-          url: interaction.member.user.dynamicAvatarURL(null, 64)
-        },
+        thumbnail: actor?.dynamicAvatarURL
+          ? { url: actor.dynamicAvatarURL(null, 64) }
+          : undefined,
         fields: [
           {
             name: pick(interaction, { ja: '⭐ 推奨：すべての機能（自動ログ・招待追跡・イベント＆フォーラム作成）', en: '⭐ Recommended: All features (auto-log, invite tracking, events & forums)' }),
