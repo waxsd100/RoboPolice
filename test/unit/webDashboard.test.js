@@ -594,4 +594,15 @@ describe('webDashboard Zenoh SSE & realtime endpoints', () => {
       await close(server)
     }
   })
+
+  test('settings forms avoid multi-input <label> focus hijacking, define disabled/grid CSS, and support editing existing tag rules', () => {
+    const appJs = fs.readFileSync(path.join(webServer.PUBLIC_DIR, 'app.js'), 'utf8')
+    const css = fs.readFileSync(path.join(webServer.PUBLIC_DIR, 'styles.css'), 'utf8')
+
+    assert.equal(appJs.includes('<label class="field-group">'), false, 'field-group wrappers must use <div> so multi-input pairs do not hijack focus')
+    assert.ok(appJs.includes('data-edit-tagrule='), 'existing Server Tag rules must expose an Edit button')
+    assert.ok(appJs.includes('tagrule-edit-banner'), 'editing a Server Tag rule must display edit-mode banner')
+    assert.ok(css.includes('.text-input:disabled'), 'disabled inputs must have explicit visual styling')
+    assert.ok(css.includes('.field-group') && css.includes('.range-inputs'), 'form grid and range inputs must be styled to avoid column overlap')
+  })
 })

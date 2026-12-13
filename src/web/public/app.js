@@ -1518,42 +1518,46 @@
           <span class="small muted">BOT 未加入サーバーのタグも Discord API 経由で検知・ランダム遅延でロール付与または通知</span>
         </div>
         <div class="panel-body">
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px;padding-bottom:14px;border-bottom:1px solid var(--border);align-items:end">
-            <label class="field-group">
-              <span class="field-label">照合方式</span>
+          <div id="tagrule-edit-banner" class="edit-banner hidden">
+            <span id="tagrule-edit-label">ルールを編集中</span>
+            <button id="cancel-tagrule-edit-btn" class="secondary-btn btn-sm" type="button">編集をキャンセル</button>
+          </div>
+          <div class="form-grid" style="margin-bottom:14px;padding-bottom:14px;border-bottom:1px solid var(--border)">
+            <div class="field-group">
+              <label class="field-label" for="tagrule-match-type">照合方式</label>
               <select id="tagrule-match-type" class="select-input">
                 <option value="guild_id">サーバーID一致 (guild_id)</option>
                 <option value="tag_text">タグ文字列一致 (tag_text)</option>
               </select>
-            </label>
-            <label class="field-group">
-              <span class="field-label">対象サーバーID / タグ文字列</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tagrule-match-value">対象サーバーID / タグ文字列</label>
               <input id="tagrule-match-value" class="text-input mono" type="text" placeholder="例: 123456789012345678">
-            </label>
-            <label class="field-group">
-              <span class="field-label">検知時アクション</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tagrule-action">検知時アクション</label>
               <select id="tagrule-action" class="select-input">
                 <option value="role">ランダム遅延後にロール付与 (role)</option>
                 <option value="alert">要注意記録＋通知のみ (alert)</option>
               </select>
-            </label>
-            <label class="field-group">
-              <span class="field-label">付与ロールID（action=role時）</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tagrule-role-id">付与ロールID（role時）</label>
               <input id="tagrule-role-id" class="text-input mono" type="text" placeholder="15〜22桁のロールID">
-            </label>
-            <label class="field-group">
+            </div>
+            <div class="field-group">
               <span class="field-label">遅延 最小〜最大（秒）</span>
-              <div style="display:flex;gap:6px;align-items:center">
-                <input id="tagrule-delay-min" class="text-input mono" type="number" min="0" max="86400" value="30" style="width:86px">
+              <div class="range-inputs">
+                <input id="tagrule-delay-min" class="text-input mono" type="number" min="0" max="86400" value="30" aria-label="最小遅延秒数">
                 <span class="muted">〜</span>
-                <input id="tagrule-delay-max" class="text-input mono" type="number" min="0" max="86400" value="300" style="width:86px">
+                <input id="tagrule-delay-max" class="text-input mono" type="number" min="0" max="86400" value="300" aria-label="最大遅延秒数">
               </div>
-            </label>
-            <label class="field-group">
-              <span class="field-label">メモ（任意）</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tagrule-note">メモ（任意）</label>
               <input id="tagrule-note" class="text-input" type="text" maxlength="200" placeholder="荒らし拠点タグ等">
-            </label>
-            <div>
+            </div>
+            <div class="field-group">
               <button id="add-tagrule-btn" class="primary-btn" type="button" style="width:100%">ルールを追加 / 更新</button>
             </div>
           </div>
@@ -1575,7 +1579,10 @@
                       </label>
                     </td>
                     <td>
-                      <button class="danger-btn btn-sm" type="button" data-delete-tagrule="${escapeHtml(r.id)}">削除</button>
+                      <div class="action-group">
+                        <button class="secondary-btn btn-sm" type="button" data-edit-tagrule="${escapeHtml(r.id)}">編集</button>
+                        <button class="danger-btn btn-sm" type="button" data-delete-tagrule="${escapeHtml(r.id)}">削除</button>
+                      </div>
                     </td>
                   </tr>`).join('') || '<tr><td colspan="7"><div class="empty-state">このサーバーのサーバータグ監視ルールはまだ登録されていません</div></td></tr>'}
               </tbody>
@@ -1608,38 +1615,38 @@
         </div>
         <div class="panel-body">
           <p class="small muted" style="margin-top:0;margin-bottom:12px">Discord 認証トークンの大量投下によるサーバー凍結荒らしを即時削除・タイムアウト／処罰ロール・バースト時の招待自動停止で防御します（誤検知対策のため自動BAN・Kickなし／生トークンはログ・DB へ一切保存しません）。</p>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:12px">
-            <label class="field-group">
-              <span class="field-label">検知時アクション</span>
+          <div class="form-grid" style="margin-bottom:12px">
+            <div class="field-group">
+              <label class="field-label" for="tb-action">検知時アクション</label>
               <select id="tb-action" class="select-input">
                 <option value="delete_only"${tb.action === 'delete_only' ? ' selected' : ''}>即時削除＋通知のみ (delete_only)</option>
                 <option value="delete_timeout"${tb.action === 'delete_timeout' ? ' selected' : ''}>即時削除＋タイムアウト (delete_timeout)</option>
                 <option value="delete_role"${tb.action === 'delete_role' ? ' selected' : ''}>即時削除＋処罰ロール付与 (delete_role)</option>
               </select>
-            </label>
-            <label class="field-group">
-              <span class="field-label">処罰ロールID（delete_role時）</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tb-role-id">処罰ロールID（delete_role時）</label>
               <input id="tb-role-id" class="text-input mono" type="text" value="${escapeHtml(tb.roleId || '')}" placeholder="15〜22桁のロールID">
-            </label>
-            <label class="field-group">
-              <span class="field-label">タイムアウト秒数（60〜2419200）</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tb-timeout-sec">タイムアウト秒数（60〜2419200）</label>
               <input id="tb-timeout-sec" class="text-input mono" type="number" min="60" max="2419200" value="${escapeHtml(tb.timeoutSec)}">
-            </label>
-            <label class="field-group">
-              <span class="field-label">バースト判定件数（2〜50）</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tb-burst-threshold">バースト判定件数（2〜50）</label>
               <input id="tb-burst-threshold" class="text-input mono" type="number" min="2" max="50" value="${escapeHtml(tb.burstThreshold)}">
-            </label>
-            <label class="field-group">
-              <span class="field-label">バースト時間窓（10〜3600秒）</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tb-burst-window">バースト時間窓（10〜3600秒）</label>
               <input id="tb-burst-window" class="text-input mono" type="number" min="10" max="3600" value="${escapeHtml(tb.burstWindowSec)}">
-            </label>
-            <label class="field-group">
-              <span class="field-label">バースト時の処置昇格</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tb-burst-action">バースト時の処置昇格</label>
               <select id="tb-burst-action" class="select-input">
                 <option value="none"${tb.burstAction === 'none' ? ' selected' : ''}>昇格なし (none)</option>
                 <option value="timeout"${tb.burstAction === 'timeout' ? ' selected' : ''}>タイムアウトへ昇格 (timeout)</option>
               </select>
-            </label>
+            </div>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:16px">
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="tb-enabled" type="checkbox"${tb.enabled ? ' checked' : ''}> <span>リアルタイム監視を有効化</span></label>
@@ -1685,52 +1692,52 @@
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-edit-trap" type="checkbox"${sh.editTrapAlertEnabled ? ' checked' : ''}> <span>過去編集罠（Edit-to-Ban・Gemini AI精査付）アラート</span></label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-thread-poll" type="checkbox"${sh.threadPollGuardEnabled ? ' checked' : ''}> <span>スレッド・フォーラム・投票フラッド防御</span></label>
           </div>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px;margin-bottom:14px">
-            <label class="field-group">
-              <span class="field-label">タイムアウト秒数</span>
+          <div class="form-grid" style="margin-bottom:14px">
+            <div class="field-group">
+              <label class="field-label" for="sh-timeout-sec">タイムアウト秒数</label>
               <input id="sh-timeout-sec" class="text-input mono" type="number" min="60" max="2419200" value="${escapeHtml(sh.timeoutSec)}">
-            </label>
-            <label class="field-group">
+            </div>
+            <div class="field-group">
               <span class="field-label">外部アプリ連投 (件数 / 秒)</span>
-              <div style="display:flex;gap:6px">
-                <input id="sh-ext-threshold" class="text-input mono" type="number" min="2" max="20" value="${escapeHtml(sh.externalAppThreshold)}">
-                <input id="sh-ext-window" class="text-input mono" type="number" min="5" max="300" value="${escapeHtml(sh.externalAppWindowSec)}">
+              <div class="range-inputs">
+                <input id="sh-ext-threshold" class="text-input mono" type="number" min="2" max="20" value="${escapeHtml(sh.externalAppThreshold)}" aria-label="外部アプリ連投件数">
+                <input id="sh-ext-window" class="text-input mono" type="number" min="5" max="300" value="${escapeHtml(sh.externalAppWindowSec)}" aria-label="外部アプリ連投時間窓秒">
               </div>
-            </label>
-            <label class="field-group">
+            </div>
+            <div class="field-group">
               <span class="field-label">スレッド/投票 (件数 / 秒)</span>
-              <div style="display:flex;gap:6px">
-                <input id="sh-tp-threshold" class="text-input mono" type="number" min="2" max="30" value="${escapeHtml(sh.threadPollThreshold)}">
-                <input id="sh-tp-window" class="text-input mono" type="number" min="5" max="300" value="${escapeHtml(sh.threadPollWindowSec)}">
+              <div class="range-inputs">
+                <input id="sh-tp-threshold" class="text-input mono" type="number" min="2" max="30" value="${escapeHtml(sh.threadPollThreshold)}" aria-label="スレッド/投票フラッド件数">
+                <input id="sh-tp-window" class="text-input mono" type="number" min="5" max="300" value="${escapeHtml(sh.threadPollWindowSec)}" aria-label="スレッド/投票フラッド時間窓秒">
               </div>
-            </label>
-            <label class="field-group">
-              <span class="field-label">編集罠 最小経過秒</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="sh-edit-age">編集罠 最小経過秒</label>
               <input id="sh-edit-age" class="text-input mono" type="number" min="30" max="86400" value="${escapeHtml(sh.editTrapMinAgeSec)}">
-            </label>
+            </div>
           </div>
           <div style="padding-top:12px;border-top:1px solid var(--border)">
             <div style="display:flex;align-items:center;gap:14px;margin-bottom:10px;flex-wrap:wrap">
               <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-ai-mod" type="checkbox"${sh.aiModEnabled ? ' checked' : ''}> <strong>Gemini 判定用AI（gemini-decision-1）自動アウト判定を有効化</strong></label>
               <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-ai-images" type="checkbox"${sh.aiModScanImages ? ' checked' : ''}> <span>添付画像も判定（マルチモーダル）</span></label>
             </div>
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px">
-              <label class="field-group">
-                <span class="field-label">AIアウト検知時の処置</span>
+            <div class="form-grid">
+              <div class="field-group">
+                <label class="field-label" for="sh-ai-action">AIアウト検知時の処置</label>
                 <select id="sh-ai-action" class="select-input">
                   <option value="alert_only"${sh.aiModAction === 'alert_only' ? ' selected' : ''}>モデレーター通知のみ（推奨）</option>
                   <option value="delete_alert"${sh.aiModAction === 'delete_alert' ? ' selected' : ''}>高確信度のみ即時削除＋通知</option>
                   <option value="delete_timeout"${sh.aiModAction === 'delete_timeout' ? ' selected' : ''}>高確信度のみ即時削除＋タイムアウト</option>
                 </select>
-              </label>
-              <label class="field-group">
-                <span class="field-label">違反しきい値％（50〜99）</span>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="sh-ai-threshold">違反しきい値％（50〜99）</label>
                 <input id="sh-ai-threshold" class="text-input mono" type="number" min="50" max="99" value="${escapeHtml(sh.aiModThreshold)}">
-              </label>
-              <label class="field-group">
-                <span class="field-label">1日の上限回数（0=無制限）</span>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="sh-ai-cap">1日の上限回数（0=無制限）</label>
                 <input id="sh-ai-cap" class="text-input mono" type="number" min="0" max="10000" value="${escapeHtml(sh.aiModDailyCap)}">
-              </label>
+              </div>
             </div>
           </div>
         </div>
@@ -1876,17 +1883,39 @@
     })
 
     // Server Tag watch rules
+    const normalizeSnowflake = raw => {
+      const ascii = String(raw ?? '').trim().replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+      const mention = ascii.match(/^<@(?:&|!)?(\d{15,22})>$/)
+      return mention ? mention[1] : ascii
+    }
+
+    let editingTagRuleId = null
     const syncTagRuleForm = () => {
       const isRole = $('tagrule-action').value === 'role'
       $('tagrule-role-id').disabled = !isRole
       $('tagrule-delay-min').disabled = !isRole
       $('tagrule-delay-max').disabled = !isRole
+      $('tagrule-role-id').placeholder = isRole ? '15〜22桁のロールID' : '通知のみのため入力不要'
       $('tagrule-match-value').placeholder = $('tagrule-match-type').value === 'guild_id'
         ? '例: 123456789012345678'
         : '例: ABCD（大文字小文字無視）'
     }
+    const resetTagRuleForm = () => {
+      editingTagRuleId = null
+      $('tagrule-edit-banner').classList.add('hidden')
+      $('tagrule-match-type').value = 'guild_id'
+      $('tagrule-match-value').value = ''
+      $('tagrule-action').value = 'role'
+      $('tagrule-role-id').value = ''
+      $('tagrule-delay-min').value = '30'
+      $('tagrule-delay-max').value = '300'
+      $('tagrule-note').value = ''
+      $('add-tagrule-btn').textContent = 'ルールを追加 / 更新'
+      syncTagRuleForm()
+    }
     $('tagrule-action').addEventListener('change', syncTagRuleForm)
     $('tagrule-match-type').addEventListener('change', syncTagRuleForm)
+    $('cancel-tagrule-edit-btn').addEventListener('click', resetTagRuleForm)
     syncTagRuleForm()
 
     const parseNumInput = (id, fallback) => {
@@ -1895,23 +1924,52 @@
     }
 
     $('add-tagrule-btn').addEventListener('click', async () => {
+      const matchType = $('tagrule-match-type').value
       const action = $('tagrule-action').value
+      const rawMatchValue = $('tagrule-match-value').value.trim()
       const body = {
-        matchType: $('tagrule-match-type').value,
-        matchValue: $('tagrule-match-value').value.trim(),
+        matchType,
+        matchValue: matchType === 'guild_id' ? normalizeSnowflake(rawMatchValue) : rawMatchValue,
         action,
-        roleId: action === 'role' ? $('tagrule-role-id').value.trim() : null,
+        roleId: action === 'role' ? normalizeSnowflake($('tagrule-role-id').value) : null,
         delayMinSec: parseNumInput('tagrule-delay-min', 0),
         delayMaxSec: parseNumInput('tagrule-delay-max', 0),
         note: $('tagrule-note').value.trim() || null
       }
       try {
-        await api(`/api/guilds/${encodeURIComponent(targetGuild)}/tag-rules`, { method: 'POST', body })
-        toast('サーバータグ監視ルールを保存しました（全ワーカーへ即時反映）', 'ok')
+        if (editingTagRuleId !== null) {
+          await api(`/api/guilds/${encodeURIComponent(targetGuild)}/tag-rules/${encodeURIComponent(editingTagRuleId)}`, { method: 'PATCH', body })
+          toast(`サーバータグ監視ルール #${editingTagRuleId} を更新しました（全ワーカーへ即時反映）`, 'ok')
+        } else {
+          await api(`/api/guilds/${encodeURIComponent(targetGuild)}/tag-rules`, { method: 'POST', body })
+          toast('サーバータグ監視ルールを保存しました（全ワーカーへ即時反映）', 'ok')
+        }
         renderSettings(root)
       } catch (e) {
         toast(`保存失敗: ${e.message}`, 'error')
       }
+    })
+
+    const tagRulesById = new Map((data.serverTagRules || []).map(r => [String(r.id), r]))
+    root.querySelectorAll('[data-edit-tagrule]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const rule = tagRulesById.get(String(btn.dataset.editTagrule))
+        if (!rule) return
+        editingTagRuleId = rule.id
+        $('tagrule-match-type').value = rule.matchType || 'guild_id'
+        $('tagrule-match-value').value = rule.matchValue || ''
+        $('tagrule-action').value = rule.action || 'role'
+        $('tagrule-role-id').value = rule.roleId || ''
+        $('tagrule-delay-min').value = String(rule.delayMinSec ?? 30)
+        $('tagrule-delay-max').value = String(rule.delayMaxSec ?? 300)
+        $('tagrule-note').value = rule.note || ''
+        $('tagrule-edit-label').textContent = `ルール #${rule.id} を編集中（値を変更して「ルール #${rule.id} を更新」を押してください）`
+        $('tagrule-edit-banner').classList.remove('hidden')
+        $('add-tagrule-btn').textContent = `ルール #${rule.id} を更新`
+        syncTagRuleForm()
+        $('tagrule-edit-banner').scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        $('tagrule-match-value').focus()
+      })
     })
 
     root.querySelectorAll('[data-toggle-tagrule]').forEach(cb => {
@@ -1946,17 +2004,19 @@
 
     // Token Bombing Guard settings
     const syncTokenBombForm = () => {
-      $('tb-role-id').disabled = $('tb-action').value !== 'delete_role'
+      const isRole = $('tb-action').value === 'delete_role'
+      $('tb-role-id').placeholder = isRole ? '必須: 15〜22桁のロールID' : '任意: delete_role 選択時に使用'
     }
     $('tb-action').addEventListener('change', syncTokenBombForm)
     syncTokenBombForm()
 
     $('save-token-bomb-btn').addEventListener('click', async () => {
       const action = $('tb-action').value
+      const roleVal = normalizeSnowflake($('tb-role-id').value)
       const body = {
         enabled: $('tb-enabled').checked,
         action,
-        roleId: action === 'delete_role' ? $('tb-role-id').value.trim() : ($('tb-role-id').value.trim() || null),
+        roleId: action === 'delete_role' ? roleVal : (roleVal || null),
         timeoutSec: parseNumInput('tb-timeout-sec', 86400),
         burstThreshold: parseNumInput('tb-burst-threshold', 3),
         burstWindowSec: parseNumInput('tb-burst-window', 60),
