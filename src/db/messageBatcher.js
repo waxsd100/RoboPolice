@@ -196,7 +196,6 @@ function removeMessage (messageID) {
 
 exports.getMessage = getMessage
 exports.removeMessage = removeMessage
-exports.evictMessage = removeMessage
 exports.getChannelMessages = getChannelMessages
 exports.addItem = addItem
 exports.updateMessage = updateMessage

@@ -31,7 +31,7 @@ module.exports = {
         return `<#${id}> (${id})`
       }).join('\n') || pick(interaction, { ja: 'ログの対象外にしているチャンネルはありません。', en: 'No channel is left out of the logs.' })
       const description = rawDescription.length > 4096 ? `${rawDescription.slice(0, 4095)}…` : rawDescription
-      interaction.createMessage({
+      return interaction.createMessage({
         embeds: [{
           title: pick(interaction, { ja: 'ログ対象外のチャンネル', en: 'Channels left out of the logs' }),
           description,
@@ -43,7 +43,7 @@ module.exports = {
       }).catch(global.logger.error)
     } else if (resetIgnoredChannelsOption) {
       await clearIgnoredChannels(interaction.guildID)
-      interaction.createMessage({
+      return interaction.createMessage({
         embeds: [{
           title: pick(interaction, { ja: 'ログ対象外のチャンネル', en: 'Channels left out of the logs' }),
           description: pick(interaction, { ja: 'すべてのチャンネルをログの対象に戻しました。', en: 'Every channel is logged again.' }),
@@ -90,7 +90,7 @@ module.exports = {
           flags: Eris.Constants.MessageFlags.EPHEMERAL
         }).catch(_ => {})
       }
-      interaction.createMessage({
+      return interaction.createMessage({
         embeds: [{
           title: pick(interaction, { ja: '成功', en: 'Done' }),
           description: isDisabled

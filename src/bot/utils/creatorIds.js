@@ -6,7 +6,7 @@
 // `process.env.CREATOR_IDS.includes(userID)` directly on the raw string - a SUBSTRING test, not a
 // list-membership test. A user whose own ID happened to be a substring of the configured value
 // (for example, contained within one of several comma-joined IDs) would incorrectly pass as a
-// creator, unlocking creator-only commands such as /eval. Centralizing the parsing here removes
+// creator, unlocking creator-only commands such as %reload or %setcmd. Centralizing the parsing here removes
 // that whole bug class.
 //
 // A creator bypasses every permission check a member's own permissions could pass: prefix

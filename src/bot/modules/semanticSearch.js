@@ -85,7 +85,7 @@ const MMR_LAMBDA = 0.7
 // How many of the best candidates are turned into conversations to choose from.
 const POOL = 15
 // What makes up a message's conversation: what it replied to and the replies to it
-// (message_replies), and what was said just before and after it in its channel.
+// (messages.reply_to), and what was said just before and after it in its channel.
 const MAX_REPLIES = 3
 const MAX_CONVERSATION = 6
 

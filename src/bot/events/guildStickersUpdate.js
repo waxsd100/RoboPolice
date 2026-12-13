@@ -1,4 +1,5 @@
 const send = require('../modules/webhooksender')
+const { isRecentSnowflake } = require('../utils/snowflake')
 const AUDIT_ID = {
   added: 90,
   removed: 92,
@@ -83,7 +84,7 @@ module.exports = {
         ? await guild.getAuditLog({ limit: 5, actionType: num }).catch(() => ({ entries: [], users: [] }))
         : { entries: [], users: [] }
       const entries = Array.isArray(logs?.entries) ? logs.entries : []
-      const log = entries.find(e => e?.targetID === sticker.id && Date.now() - ((e.id / 4194304) + 1420070400000) < 3000)
+      const log = entries.find(e => e?.targetID === sticker.id && isRecentSnowflake(e.id, 3000))
       if (log && log.user) { // if the audit log is less than 3 seconds off
         const user = log.user
         guildStickersUpdateEvent.embeds[0].author = {

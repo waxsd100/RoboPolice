@@ -8,7 +8,7 @@
 // How this script avoids that:
 //   1. Runs retention pruning first (if MESSAGE_HISTORY_DAYS is set).
 //   2. Drops the secondary indexes on `messages` (`messages_embedding_hnsw`, `messages_channel_ts`,
-//      `messages_guild`, `messages_ts`, `messages_unembedded`) BEFORE `VACUUM FULL messages`.
+//      `messages_guild_author_ts`, `messages_ts`, `messages_unembedded`) BEFORE `VACUUM FULL messages`.
 //      Dropping indexes needs zero extra disk space and immediately frees 40-60% of the table's
 //      footprint back to the OS.
 //   3. Runs `VACUUM (FULL, ANALYZE)` on every user table (only the heap + primary key is rewritten).
@@ -49,7 +49,7 @@ async function topRelations (client, limit = 10) {
 async function recreateMessageIndexes (client, log) {
   log('[COMPACT]: Recreating compact indexes on messages...')
   await client.query('CREATE INDEX IF NOT EXISTS messages_channel_ts ON messages (channel_id, ts DESC)')
-  await client.query('CREATE INDEX IF NOT EXISTS messages_guild ON messages (guild_id)')
+  await client.query('CREATE INDEX IF NOT EXISTS messages_guild_author_ts ON messages (guild_id, author_id, ts DESC)')
   await client.query('CREATE INDEX IF NOT EXISTS messages_ts ON messages (ts)')
   await client.query('CREATE INDEX IF NOT EXISTS messages_reply_to ON messages (reply_to) WHERE reply_to IS NOT NULL')
   await client.query('CREATE INDEX IF NOT EXISTS messages_unembedded ON messages (guild_id, ts DESC) WHERE embedding_model IS NULL AND embedding_batch IS NULL')
@@ -81,8 +81,7 @@ async function compactDatabase ({ log = console.log } = {}) {
     try {
       await client.query('DROP INDEX IF EXISTS messages_embedding_hnsw')
       await client.query('DROP INDEX IF EXISTS messages_channel_ts')
-      await client.query('DROP INDEX IF EXISTS messages_guild_ts')
-      await client.query('DROP INDEX IF EXISTS messages_guild')
+      await client.query('DROP INDEX IF EXISTS messages_guild_author_ts')
       await client.query('DROP INDEX IF EXISTS messages_ts')
       await client.query('DROP INDEX IF EXISTS messages_reply_to')
       await client.query('DROP INDEX IF EXISTS messages_unembedded')

@@ -1,6 +1,14 @@
 const send = require('../modules/webhooksender')
 const { User } = require('eris')
 const altDetector = require('../modules/altDetector')
+const { isRecentSnowflake } = require('../utils/snowflake')
+
+function formatElapsedJa (timestampMs) {
+  const diffHours = Math.max(0, Math.floor(Math.abs(Date.now() - timestampMs) / 3600000))
+  const days = Math.floor(diffHours / 24)
+  const hours = diffHours % 24
+  return `${days} 日と ${hours} 時間前`
+}
 
 module.exports = {
   name: 'guildMemberRemove',
@@ -19,7 +27,7 @@ module.exports = {
     }
     const rolesField = {
       name: 'ロール',
-      value: roles.length === 0 ? 'なし' : roles.map(r => r.name).join(', ') // No idea why the below line is needed
+      value: roles.length === 0 ? 'なし' : roles.map(r => r.name).join(', ')
     }
     if (!rolesField.value) rolesField.value = 'なし'
     const event = {
@@ -32,7 +40,7 @@ module.exports = {
       : { entries: [], users: [] }
     let log
     if (logs && Array.isArray(logs.entries) && logs.entries.length !== 0) {
-      log = logs.entries.find(e => e?.targetID === member.id && (Date.now() - ((e.id / 4194304) + 1420070400000)) < 3000)
+      log = logs.entries.find(e => e?.targetID === member.id && isRecentSnowflake(e.id, 3000))
     }
     if (log && log.user) {
       const user = log.user
@@ -56,12 +64,12 @@ module.exports = {
       if (member.roles) {
         event.embeds[0].fields.push(rolesField, {
           name: '参加日時',
-          value: `<t:${Math.round(member.joinedAt / 1000)}:F> (${Math.abs(((new Date().getTime() - member.joinedAt) / 1000 / 60 / 60 / 24)).toFixed(0)} 日と ${Math.abs(((new Date().getTime() - member.joinedAt) / 1000 / 60 / 60)).toFixed(0)} 時間前)`
+          value: `<t:${Math.round(member.joinedAt / 1000)}:F> (${formatElapsedJa(member.joinedAt)})`
         })
       }
       event.embeds[0].fields.push({
         name: '作成日時',
-        value: `<t:${Math.round(member.createdAt / 1000)}:F> (${Math.abs(((new Date().getTime() - member.createdAt) / 1000 / 60 / 60 / 24)).toFixed(0)} 日と ${((new Date().getTime() - member.createdAt) / 1000 / 60 / 60).toFixed(0)} 時間前)`
+        value: `<t:${Math.round(member.createdAt / 1000)}:F> (${formatElapsedJa(member.createdAt)})`
       }, {
         name: '理由',
         value: log.reason ? log.reason : '理由なし'

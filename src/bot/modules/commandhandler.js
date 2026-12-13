@@ -52,8 +52,6 @@ async function processCommand (message, commandName, suffix) {
   }
   if (message.channel.guild) {
     global.logger.info(`${message.author.username}#${message.author.discriminator} (${message.author.id}) in ${message.channel.id} sent ${commandName} with the args "${suffix}". The guild is called "${message.channel.guild.name}", owned by ${message.channel.guild.ownerID} and has ${message.channel.guild.memberCount} members.`)
-  } else {
-    global.logger.info(`${message.author.username}#${message.author.discriminator} (${message.author.id}) in DM ${message.channel.id} sent ${commandName} with the args "${suffix}".`)
   }
   await Promise.resolve(command.func(message, suffix)).catch(err => global.logger?.error?.(err))
 }

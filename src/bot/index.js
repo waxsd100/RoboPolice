@@ -57,7 +57,6 @@ async function init () {
   })
 
   global.bot.commands = {}
-  global.bot.ignoredChannels = []
   global.bot.guildSettingsCache = {}
 
   indexCommands() // yes, block the thread while we read commands.

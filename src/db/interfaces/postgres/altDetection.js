@@ -11,7 +11,7 @@ const enabledCache = new Map() // guildID -> { value, expiresAt }
 const recentOffenderCache = new Map() // `${guildID}:${days}` -> { value, expiresAt }
 
 async function ensureGuild (guildID) {
-  await require('./read').getGuild(guildID)
+  await require('./read').ensureGuild(guildID)
 }
 
 function resetCache (guildID = null) {
@@ -182,23 +182,8 @@ async function getCandidateProfiles (guildID, excludeUserID, { limit = 200 } = {
 
 async function getCrossGuildBans (userID, excludeGuildID = '') {
   if (!userID) return []
-  const { rows } = await pool.query(
-    `SELECT m.guild_id, g.name AS guild_name, m.user_id, m.username, m.status_at, m.moderation_reason, m.updated_at
-     FROM member_activity_profiles m
-     LEFT JOIN guilds g ON g.id = m.guild_id
-     WHERE m.user_id = $1 AND m.guild_id <> $2 AND m.status = 'banned'
-     ORDER BY COALESCE(m.status_at, m.updated_at) DESC`,
-    [userID, excludeGuildID || '']
-  )
-  return rows.map(r => ({
-    guildID: r.guild_id,
-    guildName: r.guild_name || null,
-    userID: r.user_id,
-    username: r.username || null,
-    bannedAt: r.status_at ? new Date(r.status_at) : (r.updated_at ? new Date(r.updated_at) : null),
-    reason: r.moderation_reason || null,
-    source: 'db'
-  }))
+  const grouped = await getCrossGuildBansForUsers([userID], excludeGuildID)
+  return grouped.get(userID) || []
 }
 
 async function getCrossGuildBansForUsers (userIDs, excludeGuildID = '') {
@@ -339,28 +324,17 @@ async function syncGuildBannedProfiles (guildID, profiles = [], { unbanned = [],
 
   if (authoritative) {
     const activeBanIds = cleanProfiles.map(p => String(p.userID))
-    const { rowCount } = activeBanIds.length > 0
-      ? await pool.query(
-        `UPDATE member_activity_profiles
-         SET status = 'left',
-             status_at = now(),
-             moderation_reason = COALESCE(moderation_reason, 'BAN解除（自動同期）'),
-             updated_at = now()
-         WHERE guild_id = $1
-           AND status = 'banned'
-           AND NOT (user_id = ANY($2::text[]))`,
-        [guildID, activeBanIds]
-      )
-      : await pool.query(
-        `UPDATE member_activity_profiles
-         SET status = 'left',
-             status_at = now(),
-             moderation_reason = COALESCE(moderation_reason, 'BAN解除（自動同期）'),
-             updated_at = now()
-         WHERE guild_id = $1
-           AND status = 'banned'`,
-        [guildID]
-      )
+    const { rowCount } = await pool.query(
+      `UPDATE member_activity_profiles
+       SET status = 'left',
+           status_at = now(),
+           moderation_reason = COALESCE(moderation_reason, 'BAN解除（自動同期）'),
+           updated_at = now()
+       WHERE guild_id = $1
+         AND status = 'banned'
+         AND (cardinality($2::text[]) = 0 OR NOT (user_id = ANY($2::text[])))`,
+      [guildID, activeBanIds]
+    )
     unbannedCount += rowCount || 0
   }
 
@@ -464,6 +438,26 @@ async function snapshotMessagesBeforeDelete (messageIDs, { deletedBy = 'unknown'
   })).filter(m => m.content)
 }
 
+function rowToMemberMessage (r, { includeGuildID = false } = {}) {
+  const content = fromStoredContent(r.content)
+  if (!content) return null
+  const msg = {
+    id: r.event_type ? `${r.id}:${r.event_type}` : r.id,
+    messageID: r.id,
+    authorID: r.author_id,
+    channelID: r.channel_id,
+    content,
+    ts: r.ts ? new Date(r.ts) : new Date(0),
+    deleted: r.event_type === 'deleted',
+    deletedBy: r.event_type === 'deleted' ? (r.deleted_by || 'unknown') : null,
+    moderatorID: r.moderator_id || null,
+    editedBefore: r.event_type === 'edited',
+    eventTs: r.event_ts ? new Date(r.event_ts) : null
+  }
+  if (includeGuildID) msg.guildID = r.guild_id
+  return msg
+}
+
 async function getMemberMessages (guildID, userID, { limit = 60, includeDeleted = true } = {}) {
   if (!includeDeleted) {
     const { rows } = await pool.query(
@@ -474,18 +468,7 @@ async function getMemberMessages (guildID, userID, { limit = 60, includeDeleted 
        LIMIT $3`,
       [guildID, userID, limit]
     )
-    return rows.map(r => ({
-      id: r.id,
-      authorID: r.author_id,
-      channelID: r.channel_id,
-      content: fromStoredContent(r.content),
-      ts: r.ts ? new Date(r.ts) : new Date(0),
-      deleted: false,
-      deletedBy: null,
-      moderatorID: null,
-      editedBefore: false,
-      eventTs: null
-    })).filter(m => m.content)
+    return rows.map(r => rowToMemberMessage(r)).filter(Boolean)
   }
 
   const { rows } = await pool.query(
@@ -503,19 +486,7 @@ async function getMemberMessages (guildID, userID, { limit = 60, includeDeleted 
      LIMIT $3`,
     [guildID, userID, limit]
   )
-  return rows.map(r => ({
-    id: r.event_type ? `${r.id}:${r.event_type}` : r.id,
-    messageID: r.id,
-    authorID: r.author_id,
-    channelID: r.channel_id,
-    content: fromStoredContent(r.content),
-    ts: r.ts ? new Date(r.ts) : new Date(0),
-    deleted: r.event_type === 'deleted',
-    deletedBy: r.event_type === 'deleted' ? (r.deleted_by || 'unknown') : null,
-    moderatorID: r.moderator_id || null,
-    editedBefore: r.event_type === 'edited',
-    eventTs: r.event_ts ? new Date(r.event_ts) : null
-  })).filter(m => m.content)
+  return rows.map(r => rowToMemberMessage(r)).filter(Boolean)
 }
 
 // Returns recent messages (including deleted & pre-edit snapshots) grouped by author_id.
@@ -560,22 +531,10 @@ async function getRecentAuthorsMessages (guildID, excludeUserID, { authorLimit =
   )
   const grouped = new Map()
   for (const r of rows) {
-    const content = fromStoredContent(r.content)
-    if (!content) continue
+    const msg = rowToMemberMessage(r)
+    if (!msg) continue
     if (!grouped.has(r.author_id)) grouped.set(r.author_id, [])
-    grouped.get(r.author_id).push({
-      id: r.event_type ? `${r.id}:${r.event_type}` : r.id,
-      messageID: r.id,
-      authorID: r.author_id,
-      channelID: r.channel_id,
-      content,
-      ts: r.ts ? new Date(r.ts) : new Date(0),
-      deleted: r.event_type === 'deleted',
-      deletedBy: r.event_type === 'deleted' ? (r.deleted_by || 'unknown') : null,
-      moderatorID: r.moderator_id || null,
-      editedBefore: r.event_type === 'edited',
-      eventTs: r.event_ts ? new Date(r.event_ts) : null
-    })
+    grouped.get(r.author_id).push(msg)
   }
   return grouped
 }
@@ -627,25 +586,12 @@ async function getOtherGuildBannedMessages (excludeGuildID = '', excludeUserID =
   )
   const grouped = new Map()
   for (const r of rows) {
-    const content = fromStoredContent(r.content)
-    if (!content) continue
+    const msg = rowToMemberMessage(r, { includeGuildID: true })
+    if (!msg) continue
     if (!grouped.has(r.author_id)) grouped.set(r.author_id, [])
     const list = grouped.get(r.author_id)
     if (list.length >= perAuthor) continue
-    list.push({
-      id: r.event_type ? `${r.id}:${r.event_type}` : r.id,
-      messageID: r.id,
-      guildID: r.guild_id,
-      authorID: r.author_id,
-      channelID: r.channel_id,
-      content,
-      ts: r.ts ? new Date(r.ts) : new Date(0),
-      deleted: r.event_type === 'deleted',
-      deletedBy: r.event_type === 'deleted' ? (r.deleted_by || 'unknown') : null,
-      moderatorID: r.moderator_id || null,
-      editedBefore: r.event_type === 'edited',
-      eventTs: r.event_ts ? new Date(r.event_ts) : null
-    })
+    list.push(msg)
   }
   return grouped
 }

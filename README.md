@@ -93,24 +93,23 @@ BOT がサーバーに入った瞬間から、すべてのイベントを記録�
 | `/invite` | 用途別（推奨の全機能・招待追跡・最小権限）の招待リンクとボタンを表示する | なし |
 | `/help event:<イベント> guide:<項目>` | 初期設定・ログ・AIメンションのヘルプを表示する（タブ切り替え対応） | なし |
 
-コマンドの説明と選択肢は英語と日本語で登録し、Discord の表示言語が日本語の人には日本語で表示されます。返事も同じく、日本語の人には日本語、それ以外の人には英語で返します（`src/bot/utils/i18n.js`。Discord が言語を送らないときは日本語）。サーバーやユーザーの情報、BOT の応答確認は Discord の画面やテキストコマンド（`%serverinfo`・`%userinfo`・`%ping`）で見られるので、スラッシュコマンドにはありません。
+コマンドの説明と選択肢は英語と日本語で登録し、Discord の表示言語が日本語の人には日本語で表示されます。返事も同じく、日本語の人には日本語、それ以外の人には英語で返します（`src/bot/utils/i18n.js`。Discord が言語を送らないときは日本語）。
 
 スラッシュコマンドの定義は起動時に未登録または差分があるとき自動でグローバル登録されます（`AUTO_SYNC_COMMANDS=false` で無効化可能）。手動で即時反映したい場合は下の `%setcmd guild` / `%setcmd global` も使えます。
 
-### テキストコマンド（`%` は `GLOBAL_BOT_PREFIX`）
+### テキストコマンド（開発者専用、`%` は `GLOBAL_BOT_PREFIX`）
+
+一般向け・サーバー管理向けコマンドはすべてスラッシュコマンドに統一されており、テキストコマンドは `CREATOR_IDS` に登録された BOT 開発者向けの運用コマンドのみ残しています。
 
 | コマンド | 内容 | 使える人 |
 |---|---|---|
 | `%setcmd guild` / `%setcmd global` | スラッシュコマンドを Discord に登録する（`guild` はこのサーバーだけですぐ反映、`global` は全サーバー） | `CREATOR_IDS` の人 |
-| `%setchannel` | ログの出力先チャンネルとイベントを設定する | Webhook の管理・チャンネルの管理・監査ログの表示 |
-| `%stoplogging` / `%ignorechannel` / `%logbots` | スラッシュコマンドと同じ | 管理者・チャンネルの管理 |
-| `%reset` | サーバーのログ設定をすべて消す（`yes` と返信して確定） | 管理者 |
-| `%help` / `%info` / `%invite` / `%ping` / `%serverinfo` / `%userinfo` / `%clearmydata` | ヘルプ・BOT の情報・招待リンクなど | だれでも |
 | `%tokenlimit` / `%tokenlimit 5h 300000` / `week 1500000` / `flex 70` / `5h default` / `unlimited on`・`off` | このサーバーのメンションのトークン上限（1人あたり、5時間・1週間）と、低速モード（Flex）に切り替える割合を表示・変更する（0 は上限なし・切り替えなし、`default` で既定に戻す）。`unlimited on` でこのサーバーの制限（上限・低速モード・1日の回数）をすべて外す。使った量はサーバーをまたいで数え、メンションしたサーバーの上限と比べる | `CREATOR_IDS` の人 |
 | `%replymodel` / `%replymodel [task] model <モデル>` / `[task] thinking <深さ>` / `[task] tier <standard\|flex>` / `[task] default` | AIタスク（`reply`: メンション返信、`light`: 絵文字説明・定期Web検索・ゲームURL、`extract`: 知識・文脈のJSON抽出、`summary`: 動画要約）ごとに、使うモデル・思考の深さ（`minimal`・`low`・`medium`・`high`）・推論ティア（`standard`・`flex`）を表示・変更する（`task`省略時は`reply`、`default`で環境変数の既定値に戻す）。選べるモデル一覧は`src/bot/utils/replyOptions.js`とPostgreSQLのenum型`reply_model`で管理されている | `CREATOR_IDS` の人 |
 | `%embeddings` / `%embeddings [messages\|emojis] <on\|off\|default>` | このサーバーでのメッセージのベクトル化（`messages`）とカスタム絵文字の説明・ベクトル化（`emojis`）のオン・オフを切り替える（対象省略時は両方まとめて変更。既定ではオーナーサーバーのみオン、それ以外のサーバーはオフ） | `CREATOR_IDS` の人 |
 | `%debugfooter on` / `off` | このサーバーのメンション返信の下に、答えたモデル・使ったトークン・フォールバックを小さい灰色の字で出す（`-# model: gemini-3.8-flash → gemini-4-hydrogen (flex) · tokens: in … (cached …) · out … · thinking … · N Gemini calls · fallback: …`）。初期はオフ。引数なしで今の設定を表示 | `CREATOR_IDS` の人 |
-| `%eval` / `%reload` / `%reindexcommands` | 開発用 | `CREATOR_IDS` の人 |
+| `%safety [filter\|r18] <on\|off\|default>` | このサーバーでの Gemini セーフティフィルタ（`filter`）および R18・無検閲モデル引き継ぎ（`r18`）のオン・オフを確認・切り替える | `CREATOR_IDS` の人 |
+| `%reload <ファイル名>` | 開発用（コマンド・イベントのホットリロード） | `CREATOR_IDS` の人 |
 
 ## メンションからのチャット応答・イベント作成・フォーラム投稿
 
@@ -138,7 +137,7 @@ BOT がサーバーに入った瞬間から、すべてのイベントを記録�
 ### 知識ソース（Wiki・X・Discord・Web・Steam）
 
 - **コミュニティWiki（`WIKI_URLS`、`src/bot/modules/wikiKnowledge.js`）**:
-  シャード0を担当するワーカーが週1回（1秒に1ページ、`robots.txt`で許可された`/d/`ページのみ）Wikiの全ページを読み込み、見出しごとに分割してベクトル化の上`knowledge_pages`と`knowledge_sections`（ソース`wiki`、代表画像URLは`image_url`カラム）に保存します。さらに抽出モデル（`GEMINI_EXTRACT_MODEL`）が各セクションからキャラクター・名言・用語（定番ネタやスラング）を構造化JSONとして`knowledge_facts`（別名は`knowledge_fact_aliases`）に抽出します。モデルは`search_wiki`ツールでこれらを検索し、配信者らしい語録や知識を引用します（ファンによる記述であるため、配信者本人の公式発言としては断定しません）。
+  シャード0を担当するワーカーが週1回（1秒に1ページ、`robots.txt`で許可された`/d/`ページのみ）Wikiの全ページを読み込み、見出しごとに分割してベクトル化の上`knowledge_pages`と`knowledge_sections`（ソース`wiki`、代表画像URLは`image_url`カラム）に保存します。さらに抽出モデル（`GEMINI_EXTRACT_MODEL`）が各セクションからキャラクター・名言・用語（定番ネタやスラング）を構造化JSONとして`knowledge_facts`（別名は`aliases`カラム）に抽出します。モデルは`search_wiki`ツールでこれらを検索し、配信者らしい語録や知識を引用します（ファンによる記述であるため、配信者本人の公式発言としては断定しません）。
 - **配信者のXポスト（`TWITTER_ACCOUNTS`、`src/bot/modules/twitterKnowledge.js`）**:
   FxTwitterの公開API（`api.fxtwitter.com`）経由で対象アカウントのポストを取得し（初回は最大`TWITTER_MAX_PAGES`ページ、以降は`TWITTER_REFRESH_HOURS`時間ごとに新着分のみ。他人のリポストは除外）、`x_posts`および月ごとの知識ページ（ソース`x`）に保存します。`search_wiki`でWikiと一緒に検索でき、言及する際はポストのURLを添えます。
 - **特定ユーザーのDiscord発言（`DISCORD_KNOWLEDGE_USERS`、`src/bot/modules/discordKnowledge.js`）**:
@@ -146,7 +145,7 @@ BOT がサーバーに入った瞬間から、すべてのイベントを記録�
 - **Web検索・固定URLの知識（`KNOWLEDGE_TOPICS` / `KNOWLEDGE_URLS`、`src/bot/modules/webKnowledge.js`）**:
   Wikiやポストだけでは情報が少ないトピック（例: `ぽみそしる`、`トマスコ`）を`WEB_REFRESH_HOURS`（既定168時間）ごとにGeminiのGoogle検索で調べて要約し、また`KNOWLEDGE_URLS`（`note.com`や`nobaman.com`のインタビュー記事など）の公開ページも読み込んで、ソース`web`として`search_wiki`の対象にします。
 - **Steamプロフィール・プレイ履歴・レビュー・ウィッシュリスト（`STEAM_ACCOUNTS`、`src/bot/modules/steamSync.js`）**:
-  `STEAM_SYNC_MINUTES`（既定360分）ごとに、対象アカウント（既定`nobaman`）の公開Steamプロフィール、所持・プレイ済みゲーム、レビュー、ウィッシュリストを同期し、`steam_profiles`、`steam_apps`、`steam_games`に保存します（Steam Community XML/HTML、Steam Replay API、Wishlist/Store APIを組み合わせるため`STEAM_API_KEY`がなくても動作し、キーがあれば`GetOwnedGames`も併用します）。毎回のリクエストには1行のアカウント概要のみを渡し、ゲームのおすすめやプレイ時間・レビューを聞かれたときに`search_steam`ツールで詳細を検索します。また、Steamレビューは`knowledge_pages`（ソース`web`）にも書き出され、`search_wiki`からも検索されます。
+  `STEAM_SYNC_MINUTES`（既定360分）ごとに、対象アカウント（既定`nobaman`）の公開Steamプロフィール、所持・プレイ済みゲーム、レビュー、ウィッシュリストを同期し、`steam_profiles`、`steam_games`に保存します（Steam Community XML/HTML、Steam Replay API、Wishlist/Store APIを組み合わせるため`STEAM_API_KEY`がなくても動作し、キーがあれば`GetOwnedGames`も併用します）。毎回のリクエストには1行のアカウント概要のみを渡し、ゲームのおすすめやプレイ時間・レビューを聞かれたときに`search_steam`ツールで詳細を検索します。また、Steamレビューは`knowledge_pages`（ソース`web`）にも書き出され、`search_wiki`からも検索されます。
 
 ### カスタム絵文字の説明とベクトル化
 
@@ -268,7 +267,7 @@ BAN・キック・違反者ロール付与の回避を目的とした再参加�
 
 - PostgreSQL 11以上（ベクトル検索を使う場合は`pgvector` 0.7以上、推奨0.8以上）
 - Redis
-- Node.js 18以上
+- Node.js 20.12以上（推奨22以上）
 
 ## セットアップ手順
 
@@ -276,15 +275,14 @@ BAN・キック・違反者ロール付与の回避を目的とした再参加�
 2. リポジトリをクローンしてディレクトリに移動します。
 3. `cp .env.example .env`を実行し、必要な環境変数を設定します（optionalと記載されているもの以外は必須です）。
 4. `npm install`を実行します。
-5. `node src/miscellaneous/generateDB.js`を実行してデータベースと初期テーブルを作成します。
-6. `node index.js`でBOTを起動します（未適用のマイグレーションおよびスラッシュコマンドのグローバル登録は起動時に自動実行されます）。
-7. 特定のサーバーへ即座に開発用コマンドも含めて反映したい場合は、Discord上で`%setcmd guild`（または手動で`%setcmd global`）を実行します（`%`は設定した`GLOBAL_BOT_PREFIX`に置き換えてください）。導入後はDiscord上で`/setup status`を実行すると設定状況と権限の診断を確認できます。
+5. `node index.js`でBOTを起動します（初回テーブル作成を含む未適用のマイグレーションおよびスラッシュコマンドのグローバル登録は起動時に自動実行されます。事前に手動で適用したい場合は`npm run migrate`を実行してください）。
+6. 特定のサーバーへ即座に開発用コマンドも含めて反映したい場合は、Discord上で`%setcmd guild`（または手動で`%setcmd global`）を実行します（`%`は設定した`GLOBAL_BOT_PREFIX`に置き換えてください）。導入後はDiscord上で`/setup status`を実行すると設定状況と権限の診断を確認できます。
 
 ## データベースマイグレーション
 
 スキーマ変更は`src/db/migrations`内の連番ファイルで管理され、適用済みのものは`schema_migrations`テーブルに記録されます。BOT起動時にワーカーがDiscordへ接続する前に未適用のマイグレーションが自動実行されるため、通常は手動操作は不要です（手動で実行する場合は`npm run migrate`）。
 
-サーバーごとに保存されるすべてのデータは`guilds`テーブルを外部キー参照しているため、BOTがサーバーから退出すると自動的にカスケード削除されます（`%reset`は設定のみを初期化します）。また、容量削減用のメンテナンススクリプトとして`npm run db:compact`も用意されています。
+サーバーごとに保存されるすべてのデータは`guilds`テーブルを外部キー参照しているため、BOTがサーバーから退出すると自動的にカスケード削除されます。また、容量削減用のメンテナンススクリプトとして`npm run db:compact`も用意されています。
 
 新しくスキーマを変更する場合は、既存のマイグレーションファイルは編集せず、新しい連番ファイル（`NNN_name.sql`または`async client => {}`をエクスポートする`NNN_name.js`）を追加してください。`npm run test:db`でテスト用データベースに対するマイグレーションとストアのテストを実行できます。
 

@@ -4,9 +4,7 @@ const pool = require('../../clients/postgres')
 // Follows exactly these channels ([{ id, login, displayName, description }]): others are dropped
 // with their archives.
 async function setChannels (channels) {
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
+  await pool.inTransaction(async client => {
     await client.query('DELETE FROM twitch_channels WHERE NOT (user_id = ANY($1::text[]))', [channels.map(c => c.id)])
     for (const c of channels) {
       // A login can move to another account: the old row gives it up first.
@@ -16,13 +14,7 @@ async function setChannels (channels) {
          ON CONFLICT (user_id) DO UPDATE SET login = $2, display_name = $3, description = $4`,
         [c.id, c.login, c.displayName || null, c.description || null])
     }
-    await client.query('COMMIT')
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  })
 }
 
 async function listChannels () {
@@ -33,9 +25,7 @@ async function listChannels () {
 // publishedAt, duration, viewCount }]). With `complete` (every archive was read), the ones Twitch no
 // longer lists are dropped. Resolves to how many were new.
 async function saveArchives (userID, videos, { complete = false } = {}) {
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
+  return pool.inTransaction(async client => {
     const known = new Set((await client.query('SELECT video_id FROM twitch_videos WHERE user_id = $1', [userID])).rows.map(r => r.video_id))
     for (const v of videos) {
       await client.query(
@@ -46,14 +36,8 @@ async function saveArchives (userID, videos, { complete = false } = {}) {
     }
     if (complete) await client.query('DELETE FROM twitch_videos WHERE user_id = $1 AND NOT (video_id = ANY($2::text[]))', [userID, videos.map(v => v.id)])
     await client.query('UPDATE twitch_channels SET synced_at = now() WHERE user_id = $1', [userID])
-    await client.query('COMMIT')
     return videos.filter(v => !known.has(v.id)).length
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  })
 }
 
 // The stored archives, newest first, with their channel's name.

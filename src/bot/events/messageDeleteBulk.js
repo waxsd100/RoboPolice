@@ -2,7 +2,6 @@ const send = require('../modules/webhooksender')
 const { EMBED_COLORS } = require('../utils/constants')
 const discordKnowledge = require('../modules/discordKnowledge')
 const altDetector = require('../modules/altDetector')
-const messageBatcher = require('../../db/messageBatcher')
 const deleteDB = require('../../db/interfaces/postgres/delete')
 const cacheGuild = require('../utils/cacheGuild')
 
@@ -20,10 +19,6 @@ module.exports = {
       global.logger?.warn?.(`[ALT]: onMessageDeleteBulk failed: ${e.message}`)
     })
 
-    const evict = messageBatcher.evictMessage || messageBatcher.removeMessage
-    if (typeof evict === 'function') {
-      for (const id of ids) evict(id)
-    }
     if (ids.length > 0) {
       try {
         if (typeof deleteDB.deleteMessages === 'function') {
@@ -48,8 +43,9 @@ module.exports = {
         guildSettings = global.bot.guildSettingsCache?.[guildID]
       } catch (_) {}
     }
+    if (!guildSettings || guildSettings.eventIsDisabled?.('messageDeleteBulk')) return
     const channelID = messages[0]?.channel?.id || messages[0]?.channelID || messages[0]?.channelId
-    if (channelID && guildSettings?.isChannelIgnored?.(channelID)) return
+    if (channelID && guildSettings.isChannelIgnored?.(channelID)) return
 
     await send({
       guildID,

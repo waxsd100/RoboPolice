@@ -1,4 +1,5 @@
 const send = require('../modules/webhooksender')
+const { isRecentSnowflake } = require('../utils/snowflake')
 const CHANNEL_TYPE_MAP = {
   0: 'テキストチャンネル',
   2: 'ボイスチャンネル',
@@ -18,8 +19,7 @@ module.exports = {
       eventName: 'channelCreate',
       embeds: [{
         author: {
-          name: '不明なユーザー',
-          icon_url: 'https://logger.bot/staticfiles/red-x.png'
+          name: '不明なユーザー'
         },
         description: `${CHANNEL_TYPE_MAP[newChannel.type] ? CHANNEL_TYPE_MAP[newChannel.type] : 'Unsupported channel type'} created <#${newChannel.id}>`,
         fields: [{
@@ -50,7 +50,7 @@ module.exports = {
       ? await newChannel.guild.getAuditLog({ actionType: 10, limit: 10 }).catch(() => ({ entries: [], users: [] }))
       : { entries: [], users: [] }
     const entries = Array.isArray(logs?.entries) ? logs.entries : []
-    const log = entries.find(e => e.targetID === newChannel.id && (new Date().getTime() - new Date((e.id / 4194304) + 1420070400000).getTime() < 3000))
+    const log = entries.find(e => e.targetID === newChannel.id && isRecentSnowflake(e.id, 3000))
     if (log) {
       const user = log.user
       if (user?.bot && !global.bot.guildSettingsCache[newChannel.guild.id]?.isLogBots?.()) return

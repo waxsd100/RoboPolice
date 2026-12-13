@@ -15,9 +15,7 @@ function createStore (source) {
   // Stores a page as read now: [{ heading, text, images }] in order. Parts that did not change keep
   // their embedding.
   async function savePage (url, title, sections) {
-    const client = await pool.getPostgresClient()
-    try {
-      await client.query('BEGIN')
+    await pool.inTransaction(async client => {
       await client.query(
         `INSERT INTO knowledge_pages (source, url, title, fetched_at) VALUES ($1, $2, $3, now())
          ON CONFLICT (source, url) DO UPDATE SET title = $3, fetched_at = now()`,
@@ -33,13 +31,7 @@ function createStore (source) {
           [source, url, position, s.heading, s.text, hash, imageUrl])
       }
       await client.query('DELETE FROM knowledge_sections WHERE source = $1 AND url = $2 AND position >= $3', [source, url, sections.length])
-      await client.query('COMMIT')
-    } catch (e) {
-      await client.query('ROLLBACK').catch(() => {})
-      throw e
-    } finally {
-      client.release()
-    }
+    })
   }
 
   // Deletes the pages of the wiki at `root` that a full read no longer found.
@@ -129,9 +121,7 @@ function createStore (source) {
   // that did not change keep their embedding. When `blocked` is true, also marks the section's own
   // embedding as NULL for `model` so search_wiki never injects text Gemini already refused.
   async function saveFacts (url, position, textHash, facts, { blocked = false, model = null } = {}) {
-    const client = await pool.getPostgresClient()
-    try {
-      await client.query('BEGIN')
+    await pool.inTransaction(async client => {
       const prev = (await client.query(
         `SELECT kind, name, aliases, content, embedding::text AS embedding, embedding_model
          FROM knowledge_facts WHERE source = $1 AND url = $2 AND position = $3`,
@@ -154,13 +144,7 @@ function createStore (source) {
       } else {
         await client.query('UPDATE knowledge_sections SET facts_hash = $4 WHERE source = $1 AND url = $2 AND position = $3', [source, url, position, textHash])
       }
-      await client.query('COMMIT')
-    } catch (e) {
-      await client.query('ROLLBACK').catch(() => {})
-      throw e
-    } finally {
-      client.release()
-    }
+    })
   }
 
   // Knowledge with no embedding by `model`: [{ id, kind, name, aliases, content }].

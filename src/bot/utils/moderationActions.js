@@ -6,16 +6,13 @@
 // Every action returns a `{ status, ... }` object instead of throwing so callers can report the
 // exact outcome (missing_permission, role_hierarchy, member_left, ...) in moderator alerts.
 const altDB = require('../../db/interfaces/postgres/altDetection')
+const { DISCORD_EPOCH, snowflakeToMs, snowflakeToDate } = require('./snowflake')
+const { clamp } = require('./textClean')
+const { safePermissionsOf } = require('./permissions')
 
-const DISCORD_EPOCH = 1420070400000
 const MAX_TIMEOUT_SEC = 2419200 // Discord's 28-day communication timeout ceiling
 const MIN_TIMEOUT_SEC = 60
 const MAX_AUDIT_REASON = 500
-
-function clamp (str, max) {
-  const s = String(str ?? '')
-  return s.length <= max ? s : `${s.slice(0, max - 1)}…`
-}
 
 // Map insert that evicts the oldest entry once `max` keys are held (insertion-ordered LRU-ish).
 function setBounded (map, key, value, max) {
@@ -47,20 +44,6 @@ function createCooldowns (max = 5000) {
       return map.size
     }
   }
-}
-
-function snowflakeToMs (id) {
-  if (!id || !/^\d{15,22}$/.test(String(id))) return null
-  try {
-    return Number((BigInt(String(id)) >> 22n) + BigInt(DISCORD_EPOCH))
-  } catch (_) {
-    return null
-  }
-}
-
-function snowflakeToDate (id) {
-  const ms = snowflakeToMs(id)
-  return ms === null ? null : new Date(ms)
 }
 
 function formatDurationJa (sec) {
@@ -255,6 +238,7 @@ module.exports = {
   DISCORD_EPOCH,
   MAX_TIMEOUT_SEC,
   clamp,
+  safePermissionsOf,
   setBounded,
   createCooldowns,
   snowflakeToMs,

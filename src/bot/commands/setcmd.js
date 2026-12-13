@@ -1,11 +1,8 @@
-const path = require('path')
-
 module.exports = {
   func: async (message, suffix) => {
-    if (require.cache[path.resolve('src', 'bot', 'utils', 'slashcommandconstants.js')]) {
-      delete require.cache[path.resolve('src', 'bot', 'utils', 'slashcommandconstants.js')]
-    }
-    const { developerCommands, commands } = require('../utils/slashcommandconstants')
+    const constantsPath = require.resolve('../utils/slashcommandconstants')
+    if (require.cache[constantsPath]) delete require.cache[constantsPath]
+    const { developerCommands, commands } = require(constantsPath)
     const scope = String(suffix || '').trim().toLowerCase()
     try {
       if (scope === 'guild') {

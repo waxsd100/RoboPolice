@@ -5,11 +5,10 @@ const cacheGuild = require('../utils/cacheGuild')
 
 const SIBLING_EVENTS = {
   guildMemberUpdate: ['guildMemberBoostUpdate', 'guildMemberNickUpdate', 'guildMemberVerify'],
-  guildMemberRemove: ['guildMemberKick'],
-  voiceStateUpdate: ['voiceChannelSwitch']
+  guildMemberRemove: ['guildMemberKick']
 }
 
-function getValidLogChannel (guildSettings, eventName, requiredPerms) {
+function getValidLogChannel (guildSettings, eventName) {
   const isDisabled = typeof guildSettings.eventIsDisabled === 'function'
     ? guildSettings.eventIsDisabled(eventName)
     : !guildSettings.event_logs?.[eventName]
@@ -32,12 +31,6 @@ function getValidLogChannel (guildSettings, eventName, requiredPerms) {
   if (!botPerms) return null
   if (!botPerms.viewChannel || (!botPerms.manageWebhooks && !botPerms.sendMessages)) return null
 
-  // so far, this perm check is only needed for guild member add (fetch invites)
-  if (requiredPerms && requiredPerms.length !== 0) {
-    for (let i = 0; i < requiredPerms.length; i++) {
-      if (!botPerms[requiredPerms[i]]) return null
-    }
-  }
   return logChannel
 }
 
@@ -59,7 +52,7 @@ module.exports = async (event, type) => {
         if (!guildSettings) return
 
         const candidates = [event.name, ...(SIBLING_EVENTS[event.name] || [])]
-        const validChannel = candidates.some(evName => getValidLogChannel(guildSettings, evName, event.requiredPerms))
+        const validChannel = candidates.some(evName => getValidLogChannel(guildSettings, evName))
         if (!validChannel) return
 
         await event.handle.apply(this, args)
@@ -104,11 +97,6 @@ function getGuildIdByEvent (type, args) {
     case 'inviteDelete':
     case 'inviteCreate': {
       return true // yes this coulda been left to default, but this explicitly states the purpose. This needs to run whether it's configured or not
-    }
-    case 'messageDeleteBulk': {
-      const first = args[0]?.[0]
-      if (!first) return
-      return first.channel?.guild?.id || first.guildID || first.guildId
     }
     default: {
       return true

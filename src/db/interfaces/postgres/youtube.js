@@ -29,7 +29,7 @@ const BOT_CHANNELS = `SELECT c.channel_id, c.channel_ref, c.title, c.description
 
 // What a server stores refers to its guilds row, made here if it has none yet.
 async function ensureGuild (guildID) {
-  await require('./read').getGuild(guildID)
+  await require('./read').ensureGuild(guildID)
 }
 
 // Deletes orphan external placeholder rows that have neither a summary nor an active summary batch.
@@ -48,9 +48,7 @@ async function listChannels () {
 // already followed keep everything accumulated; those dropped go with their videos, embeddings and
 // stream events.
 async function setBotChannels (channels) {
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
+  await pool.inTransaction(async client => {
     for (const [position, { ref, id }] of channels.entries()) {
       await client.query(
         `INSERT INTO youtube_channels (channel_id, channel_ref, position) VALUES ($1, $2, $3)
@@ -59,13 +57,7 @@ async function setBotChannels (channels) {
     }
     await client.query('DELETE FROM youtube_channels WHERE NOT (channel_id = ANY($1))', [channels.map(c => c.id)])
     await collectGarbage(client)
-    await client.query('COMMIT')
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  })
 }
 
 // IDs of the stored videos of the channel, or of every channel the bot follows.
@@ -126,9 +118,7 @@ async function insertVideos (db, channelID, videos) {
 // upcoming streams go live), in one transaction so a failed sync leaves the store as it was. Nothing
 // is stored for a channel the bot stopped following meanwhile.
 async function saveSync ({ channel, videos, backfillToken = null }) {
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
+  await pool.inTransaction(async client => {
     const updated = await client.query(
       `UPDATE youtube_channels
        SET title = $2, description = $3, handle = $4, url = $5, backfill_token = $6,
@@ -138,13 +128,7 @@ async function saveSync ({ channel, videos, backfillToken = null }) {
        WHERE channel_id = $1`,
       [channel.id, channel.title, channel.description, channel.handle, channel.url, backfillToken, channel.subscriberCount ?? null, channel.viewCount ?? null])
     if (updated.rowCount) await insertVideos(client, channel.id, videos)
-    await client.query('COMMIT')
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  })
 }
 
 // Whether the server turned stream and upload events on.

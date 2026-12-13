@@ -1,5 +1,6 @@
 const escape = require('markdown-escape')
 const send = require('../modules/webhooksender')
+const { isRecentSnowflake } = require('../utils/snowflake')
 
 const checkExempt = [
   'afk_channel_id',
@@ -32,7 +33,7 @@ module.exports = {
     if (!canViewAuditLog) return
     const fields = []
     const log = await newGuild.getAuditLog({ actionType: 1, limit: 1 }).catch(() => ({ entries: [], users: [] }))
-    if (!log || !Array.isArray(log.entries) || log.entries.length === 0 || new Date().getTime() - new Date((log.entries[0].id / 4194304) + 1420070400000).getTime() > 3000) return // this could be null coalesced but why not make it backwards compatible
+    if (!log || !Array.isArray(log.entries) || log.entries.length === 0 || !isRecentSnowflake(log.entries[0].id, 3000)) return
     const entry = log.entries[0]
     const user = entry.user
     if (!user) return
@@ -64,7 +65,6 @@ module.exports = {
         color: 3553599
       }]
     })
-    // TODO: handle new guild updates, son! (update: will jump on this next, see project board on github)
     function handle (name, logEntry) {
       const b = logEntry.before || {}
       const a = logEntry.after || {}
@@ -121,16 +121,9 @@ module.exports = {
             name: '名前',
             value: `► 変更後: **${after}**\n► 変更前: **${before}**`
           }
-        case 'region':
-          before = b.region || '自動'
-          after = a.region || '自動'
-          return {
-            name: 'リージョン',
-            value: `► 変更後: **${after}**\n► 変更前: **${before}**`
-          }
         case 'icon':
           before = '取得不可'
-          after = newGuild.icon ? `[This](\`https://cdn.discordapp.com/icons/${newGuild.id}/${newGuild.icon}.jpg\`)` : 'なし'
+          after = newGuild.icon ? `[アイコンを表示](https://cdn.discordapp.com/icons/${newGuild.id}/${newGuild.icon}.jpg)` : 'なし'
           return {
             name: 'アイコン',
             value: `► 変更後: **${after}**\n► 変更前: **${before}**`

@@ -2,11 +2,9 @@
 const pool = require('../../clients/postgres')
 
 async function saveBatch ({ name, guildID, channelID, requesterID, videoIDs, model }) {
-  await require('./read').getGuild(guildID) // makes the guild's row if there is none yet
+  await require('./read').ensureGuild(guildID) // makes the guild's row if there is none yet
   const uniqueIDs = [...new Set(videoIDs)]
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
+  await pool.inTransaction(async client => {
     await client.query(
       `INSERT INTO gemini_batches (name, kind, model, guild_id, channel_id, requester_id)
        VALUES ($1, 'youtube_summary', $2, $3, $4, $5)`,
@@ -22,13 +20,7 @@ async function saveBatch ({ name, guildID, channelID, requesterID, videoIDs, mod
          WHERE youtube_videos.summary_batch IS NULL`,
         [name, uniqueIDs])
     }
-    await client.query('COMMIT')
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  })
 }
 
 // [{ name, guild_id, channel_id, requester_id, video_ids, model, created_at }], oldest first.
@@ -45,9 +37,7 @@ async function runningBatches (guildID = null) {
 }
 
 async function deleteBatch (name) {
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
+  await pool.inTransaction(async client => {
     await client.query(
       'DELETE FROM youtube_videos WHERE summary_batch = $1 AND channel_id IS NULL AND summary IS NULL',
       [name])
@@ -55,13 +45,7 @@ async function deleteBatch (name) {
       'UPDATE youtube_videos SET summary_batch = NULL, summary_batch_position = NULL WHERE summary_batch = $1',
       [name])
     await client.query("DELETE FROM gemini_batches WHERE name = $1 AND kind = 'youtube_summary'", [name])
-    await client.query('COMMIT')
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  })
 }
 
 // Notes where a batch stands (migrations/033_batch_status.sql): Gemini's state, or the error of a

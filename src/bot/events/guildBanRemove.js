@@ -1,6 +1,7 @@
 const send = require('../modules/webhooksender')
 const altDetector = require('../modules/altDetector')
 const crossServerBan = require('../modules/crossServerBan')
+const { isRecentSnowflake } = require('../utils/snowflake')
 
 module.exports = {
   name: 'guildBanRemove',
@@ -38,7 +39,7 @@ module.exports = {
       ? await guild.getAuditLog({ limit: 5, actionType: 23 }).catch(() => ({ entries: [], users: [] }))
       : { entries: [], users: [] }
     const entries = Array.isArray(logs?.entries) ? logs.entries : []
-    const log = entries.find(e => e.targetID === user.id && Date.now() - ((e.id / 4194304) + 1420070400000) < 3000)
+    const log = entries.find(e => e.targetID === user.id && isRecentSnowflake(e.id, 3000))
     if (log && log.user && log.user.username) { // if the audit log is less than 3 seconds off
       const perp = log.user
       if (log.reason) guildBanRemoveEvent.embeds[0].fields[1].value = log.reason

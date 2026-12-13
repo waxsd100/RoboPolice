@@ -118,7 +118,7 @@ function getMeta () {
     allEvents: [...ALL_EVENTS],
     eventHelp: { ...EVENT_HELP },
     presetEventMap: { ...PRESET_EVENT_MAP },
-    botName: process.env.BOT_CREATOR_NAME || 'RoboPolice'
+    botName: 'RoboPolice'
   }
 }
 
@@ -126,12 +126,10 @@ async function listGuilds () {
   const { rows } = await pool.query(`
     SELECT
       v.*,
-      g.icon_url,
       (SELECT count(*)::int FROM alt_alerts a WHERE a.guild_id = v.id AND a.review_status = 'open') AS open_alert_count,
       (SELECT count(*)::int FROM member_activity_profiles m WHERE m.guild_id = v.id AND m.status = 'banned') AS banned_count,
       (SELECT count(*)::int FROM mention_logs ml WHERE ml.guild_id = v.id AND ml.created_at >= now() - INTERVAL '7 days') AS mentions_7d
     FROM v_guilds v
-    JOIN guilds g ON g.id = v.id
     ORDER BY COALESCE(v.member_count, 0) DESC, v.name ASC NULLS LAST, v.id ASC
   `)
   return rows
@@ -635,7 +633,7 @@ async function getProfileDetail (guildID, userID) {
   }
 }
 
-async function searchMessages ({ guildID = null, authorID = null, channelID = null, q = '', source = 'all', limit = 50, offset = 0 } = {}) {
+async function searchMessages ({ guildID = null, authorID = null, channelID = null, q = '', source = 'messages', limit = 50, offset = 0 } = {}) {
   const lim = clampLimit(limit, 50, 200)
   const off = clampOffset(offset)
   const search = cleanQueryText(q)
@@ -997,7 +995,7 @@ async function listGuildEmojis ({ guildID = null, q = '', limit = 100, offset = 
 async function getGuildSettingsDetail (guildID) {
   if (!guildID) return null
   const [guildRes, channelsRes, eventLogsRes, replyCfg, tagRules, tokenBombCfg, shieldCfg] = await Promise.all([
-    pool.query('SELECT v.*, g.icon_url FROM v_guilds v JOIN guilds g ON g.id = v.id WHERE v.id = $1', [guildID]),
+    pool.query('SELECT * FROM v_guilds WHERE id = $1', [guildID]),
     pool.query(
       `SELECT id, name, ignored, msg_done, msg_read_count, msg_backfill_at
        FROM discord_channels
@@ -1260,7 +1258,7 @@ async function createGuildTagRule (guildID, payload = {}) {
   }
   const validated = serverTagRules.validateRuleInput({
     ...payload,
-    updatedBy: payload?.updatedBy || payload?.createdBy || 'web-console'
+    updatedBy: payload?.updatedBy || 'web-console'
   })
   if (validated.error) {
     return { error: validated.error, status: 400 }

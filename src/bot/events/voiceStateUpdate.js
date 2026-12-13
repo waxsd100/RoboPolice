@@ -1,5 +1,5 @@
 const send = require('../modules/webhooksender')
-const cacheGuild = require('../utils/cacheGuild')
+const { isRecentSnowflake } = require('../utils/snowflake')
 
 module.exports = {
   name: 'voiceStateUpdate',
@@ -12,9 +12,6 @@ module.exports = {
     if (!channel) return
     if ((state.selfDeaf !== oldState.selfDeaf) || (state.selfMute !== oldState.selfMute)) return
     if (state.mute === oldState.mute && state.deaf === oldState.deaf) return
-    if (!global.bot.guildSettingsCache[member.guild.id]) {
-      await cacheGuild(member.guild.id)
-    }
     if (global.bot.guildSettingsCache[member.guild.id]?.isChannelIgnored?.(state.channelID)) return
     const voiceStateUpdateEvent = {
       guildID: member.guild.id,
@@ -35,12 +32,11 @@ module.exports = {
         color: 3553599
       }]
     }
-    // if (member.guild.voiceStates.size < 20) {
     const canViewAuditLog = member.guild.members?.get?.(global.bot.user.id)?.permissions?.has?.('viewAuditLog') !== false
     if (!canViewAuditLog) return
     const logs = await member.guild.getAuditLog({ limit: 5, actionType: 24 }).catch(() => ({ entries: [], users: [] }))
     if (!logs || !Array.isArray(logs.entries)) return
-    const log = logs.entries.find(e => e?.targetID === member.id && (Date.now() - ((e.id / 4194304) + 1420070400000) < 3000))
+    const log = logs.entries.find(e => e?.targetID === member.id && isRecentSnowflake(e.id, 3000))
     if (!log) return
     const user = log.user
     const beforeObj = log.before || {}
@@ -48,7 +44,7 @@ module.exports = {
     if (!actionName) return
     voiceStateUpdateEvent.embeds[0].fields.unshift({
       name: '操作',
-      value: `${{ mute: 'サーバーミュート', deaf: 'サーバースピーカーミュート' }[actionName] || actionName}${beforeObj[actionName] ? ' を解除' : ' を設定'}` || '不明'
+      value: `${{ mute: 'サーバーミュート', deaf: 'サーバースピーカーミュート' }[actionName] || actionName}${beforeObj[actionName] ? ' を解除' : ' を設定'}`
     })
     if (user && user.id && user.username) {
       voiceStateUpdateEvent.embeds[0].fields[voiceStateUpdateEvent.embeds[0].fields.length - 1].value += `実行者 = ${user.id}\`\`\``

@@ -15,17 +15,10 @@ const { hasStaffAccess } = require('../utils/staffAccess')
 const { isOwnerGuild } = require('../utils/priority')
 const { langOf, pick } = require('../utils/i18n')
 const { handleAssistantSetup } = require('../modules/assistantSetup')
+const { clamp: clampStr } = require('../utils/textClean')
+const { safePermissionsOf } = require('../utils/permissions')
 
 const MENU_TIMEOUT_MS = 5 * 60 * 1000
-
-function clampStr (str, max) {
-  const s = String(str ?? '')
-  if (s.length <= max) return s
-  let cut = s.slice(0, max - 1)
-  const last = cut.charCodeAt(cut.length - 1)
-  if (last >= 0xD800 && last <= 0xDBFF) cut = cut.slice(0, -1)
-  return `${cut}…`
-}
 
 function clampEmbed (embed) {
   if (!embed) return embed
@@ -68,14 +61,14 @@ const EN = {
   参加ログ関連: 'Joins and leaves',
   'メンバーの参加・退出（正確な記録にはサーバー管理とチャンネルの管理が必要）': 'Members joining and leaving (Manage Server and Manage Channels for invites)',
   サーバー関連: 'Server',
-  'サーバー設定の変更（名前、認証レベルなど）、イベント開始': 'Server settings changed (name, verification level…), events starting',
+  'サーバー設定の変更（名前、認証レベルなど）、絵文字・スタンプ変更': 'Server settings changed (name, verification level…), emojis and stickers',
   ロール関連: 'Roles',
   'ロールの作成・削除・更新（名前、権限）': 'Roles made, deleted or changed (name, permissions)',
   ボイス関連: 'Voice',
   'ボイスチャンネルの参加・退出・移動、サーバーミュート／スピーカーミュート': 'Voice channels joined, left or switched; server mutes and deafens',
   ログ設定ユーティリティ: 'Logging setup',
-  '下の選択メニューから、**このチャンネル**へ出力するイベントのプリセットを選んでください。詳しい使い方は `/help guide: Usage` と `/help` をご覧ください。': 'Choose below the groups of events to log to **this channel**. See `/help guide: Usage` and `/help` for more.',
-  '下の選択メニューから、**このチャンネル**へ出力するイベントを個別に選んでください。詳しい使い方は `/help guide: Usage` と `/help` をご覧ください。': 'Choose below the events to log to **this channel**. See `/help guide: Usage` and `/help` for more.',
+  '下の選択メニューから、**このチャンネル**へ出力するイベントのプリセットを選んでください。詳しい使い方は `/help guide: 使い方・初期設定` と `/help` をご覧ください。': 'Choose below the groups of events to log to **this channel**. See `/help guide: Usage & Initial Setup` and `/help` for more.',
+  '下の選択メニューから、**このチャンネル**へ出力するイベントを個別に選んでください。詳しい使い方は `/help guide: 使い方・初期設定` と `/help` をご覧ください。': 'Choose below the events to log to **this channel**. See `/help guide: Usage & Initial Setup` and `/help` for more.',
   チャンネル作成: 'Channel Create',
   チャンネルが作成されたとき: 'A channel is made',
   チャンネル更新: 'Channel Update',
@@ -147,7 +140,6 @@ function missingPermissionsText (interaction, missing) {
 
 async function returnMissingPerms (channelID, userID) {
   const requiredPerms = ['manageWebhooks', 'viewAuditLog', 'viewChannel', 'sendMessages', 'embedLinks', 'readMessageHistory', 'useExternalEmojis']
-  const { safePermissionsOf } = require('../events/interactionCreate')
   const logChannel = global.bot.getChannel(channelID)
   if (!logChannel) return
   const logChannelPerms = safePermissionsOf(logChannel, userID)?.json
@@ -274,7 +266,6 @@ async function awaitSetupAction (uuid, userID, components) {
 function getMemberChannelPerms (interaction) {
   const member = interaction.member
   if (!member) return {}
-  const { safePermissionsOf } = require('../events/interactionCreate')
   return safePermissionsOf(interaction.channel, member)?.json ||
     safePermissionsOf(global.bot?.getChannel?.(interaction.channel?.id), member)?.json ||
     member.permissions?.json ||
@@ -326,12 +317,9 @@ function groupLogsByChannel (guildSettings, lang) {
   return lines
 }
 
-async function handlePresetSetup (interaction, recursionOrOpts) {
-  const opts = typeof recursionOrOpts === 'string'
-    ? { recursionUUID: recursionOrOpts }
-    : (recursionOrOpts || {})
-  const followupUUID = opts.recursionUUID || uuidv4()
-  const asEdit = Boolean(opts.recursionUUID || opts.asEdit)
+async function handlePresetSetup (interaction, opts = {}) {
+  const followupUUID = uuidv4()
+  const asEdit = Boolean(opts.asEdit)
   const guildSettings = await ensureGuildSettings(interaction.guildID)
   if (!guildSettings) {
     const msg = pick(interaction, {
@@ -387,7 +375,7 @@ async function handlePresetSetup (interaction, recursionOrOpts) {
           default: PRESET_EVENT_MAP.joinlog.every(ev => guildEvents[ev] === interaction.channel.id)
         }, {
           label: say(interaction, 'サーバー関連'),
-          description: say(interaction, 'サーバー設定の変更（名前、認証レベルなど）、イベント開始'),
+          description: say(interaction, 'サーバー設定の変更（名前、認証レベルなど）、絵文字・スタンプ変更'),
           value: 'server',
           default: PRESET_EVENT_MAP.server.every(ev => guildEvents[ev] === interaction.channel.id)
         }, {
@@ -403,7 +391,7 @@ async function handlePresetSetup (interaction, recursionOrOpts) {
         }]
       }]
     }, saveRow(interaction, followupUUID, 'preset')]
-    const intro = `${say(interaction, '下の選択メニューから、**このチャンネル**へ出力するイベントのプリセットを選んでください。詳しい使い方は `/help guide: Usage` と `/help` をご覧ください。')}\n\n${saveHint(interaction)}`
+    const intro = `${say(interaction, '下の選択メニューから、**このチャンネル**へ出力するイベントのプリセットを選んでください。詳しい使い方は `/help guide: 使い方・初期設定` と `/help` をご覧ください。')}\n\n${saveHint(interaction)}`
     const setupEmbed = clampEmbed({
       title: say(interaction, 'ログ設定ユーティリティ'),
       description: opts.savedNote ? `${opts.savedNote}\n\n${intro}` : intro,
@@ -483,12 +471,9 @@ async function handlePresetSetup (interaction, recursionOrOpts) {
   })
 }
 
-async function handleIndividualSetup (interaction, recursionOrOpts) {
-  const opts = typeof recursionOrOpts === 'string'
-    ? { recursionUUID: recursionOrOpts }
-    : (recursionOrOpts || {})
-  const followupUUID = opts.recursionUUID || uuidv4()
-  const asEdit = Boolean(opts.recursionUUID || opts.asEdit)
+async function handleIndividualSetup (interaction, opts = {}) {
+  const followupUUID = uuidv4()
+  const asEdit = Boolean(opts.asEdit)
   const guildSettings = await ensureGuildSettings(interaction.guildID)
   if (!guildSettings) {
     const msg = pick(interaction, {
@@ -687,7 +672,7 @@ async function handleIndividualSetup (interaction, recursionOrOpts) {
         }]
       }]
     }, saveRow(interaction, followupUUID, 'individual')]
-    const intro = `${say(interaction, '下の選択メニューから、**このチャンネル**へ出力するイベントを個別に選んでください。詳しい使い方は `/help guide: Usage` と `/help` をご覧ください。')}\n\n${saveHint(interaction)}`
+    const intro = `${say(interaction, '下の選択メニューから、**このチャンネル**へ出力するイベントを個別に選んでください。詳しい使い方は `/help guide: 使い方・初期設定` と `/help` をご覧ください。')}\n\n${saveHint(interaction)}`
     const setupEmbed = clampEmbed({
       title: say(interaction, 'ログ設定ユーティリティ'),
       description: opts.savedNote ? `${opts.savedNote}\n\n${intro}` : intro,
@@ -1006,7 +991,7 @@ async function handleStatusSetup (interaction, { asEdit = false, initialNote = n
           en: [
             `・Embeddings: messages **${onOff(ai.embedMessages)}** / emojis **${onOff(ai.embedEmojis)}**`,
             `・Safety: filter **${onOff(ai.safetyFilter)}** / R18 handover **${onOff(ai.uncensoredR18)}**`,
-            `・Debug footer: **${onOff(ai.debugFooter)}**`
+            `・Debug footer: **${onOff(ai.debugFooter)}** (change models via \`${process.env.GLOBAL_BOT_PREFIX || '%'}replymodel\`, limits via \`${process.env.GLOBAL_BOT_PREFIX || '%'}tokenlimit\`)`
           ].join('\n')
         })
       })

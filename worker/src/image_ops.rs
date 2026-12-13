@@ -779,7 +779,7 @@ impl EmojiCombiner {
         let client = Client::builder()
             .timeout(Duration::from_secs(5))
             .redirect(Policy::none())
-            .user_agent("robopolice-worker/0.2")
+            .user_agent(concat!("robopolice-worker/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {
             client,

@@ -6,9 +6,14 @@ const pool = require('../../clients/postgres')
 // Stores messages not stored yet: [{ id, guildID, channelID, channelName, authorID,
 // content, createdAt }]. Resolves to the ones that were new.
 async function savePosts (posts) {
+  const read = require('./read')
+  const ensuredGuilds = new Set()
   const added = []
   for (const p of posts) {
-    await require('./read').getGuild(p.guildID)
+    if (!ensuredGuilds.has(p.guildID)) {
+      await read.ensureGuild(p.guildID)
+      ensuredGuilds.add(p.guildID)
+    }
     // The channel's name is kept once, as last seen.
     await pool.query(
       `INSERT INTO discord_channels (id, guild_id, name) VALUES ($1, $2, $3)
@@ -65,7 +70,7 @@ async function backfillState (channelID) {
 }
 
 async function saveBackfill (guildID, channelID, beforeID, done) {
-  await require('./read').getGuild(guildID)
+  await require('./read').ensureGuild(guildID)
   await pool.query(
     `INSERT INTO discord_channels (id, guild_id, post_before_id, post_done, post_backfill_at)
      SELECT $1, $2, $3, $4, now()

@@ -73,7 +73,6 @@ Discord から「10,000ユーザー到達につき特権インテントの審査
 | 退出／キックログ（Audit Log 照合で退出とキックを判別、所持ロールを記録） | `src/bot/events/guildMemberRemove.js:14-16`（ロール記録）, `:28-31`（Audit Log 照合） |
 | ニックネーム変更・ロール変更・メンバー認証通過ログ | `src/bot/events/guildMemberUpdate.js` |
 | 他の全ログ埋め込みでの表示名／ニックネーム／アバター解決 | `src/bot/events/messageDelete.js:39-42`, `messageUpdate.js:16` |
-| `%userinfo` コマンド（テキストコマンド） | `src/bot/commands/userinfo.js` |
 | BAN / BAN解除ログの対象者情報 | `src/bot/events/guildBanAdd.js`, `guildBanRemove.js` |
 
 **代替不可の理由**：`GUILD_MEMBER_ADD` / `REMOVE` / `UPDATE` は特権インテント無しでは一切届きません。
@@ -83,13 +82,13 @@ Discord から「10,000ユーザー到達につき特権インテントの審査
 
 | 機能 | ファイル |
 |---|---|
-| メッセージ本文（平文）・添付画像URLをDB（`messages` / `message_attachments`）へ保存（削除・編集時ログの元データ） | `src/db/interfaces/postgres/create.js:27-32`, `src/db/messageBatcher.js` |
+| メッセージ本文（平文）・添付画像URLをDB（`messages` テーブルの `content` / `attachment_urls`）へ保存（削除・編集時ログの元データ） | `src/db/interfaces/postgres/create.js:27-32`, `src/db/messageBatcher.js` |
 | 削除メッセージの本文表示 | `src/bot/events/messageDelete.js:44-60` |
 | 編集の Before / After 差分表示 | `src/bot/events/messageUpdate.js:60-110` |
 | 一括削除ログ | `src/bot/events/messageDeleteBulk.js` |
 | メンションによるチャット応答・イベント登録・フォーラム投稿（依頼メッセージと参照先メッセージの解析、および `mention_logs` への記録） | `src/bot/modules/mentionEvent.js`, `src/bot/modules/eventDrafter.js`, `src/bot/modules/eventTools.js`, `src/db/interfaces/postgres/mentionLogs.js` |
 
-> ⚠️ **暗号化に関する正確な整理（重要）**：PostgreSQL の `messages`・`message_attachments`・`mention_logs` テーブルの本文は、全文検索・ベクトル検索を行うためアプリケーション層では**平文**で保存されています（旧 `AES_KEY` によるメッセージ暗号化は `006_decrypt_messages.js` で廃止済み。現在アプリケーション層で `AES_KEY` を使用しているのは Redis 上の招待コードキャッシュ `src/bot/modules/invitecache.js` のみです）。したがって自由記述欄で「メッセージをアプリ側で AES-256 暗号化して保存」とは**絶対に書かないでください**（公開コードと矛盾し審査落ちの原因になります）。フォームの「保存中のデータを暗号化しますか？」に **Yes** と答える根拠は、クラウド基盤（Railway / Google Cloud）のストレージ暗号化（Encryption at Rest）および通信経路の暗号化です。
+> ⚠️ **暗号化に関する正確な整理（重要）**：PostgreSQL の `messages`・`mention_logs` テーブルの本文は、全文検索・ベクトル検索を行うためアプリケーション層では**平文**で保存されています（旧 `AES_KEY` によるメッセージ暗号化は `006_decrypt_messages.js` で廃止済み。現在アプリケーション層で `AES_KEY` を使用しているのは Redis 上の招待コードキャッシュ `src/bot/modules/invitecache.js` のみです）。したがって自由記述欄で「メッセージをアプリ側で AES-256 暗号化して保存」とは**絶対に書かないでください**（公開コードと矛盾し審査落ちの原因になります）。フォームの「保存中のデータを暗号化しますか？」に **Yes** と答える根拠は、クラウド基盤（Railway / Google Cloud）のストレージ暗号化（Encryption at Rest）および通信経路の暗号化です。
 
 **代替不可の理由**：削除されたメッセージは Discord API から再取得できません。
 モデレーターが荒らし・詐欺リンク・ハラスメントに対処するには、削除される*前*に本文を保持している必要があり、

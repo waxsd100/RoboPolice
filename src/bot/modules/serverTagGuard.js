@@ -30,7 +30,8 @@ const moderation = require('../utils/moderationActions')
 const { EMBED_COLORS } = require('../utils/constants')
 const { isCreator } = require('../utils/creatorIds')
 const { ownerFirst } = require('../utils/priority')
-const { formatJstDate } = require('../utils/youtube')
+const { formatJstDate } = require('../utils/time')
+const { snowflakeToDate } = require('../utils/snowflake')
 const zenoh = require('../../miscellaneous/zenoh')
 
 const { clamp } = moderation
@@ -91,10 +92,6 @@ function clampDelaySec (raw, fallback) {
   const n = Number(raw)
   if (!Number.isFinite(n) || n < 0) return fallback
   return Math.min(MAX_DELAY_SEC, Math.floor(n))
-}
-
-function defaultDelayRangeSec () {
-  return { minSec: DEFAULT_DELAY_MIN_SEC, maxSec: DEFAULT_DELAY_MAX_SEC }
 }
 
 function pickRandomDelayMs ({ minSec, maxSec, randomFn = Math.random } = {}) {
@@ -248,13 +245,6 @@ function isExemptMember (guild, member, userID) {
   return false
 }
 
-function resolveRuleRole (guild, rule) {
-  const roleID = rule?.roleId || null
-  if (!roleID) return { roleID: null, role: null, exists: false }
-  const role = guild?.roles?.get?.(roleID) || null
-  return { roleID, role, exists: Boolean(role) }
-}
-
 function buildModerationReason (rule, primaryGuild, { trigger = 'join' } = {}) {
   const parts = [SERVER_TAG_REASON_PREFIX]
   if (rule) {
@@ -356,7 +346,7 @@ function buildServerTagAlertEmbed ({
   const userID = String(user?.id || member?.id || member?.user?.id || '不明')
   const username = user?.username || member?.username || member?.user?.username || '不明'
   const displayName = member?.nick || user?.global_name || user?.globalName || member?.user?.globalName || username
-  const createdAt = wickModeration.snowflakeToDate(userID) || (user?.createdAt ? new Date(user.createdAt) : null)
+  const createdAt = snowflakeToDate(userID) || (user?.createdAt ? new Date(user.createdAt) : null)
 
   const userLines = [
     `<@${userID}> (**${displayName}** / @${username})`,
@@ -1030,7 +1020,6 @@ module.exports = {
   DEFAULT_DELAY_MIN_SEC,
   DEFAULT_DELAY_MAX_SEC,
   SERVER_TAG_REASON_PREFIX,
-  defaultDelayRangeSec,
   pickRandomDelayMs,
   formatDelayJa,
   formatDelayEn,
@@ -1038,7 +1027,6 @@ module.exports = {
   isGloballyEnabled,
   getRuleIndex,
   getActiveRules,
-  resolveRuleRole,
   extractPrimaryGuild,
   findMatchingRule,
   findRejoinRule,

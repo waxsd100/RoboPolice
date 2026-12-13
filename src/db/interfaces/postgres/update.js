@@ -1,14 +1,8 @@
 const pool = require('../../clients/postgres')
-const getDoc = require('./read').getGuild
+const { ensureGuild } = require('./read')
 const cacheGuild = require('../../../bot/utils/cacheGuild')
 const getMessageFromBatch = require('../../messageBatcher').getMessage
 const updateBatchMessage = require('../../messageBatcher').updateMessage
-const { ALL_EVENTS } = require('../../../bot/utils/constants')
-
-// Settings rows refer to the server's row, which getDoc makes if it is missing.
-async function ensureGuild (guildID) {
-  await getDoc(guildID)
-}
 
 async function clearEventLog (guildID) {
   await pool.query('DELETE FROM guild_event_logs WHERE guild_id = $1', [guildID])
@@ -37,10 +31,6 @@ async function setEventsLogId (guildID, channelID, events) {
   await cacheGuild(guildID)
 }
 
-async function setAllEventsOneId (guildID, channelID) {
-  await setEventsLogId(guildID, channelID, ALL_EVENTS)
-}
-
 async function cleanUnusedDiscordChannels (guildID) {
   await pool.query(
     `DELETE FROM discord_channels c
@@ -64,14 +54,6 @@ async function ignoreChannel (guildID, channelID) {
   const disabled = !!res.rows[0].ignored
   if (!disabled) await cleanUnusedDiscordChannels(guildID)
   await cacheGuild(guildID)
-  const cached = global.bot?.guildSettingsCache?.[guildID]
-  if (cached && Array.isArray(cached.ignoredChannels)) {
-    if (disabled && !cached.ignoredChannels.includes(channelID)) {
-      cached.ignoredChannels.push(channelID)
-    } else if (!disabled) {
-      cached.ignoredChannels = cached.ignoredChannels.filter(id => id !== channelID)
-    }
-  }
   return disabled
 }
 
@@ -133,7 +115,6 @@ exports.toggleLogBots = toggleLogBots
 exports.ignoreChannel = ignoreChannel
 exports.clearEventLog = clearEventLog
 exports.clearEventByID = clearEventByID
-exports.setAllEventsOneId = setAllEventsOneId
 exports.setEventsLogId = setEventsLogId
 exports.clearIgnoredChannels = clearIgnoredChannels
 exports.updateMessageByID = updateMessageByID

@@ -45,4 +45,15 @@ function isGatewayConfigured () {
   return !!(customBase() || (process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_AI_GATEWAY_ID))
 }
 
-module.exports = { gatewayURL, gatewayAuthHeaders, isGatewayConfigured, hasDefaultEndpoint, customBase }
+// Standard headers for Gemini API calls through Cloudflare AI Gateway.
+function geminiHeaders ({ contentType = 'application/json' } = {}) {
+  const headers = { ...gatewayAuthHeaders() }
+  if (contentType) headers['Content-Type'] = contentType
+  // Optional: the Gemini key can be stored in the gateway (BYOK) instead.
+  if (process.env.GEMINI_API_KEY) headers['x-goog-api-key'] = process.env.GEMINI_API_KEY
+  // Which stored (BYOK) key to use. Without it the gateway looks for one named "default".
+  if (process.env.CLOUDFLARE_AI_GATEWAY_BYOK_ALIAS) headers['cf-aig-byok-alias'] = process.env.CLOUDFLARE_AI_GATEWAY_BYOK_ALIAS
+  return headers
+}
+
+module.exports = { gatewayURL, gatewayAuthHeaders, geminiHeaders, isGatewayConfigured, hasDefaultEndpoint, customBase }

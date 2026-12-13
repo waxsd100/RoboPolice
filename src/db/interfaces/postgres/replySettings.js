@@ -76,7 +76,7 @@ async function getReplyLength (guildID) {
 
 // Makes the guild's row if there is none yet.
 async function ensureGuild (guildID) {
-  await require('./read').getGuild(guildID)
+  await require('./read').ensureGuild(guildID)
 }
 
 async function setReplyLength (guildID, length) {

@@ -55,20 +55,7 @@ function imageInstructionOf (draft) {
   return String(draft.image_instruction || '').trim().slice(0, MAX_IMAGE_INSTRUCTION) || null
 }
 
-function safePermissionsOf (channel, memberOrId) {
-  if (!channel || typeof channel.permissionsOf !== 'function' || !memberOrId) return null
-  const id = typeof memberOrId === 'string' ? memberOrId : (memberOrId.id || memberOrId.user?.id)
-  if (id) {
-    try {
-      const perms = channel.permissionsOf(id)
-      if (perms) return perms
-    } catch (_) {}
-  }
-  if (typeof memberOrId === 'object') {
-    try { return channel.permissionsOf(memberOrId) || null } catch (_) {}
-  }
-  return null
-}
+const { safePermissionsOf } = require('../utils/permissions')
 
 function canPost (channel, memberOrId) {
   const perms = safePermissionsOf(channel, memberOrId)

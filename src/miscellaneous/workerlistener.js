@@ -1,6 +1,5 @@
 const cluster = require('cluster')
 const webhookLogger = require('./webhooklogger')
-const websub = require('./websub')
 
 const workerCrashes = {}
 
@@ -22,21 +21,9 @@ function broadcast (message, excludeWorkerId = null) {
   }
 }
 
-async function attachWorkerListeners (worker) {
+function attachWorkerListeners (worker) {
   worker.on('error', err => {
     global.logger.error('Worker IPC error', err)
-  })
-
-  worker.on('message', msg => {
-    if (msg?.type === 'youtubeWebsubRenew') {
-      if (websub.enabled?.()) {
-        Promise.resolve(websub.renew?.()).catch(err => {
-          global.logger.warn(`[WEBSUB]: ${err.message}`)
-        })
-      }
-    } else if (msg?.type === 'broadcast' && msg.payload) {
-      broadcast(msg.payload, worker.id)
-    }
   })
 
   worker.on('online', () => {
@@ -53,7 +40,7 @@ async function attachWorkerListeners (worker) {
     if (process.uptime() > 50) {
       webhookLogger.custom({
         title: `Worker ${worker.id} started`,
-        description: `Hosting ${worker.shardStart}`
+        description: `Hosting ${worker.rangeForShard}`
       })
     }
   })
@@ -75,7 +62,7 @@ async function attachWorkerListeners (worker) {
       global.webhook.fatal(`Worker ${worker.id} died with code ${code}, hosting ${worker.rangeForShard}. Attempting to respawn a replacement.`)
       const nw = cluster.fork()
       Object.assign(nw, {
-        type: 'startup',
+        type: 'bot',
         processType: 'bot',
         rangeForShard: worker.rangeForShard,
         shardStart: worker.shardStart,

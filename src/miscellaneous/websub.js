@@ -6,10 +6,12 @@
 // Needs a public HTTPS address for the service (YOUTUBE_WEBSUB_URL, e.g. a Railway domain) and a
 // secret the hub signs notifications with (YOUTUBE_WEBSUB_SECRET). Without both, nothing runs and
 // streams are still found by polling.
-const http = require('http')
 const crypto = require('crypto')
-const cluster = require('cluster')
 const zenoh = require('./zenoh')
+
+function broadcast (message) {
+  return require('./workerlistener').broadcast(message)
+}
 
 const HUB = 'https://pubsubhubbub.appspot.com/subscribe'
 const PATH = '/youtube/websub'
@@ -43,19 +45,6 @@ function parseNotification (xml) {
   const channelID = xml.match(/<yt:channelId>(UC[\w-]{22})<\/yt:channelId>/)?.[1]
   const videoID = xml.match(/<yt:videoId>([\w-]{11})<\/yt:videoId>/)?.[1]
   return channelID ? { channelID, videoID: videoID || null } : null
-}
-
-function broadcast (message) {
-  for (const worker of Object.values(cluster.workers || {})) {
-    if (!worker?.isConnected?.()) continue
-    try {
-      worker.send(message, err => {
-        if (err) global.logger?.warn?.(`[WEBSUB]: Worker ${worker.id} IPC send failed: ${err.message}`)
-      })
-    } catch (err) {
-      global.logger?.warn?.(`[WEBSUB]: Worker ${worker.id} IPC send failed: ${err.message}`)
-    }
-  }
 }
 
 // Handles one request. store: { isKnownChannel, saveWebsub }; relay(notification) passes it on.
@@ -171,19 +160,4 @@ function startRenewLoop (store = null) {
   return timer
 }
 
-function start () {
-  if (!enabled()) return null
-  const store = require('../db/interfaces/postgres/youtube')
-  const server = http.createServer((req, res) => {
-    handle(req, res, { store }).catch(e => {
-      global.logger.warn(`[WEBSUB]: ${e.message}`)
-      if (!res.headersSent) res.writeHead(500).end()
-    })
-  })
-  const port = Number(process.env.PORT) || 8080
-  server.listen(port, () => global.logger.startup(`[WEBSUB]: Listening for YouTube pushes on port ${port} at ${callbackURL()}`))
-  startRenewLoop(store)
-  return server
-}
-
-module.exports = { start, startRenewLoop, enabled, callbackURL, handle, subscribe, renew, broadcast, validSignature, parseNotification, topicOf, PATH }
+module.exports = { startRenewLoop, enabled, callbackURL, handle, subscribe, renew, broadcast, validSignature, parseNotification, topicOf, PATH }

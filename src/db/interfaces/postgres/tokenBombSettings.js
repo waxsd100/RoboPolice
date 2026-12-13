@@ -33,7 +33,6 @@ async function setAutomodRuleId (guildID, ruleId, updatedBy = null) {
 
 module.exports = {
   ACTIONS,
-  BURST_ACTIONS,
   SNOWFLAKE_RE,
   LIMITS: store.LIMITS,
   fields: store.fields,

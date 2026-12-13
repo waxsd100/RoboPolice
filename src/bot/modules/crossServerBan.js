@@ -16,12 +16,15 @@
 
 const altDB = require('../../db/interfaces/postgres/altDetection')
 const altDetector = require('./altDetector')
-const { formatWickSlashCommand, snowflakeToDate } = require('./wickModeration')
+const { formatWickSlashCommand } = require('./wickModeration')
 const { EMBED_COLORS } = require('../utils/constants')
 const { ownerFirst, isOwnerGuild } = require('../utils/priority')
-const { formatJstDate } = require('../utils/youtube')
+const { formatJstDate } = require('../utils/time')
+const { snowflakeToDate } = require('../utils/snowflake')
+const moderation = require('../utils/moderationActions')
 const zenoh = require('../../miscellaneous/zenoh')
 
+const { clamp } = moderation
 const DEFAULT_COOLDOWN_HOURS = 24
 const DEFAULT_MAX_LIVE_GUILDS = 20
 const DEFAULT_BAN_LIST_MAX_PAGES = 5
@@ -33,7 +36,7 @@ const MAX_CACHE_ENTRIES = 5000
 
 const liveBanCache = new Map() // `${guildID}:${userID}` -> { banned, reason, user, expiresAt }
 const guildBanListCache = new Map() // guildID -> { profiles, unbanned, authoritative, expiresAt }
-const alertCooldowns = new Map() // `${targetGuildID}:${userID}:${scope}` -> expiresAt
+const alertCooldowns = moderation.createCooldowns(MAX_CACHE_ENTRIES) // `${targetGuildID}:${userID}:${scope}`
 let banSyncInitialTimer = null
 let banSyncIntervalTimer = null
 
@@ -72,12 +75,7 @@ function maxBanListPages () {
 }
 
 function setBounded (map, key, val, max = MAX_CACHE_ENTRIES) {
-  if (map.has(key)) map.delete(key)
-  if (map.size >= max) {
-    const oldest = map.keys().next().value
-    map.delete(oldest)
-  }
-  map.set(key, val)
+  moderation.setBounded(map, key, val, max)
 }
 
 function rememberLiveBan (guildID, userID, { banned, reason = null, user = null, now = Date.now() } = {}) {
@@ -101,18 +99,7 @@ function getCachedLiveBan (guildID, userID, now = Date.now()) {
 }
 
 function hasGuildPerm (guild, permName) {
-  const botID = global.bot?.user?.id
-  if (!guild?.id || !botID) return false
-  const botMember = guild.members?.get?.(botID)
-  if (!botMember?.permissions) return false
-  if (typeof botMember.permissions.has === 'function') {
-    try {
-      return Boolean(botMember.permissions.has(permName) || botMember.permissions.has('administrator'))
-    } catch (_) {
-      return Boolean(botMember.permissions.json?.[permName] || botMember.permissions.json?.administrator)
-    }
-  }
-  return Boolean(botMember.permissions.json?.[permName] || botMember.permissions.json?.administrator)
+  return moderation.botHasPerm(guild, permName)
 }
 
 function canCheckGuildBans (guild) {
@@ -622,25 +609,13 @@ async function scanGuildForCrossServerBans (guild, { limit = 20, now = Date.now(
 }
 
 function isOnCooldown (targetGuildID, userID, scope, now = Date.now()) {
-  const key = `${targetGuildID}:${userID}:${scope}`
-  const expiresAt = alertCooldowns.get(key)
-  if (!expiresAt) return false
-  if (expiresAt <= now) {
-    alertCooldowns.delete(key)
-    return false
-  }
-  return true
+  return alertCooldowns.isOn(`${targetGuildID}:${userID}:${scope}`, now)
 }
 
 function markCooldown (targetGuildID, userID, scope, now = Date.now()) {
   const hrs = cooldownHours()
   if (hrs <= 0) return
-  setBounded(alertCooldowns, `${targetGuildID}:${userID}:${scope}`, now + hrs * 3600 * 1000)
-}
-
-function clamp (str, max) {
-  const s = String(str ?? '')
-  return s.length <= max ? s : `${s.slice(0, max - 1)}…`
+  alertCooldowns.mark(`${targetGuildID}:${userID}:${scope}`, hrs * 3600 * 1000, now)
 }
 
 function formatBanLine (b, lang = 'ja') {

@@ -41,20 +41,7 @@ const AI_REPLY_NOT_ALLOWED = 'AI の返信メッセージは編集・削除の�
 
 class EditRefused extends Error {}
 
-function safePermissionsOf (channel, memberOrId) {
-  if (!channel || typeof channel.permissionsOf !== 'function' || !memberOrId) return null
-  const id = typeof memberOrId === 'string' ? memberOrId : (memberOrId.id || memberOrId.user?.id)
-  if (id) {
-    try {
-      const perms = channel.permissionsOf(id)
-      if (perms) return perms
-    } catch (_) {}
-  }
-  if (typeof memberOrId === 'object') {
-    try { return channel.permissionsOf(memberOrId) || null } catch (_) {}
-  }
-  return null
-}
+const { safePermissionsOf } = require('../utils/permissions')
 
 function request (method, url, body, files) {
   return global.bot.requestHandler.request(method, url, true, body, files)

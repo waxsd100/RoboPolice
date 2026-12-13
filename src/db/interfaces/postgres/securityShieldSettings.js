@@ -30,7 +30,6 @@ const store = createSettingsStore({
 })
 
 module.exports = {
-  AI_MOD_ACTIONS,
   LIMITS: store.LIMITS,
   fields: store.fields,
   defaultSettings: store.defaultSettings,

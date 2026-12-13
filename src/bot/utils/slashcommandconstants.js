@@ -35,6 +35,7 @@ const HELP_EVENTS = [
   ['voiceChannelJoin', 'Voice Channel Join', 'ボイス参加'],
   ['voiceChannelSwitch', 'Voice Channel Moved', 'ボイス移動'],
   ['voiceStateUpdate', 'Member Voice Muted/Deafened', 'ボイスミュート'],
+  ['guildMemberBoostUpdate', 'Server Boost', 'サーバーブースト'],
   ['presenceUpdate', 'Custom Status Update', 'カスタムステータス変更']
 ]
 
@@ -101,7 +102,7 @@ exports.commands = [
         type: CHANNEL,
         name: 'channel',
         ...describe('The channel to stop logging to (this one if left out)', '出力を止めるチャンネル（省略するとこのチャンネル）'),
-        channel_types: [0, 2, 4] // text, voice, category
+        channel_types: [0, 2, 5, 13, 15] // text, voice, announcement, stage, forum
       },
       {
         type: STRING,
@@ -120,7 +121,7 @@ exports.commands = [
         type: CHANNEL,
         name: 'channel-to-ignore',
         ...describe('The channel (this one if left out)', '対象のチャンネル（省略するとこのチャンネル）'),
-        channel_types: [0, 2, 4] // text, voice, category
+        channel_types: [0, 2, 5, 13, 15] // text, voice, announcement, stage, forum
       },
       {
         type: STRING,
@@ -576,7 +577,7 @@ exports.commands = [
               {
                 type: INTEGER,
                 name: 'ai_mod_daily_cap',
-                ...describe('Max Gemini Decision AI checks per UTC day (0-10000, 0=unlimited, default 500)', '1日あたりの Gemini 判定用AI上限回数（0〜10000、0で無制限、既定 500）'),
+                ...describe('Max Gemini Decision AI checks per day (JST, 0-10000, 0=unlimited, default 500)', '1日あたりの Gemini 判定用AI上限回数（0〜10000、0で無制限、既定 500）'),
                 min_value: 0,
                 max_value: 10000,
                 required: false
@@ -605,6 +606,7 @@ exports.developerCommands = [{
     type: STRING,
     name: 'scope',
     description: '[OWNER ONLY] where to register them',
+    required: true,
     choices: [{
       name: 'Guild',
       value: 'guild'

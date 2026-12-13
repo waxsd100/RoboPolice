@@ -154,19 +154,6 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
         }))
       }
 
-      // GET /api/profiles
-      if (pathname === '/api/profiles') {
-        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
-        return sendJson(res, 200, await queries.listProfiles({
-          guildID,
-          status: sp.get('status') || null,
-          onlyFlagged: sp.get('onlyFlagged') === 'true',
-          q: sp.get('q') || '',
-          limit: sp.get('limit'),
-          offset: sp.get('offset')
-        }))
-      }
-
       // GET /api/profiles/:guildId/:userId
       const profileMatch = pathname.match(/^\/api\/profiles\/([^/]+)\/([^/]+)$/)
       if (profileMatch) {

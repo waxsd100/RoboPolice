@@ -3,7 +3,7 @@
 // staff and bypasses the same checks a server owner already bypasses: a single required permission
 // (`perm`), a list of required permissions (`perms`/`userPerms`), or an `admin`-type command.
 //
-// This does NOT apply to creator-only commands (bot developer tooling like /eval - see
+// This does NOT apply to creator-only commands (bot developer tooling like %reload - see
 // src/bot/utils/creatorIds.js) and does NOT affect `botPerms` (what the bot itself needs in the
 // channel - a user's role can't grant the bot more Discord permissions).
 //

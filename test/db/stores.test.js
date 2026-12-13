@@ -58,9 +58,9 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
       ])
       await update().clearEventByID('g1', 'c1')
       assert.deepEqual((await q('SELECT event FROM guild_event_logs')).map(r => r.event), ['messageUpdate'])
-      await update().setAllEventsOneId('g1', 'c3')
+      await update().setEventsLogId('g1', 'c3', require('../../src/bot/utils/constants').ALL_EVENTS)
       assert.ok(Object.values((await read().getGuild('g1')).event_logs).every(c => c === 'c3'))
-      await update().setAllEventsOneId('g1', '')
+      await update().clearEventLog('g1')
       assert.deepEqual(await q('SELECT * FROM guild_event_logs'), [])
     })
 
@@ -222,11 +222,14 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
     })
   })
 
-  test('%reset clears the settings and keeps what is stored', async () => {
-    await require('../../src/db/interfaces/postgres/update').setEventsLogId('g1', 'c1', ['messageDelete'])
-    await require('../../src/db/interfaces/postgres/delete').resetGuild('g1')
+  test('clearing event logs and ignored channels keeps stored messages', async () => {
+    const update = require('../../src/db/interfaces/postgres/update')
+    await update.setEventsLogId('g1', 'c1', ['messageDelete'])
+    await update.ignoreChannel('g1', 'c1')
+    await update.clearEventLog('g1')
+    await update.clearIgnoredChannels('g1')
     assert.deepEqual(await q("SELECT * FROM guild_event_logs WHERE guild_id = 'g1'"), [])
-    assert.equal((await q("SELECT log_bots FROM guilds WHERE id = 'g1'"))[0].log_bots, false)
+    assert.deepEqual((await require('../../src/db/interfaces/postgres/read').getGuild('g1')).ignored_channels, [])
     assert.ok((await q("SELECT count(*)::int AS n FROM messages WHERE guild_id = 'g1'"))[0].n > 0)
   })
 
@@ -846,6 +849,10 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
       for (const id of ['s4']) await purge.deleteMessage(id)
       // Deleting the second part of a split answer deletes its log, as deleting the first does.
       const split = await store.saveMentionLog({ guildID: 'g1', channelID: 'c1', messageID: 's3', replyMessageID: 'sr3', followUpMessageIDs: ['sr3b'], userID: 'u5', kind: 'chat', request: 'x', response: 'y' })
+      assert.equal(await store.isReplyMessage('g1', 'sr3'), true, 'primary reply message is recognized')
+      assert.equal(await store.isReplyMessage('g1', 'sr3b'), true, 'follow-up reply message is recognized via follow_up_message_ids')
+      assert.equal(await store.isReplyMessage('g1', 'not-a-reply'), false)
+      assert.equal(await store.isReplyMessage('g2', 'sr3b'), false, 'scoped by guild_id')
       await purge.deleteMessage('sr3b')
       assert.equal((await pool.query('SELECT count(*)::int AS n FROM mention_logs WHERE id = $1', [split])).rows[0].n, 0)
       for (const id of ['s1', 's2']) await purge.deleteMessage(id)

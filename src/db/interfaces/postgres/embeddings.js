@@ -36,9 +36,7 @@ async function pendingMessages (limit, { after = null, before = null } = {}) {
 
 // Embedding batches (migrations/028_embedding_batches.sql, 052_consolidate_tables.sql).
 async function saveEmbeddingBatch (name, model, messageIDs) {
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
+  await pool.inTransaction(async client => {
     await client.query(
       "INSERT INTO gemini_batches (name, kind, model) VALUES ($1, 'embedding', $2::embedding_model::text)",
       [name, model])
@@ -47,13 +45,7 @@ async function saveEmbeddingBatch (name, model, messageIDs) {
         'UPDATE messages SET embedding_batch = $2 WHERE id = ANY($1::text[]) AND embedding_batch IS NULL',
         [messageIDs, name])
     }
-    await client.query('COMMIT')
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  })
 }
 
 // [{ name, model, message_ids }], oldest first.
@@ -154,23 +146,15 @@ async function prepareSearch (client, limit) {
 // The `limit` stored messages of a server in `channelIDs` closest to the vector `query`, made by
 // `model`: [{ message_id, score }] best first, score the cosine similarity.
 async function nearestMessages (guildID, channelIDs, query, { model, limit = 60 } = {}) {
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
+  return pool.inTransaction(async client => {
     await prepareSearch(client, limit)
     const rows = (await client.query(
       `SELECT id AS message_id, 1 - (embedding <=> $4::halfvec) AS score FROM messages
        WHERE guild_id = $1 AND channel_id = ANY($2) AND embedding_model = $3 AND embedding IS NOT NULL
        ORDER BY embedding <=> $4::halfvec LIMIT $5`,
       [guildID, channelIDs, model, toVectorLiteral(query), limit])).rows
-    await client.query('COMMIT')
     return rows.map(r => ({ message_id: r.message_id, score: Number(r.score) }))
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  })
 }
 
 // Messages by ID: [{ id, author_id, channel_id, ts, content }].

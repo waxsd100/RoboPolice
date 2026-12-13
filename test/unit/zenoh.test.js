@@ -173,6 +173,18 @@ describe('zenoh client & SSE hub', () => {
     assert.equal(mock.puts[0].body.severity, 'high')
     assert.equal(mock.puts[0].body.meta.score, 88)
 
+    const secRes = await zenoh.publishEvent({
+      guildId: '100',
+      kind: 'security',
+      severity: 'critical',
+      title: 'トークン爆撃検知',
+      summary: '即時削除済み'
+    })
+    assert.equal(secRes.ok, true)
+    assert.equal(secRes.event.kind, 'security')
+    assert.equal(secRes.event.severity, 'critical')
+    assert.equal(mock.puts[2].key, 'robopolice/events/100/security')
+
     mock.setMode({ status: 500 })
     for (let i = 0; i < 5; i++) {
       const r = await zenoh.publishEvent({ guildId: '100', kind: 'member', title: `fail-${i}` })

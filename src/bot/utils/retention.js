@@ -1,7 +1,7 @@
-const DISCORD_EPOCH = 1420070400000
+const { snowflakeToMs } = require('./snowflake')
 
 function messageTimestamp (messageID) {
-  return Math.floor(Number(messageID) / 4194304) + DISCORD_EPOCH
+  return snowflakeToMs(messageID) ?? 0
 }
 
 // Unset (or non-positive/non-numeric) means retention is unlimited by design, not a

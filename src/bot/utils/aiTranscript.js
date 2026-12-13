@@ -1,5 +1,5 @@
 // Everything sent to an AI model while one mention is handled, and what came back, for the mention
-// log (mention_ai_calls, mention_ai_messages, mention_ai_systems): so why a request was refused or answered as it was can be
+// log (mention_ai_calls and mention_ai_systems): so why a request was refused or answered as it was can be
 // looked at afterwards. Kept with the mention's usage (geminiUsage.js), so every call made for it,
 // wherever, is recorded.
 //
@@ -191,7 +191,7 @@ function forLog (usage) {
   return { systems: { ...t.systems }, calls: [...t.calls] }
 }
 
-// One message row (mention_ai_messages) for each part of a Gemini turn, or for an OpenAI-style
+// One message entry (mention_ai_calls.messages) for each part of a Gemini turn, or for an OpenAI-style
 // message (the uncensored model).
 function messageRows (item) {
   if (Array.isArray(item?.parts)) {
@@ -213,7 +213,7 @@ function messageRows (item) {
   return rows
 }
 
-// The transcript as rows for mention_ai_systems, mention_ai_calls and mention_ai_messages.
+// The transcript as rows for mention_ai_systems and mention_ai_calls (with embedded messages JSONB).
 function toRows (log) {
   if (!log?.calls?.length) return null
   const systems = Object.entries(log.systems || {}).map(([hash, text]) => ({ hash, text }))

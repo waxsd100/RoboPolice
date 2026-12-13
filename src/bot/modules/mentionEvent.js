@@ -913,7 +913,7 @@ async function handle (message) {
                 prevId = followUp.id
               }
             }
-            // A reply to any of them continues this mention's conversation (mention_log_follow_ups).
+            // A reply to any of them continues this mention's conversation (mention_logs.follow_up_message_ids).
             outcome.followUpMessageIDs = sentIds.slice(2)
             rememberThreadModel(sentIds, result.conversation?.contents)
             return

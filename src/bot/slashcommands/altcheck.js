@@ -64,10 +64,7 @@ async function sendReply (interaction, payload, deferred) {
   })
 }
 
-function clamp (str, max) {
-  const s = String(str ?? '')
-  return s.length <= max ? s : `${s.slice(0, max - 1)}…`
-}
+const { clamp } = require('../utils/textClean')
 
 function formatCandidateStatus (p, lang) {
   if (p?.crossGuild) {
@@ -89,7 +86,7 @@ function formatCandidateSummary (item, rank, lang) {
 
 async function handleFind (interaction, guild, sub) {
   const lang = langOf(interaction)
-  const rawUser = getOption(sub, 'user') || getOption(sub, 'user_id')
+  const rawUser = getOption(sub, 'user')
   const userID = parseUserID(rawUser)
   if (!userID) {
     return interaction.createMessage({

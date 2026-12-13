@@ -112,4 +112,4 @@ async function del (key) {
   } catch (_) {}
 }
 
-module.exports = { store, get, getJson, mget, set, setJson, mset, setnx, del }
+module.exports = { store, opTimeoutMs, withTimeout, get, getJson, mget, set, setJson, mset, setnx, del }

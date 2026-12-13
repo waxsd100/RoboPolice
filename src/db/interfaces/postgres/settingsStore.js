@@ -182,7 +182,7 @@ function createSettingsStore ({ table, label, fields, validate = null, cacheTtlM
     if (validated.error) throw Object.assign(new Error(validated.error), { status: 400 })
     const v = validated.value
     const changed = fields.filter(f => validated.touched.includes(f.key) || v[f.key] !== existing[f.key])
-    await require('./read').getGuild(gId)
+    await require('./read').ensureGuild(gId)
 
     const cols = changed.map(f => f.column)
     const params = [gId, ...changed.map(f => v[f.key]), v.updatedBy]
@@ -218,13 +218,10 @@ function createSettingsStore ({ table, label, fields, validate = null, cacheTtlM
 }
 
 module.exports = {
-  CACHE_TTL_MS,
   SNOWFLAKE_RE,
-  MAX_ACTOR_LEN,
   isBlank,
   parseSnowflake,
   parseBoundedInt,
-  parseBool,
   normalizeActor,
   createSettingsStore
 }
