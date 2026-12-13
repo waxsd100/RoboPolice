@@ -27,7 +27,6 @@
   "license": "AGPL-3.0-or-later",
   "dependencies": {
     "aes256": "^1.1.0",
-    "chalk": "^4.1.2",
     "dotenv": "^18.0.10",
     "eris": "github:curtisf/eris#ff-dev",
     "ioredis": "^6.1.1",
@@ -37,7 +36,6 @@
     "pg-format": "^1.0.4",
     "redlock": "^4.2.0",
     "sharp": "^0.35.6",
-    "superagent": "^10.4.2",
     "undici": "^6.23.0"
   },
   "devDependencies": {

@@ -22,9 +22,7 @@ async function chunkHashes (guildID) {
 // Replaces what was taken out of a chunk: [{ kind, name, content }]. Pieces of knowledge that did
 // not change keep their embedding.
 async function saveChunk (guildID, channelID, week, textHash, facts) {
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
+  await pool.inTransaction(async client => {
     await client.query(
       `INSERT INTO guild_lore_chunks (guild_id, channel_id, week, text_hash) VALUES ($1, $2, $3, $4)
        ON CONFLICT (guild_id, channel_id, week) DO UPDATE SET text_hash = $4, extracted_at = now()`,
@@ -41,13 +39,7 @@ async function saveChunk (guildID, channelID, week, textHash, facts) {
         'INSERT INTO guild_lore_facts (guild_id, channel_id, week, kind, name, content, embedding, embedding_model) VALUES ($1, $2, $3, $4, $5, $6, $7::halfvec, $8)',
         [guildID, channelID, week, f.kind, f.name, f.content, kept?.embedding || null, kept?.embedding_model || null])
     }
-    await client.query('COMMIT')
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  })
 }
 
 // Deletes the server's chunks (and their knowledge) other than `keys` ('channelID|YYYY-MM-DD').
@@ -107,7 +99,7 @@ async function getStyle (guildID) {
 }
 
 async function saveStyle (guildID, style, sourceHash) {
-  await require('./read').getGuild(guildID)
+  await require('./read').ensureGuild(guildID)
   await pool.query(
     'UPDATE guilds SET lore_style = $2, lore_source_hash = $3, lore_updated_at = now() WHERE id = $1',
     [guildID, style, sourceHash])

@@ -1,4 +1,5 @@
 const send = require('../modules/webhooksender')
+const { isRecentSnowflake } = require('../utils/snowflake')
 
 module.exports = {
   name: 'guildRoleDelete',
@@ -29,7 +30,7 @@ module.exports = {
       ? await guild.getAuditLog({ limit: 5, actionType: 32 }).catch(() => ({ entries: [], users: [] }))
       : { entries: [], users: [] }
     const entries = Array.isArray(logs?.entries) ? logs.entries : []
-    const log = entries.find(e => e.targetID === role.id && (new Date().getTime() - new Date((e.id / 4194304) + 1420070400000).getTime()) < 3000)
+    const log = entries.find(e => e.targetID === role.id && isRecentSnowflake(e.id, 3000))
     if (log && log.user) {
       const perp = log.user
       if (log.reason) guildRoleDeleteEvent.embeds[0].fields[1].value = log.reason

@@ -1,5 +1,6 @@
 const send = require('../modules/webhooksender')
 const { formatPermission } = require('../utils/displayLabels')
+const { isRecentSnowflake } = require('../utils/snowflake')
 
 // What a changed property of a role is called in the log.
 const PROP_LABELS = { name: '名前', color: '色', hoist: 'メンバーを別枠で表示', mentionable: 'メンション可能', icon: 'アイコン', unicodeEmoji: '絵文字', managed: '連携による管理' }
@@ -13,7 +14,6 @@ module.exports = {
     const guildRoleUpdateEvent = {
       guildID: guild.id,
       eventName: 'guildRoleUpdate',
-      who: null,
       embeds: [{
         description: `ロールが更新されました (${role.name})`,
         fields: [],
@@ -75,7 +75,7 @@ module.exports = {
       const entries = Array.isArray(logs?.entries) ? logs.entries : []
       // Of this role: another role updated in the same seconds used to be taken for this one,
       // naming the wrong person.
-      const log = entries.find(e => e.targetID === role.id && Date.now() - ((e.id / 4194304) + 1420070400000) < 3000)
+      const log = entries.find(e => e.targetID === role.id && isRecentSnowflake(e.id, 3000))
       if (log && log.user) {
         guildRoleUpdateEvent.embeds[0].fields.push({
           name: 'ID',

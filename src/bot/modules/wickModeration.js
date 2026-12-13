@@ -11,13 +11,13 @@
 const altDB = require('../../db/interfaces/postgres/altDetection')
 const { isCreator } = require('../utils/creatorIds')
 const { hasStaffAccess } = require('../utils/staffAccess')
-const { formatJstDate } = require('../utils/youtube')
+const { formatJstDate } = require('../utils/time')
+const { snowflakeToDate } = require('../utils/snowflake')
+const { safePermissionsOf } = require('../utils/permissions')
 const { isUnsafeMinorContent } = require('../utils/minorSafety')
 
 const WICK_BOT_ID = '536991182035746816'
 const WICK_NAME_PATTERN = /\bwick\b/i
-const DISCORD_EPOCH = 1420070400000
-const DEFAULT_OFFENDER_ROLE_IDS = ['882586674717138954']
 const MODERATOR_PERMISSIONS = ['manageGuild', 'manageMessages', 'moderateMembers', 'kickMembers', 'banMembers']
 
 const RULES_CHANNEL_PATTERN = /(?:ルール|rules?|規約|ガイドライン|guidelines?)/i
@@ -40,16 +40,6 @@ function resetRuntimeState () {
   recentWickCases.clear()
 }
 
-function snowflakeToDate (id) {
-  if (!id || !/^\d{15,22}$/.test(String(id))) return null
-  try {
-    const ms = Number((BigInt(String(id)) >> 22n) + BigInt(DISCORD_EPOCH))
-    return Number.isFinite(ms) ? new Date(ms) : null
-  } catch (_) {
-    return null
-  }
-}
-
 function isModerator (member, guild) {
   if (!member || !guild) return false
   const id = member.id || member.user?.id
@@ -64,20 +54,6 @@ function isModerator (member, guild) {
     MODERATOR_PERMISSIONS.some(hasPerm) ||
     hasStaffAccess(member.roles, guild) ||
     isCreator(id)
-}
-
-function safePermissionsOf (channel, memberOrId) {
-  if (!channel || typeof channel.permissionsOf !== 'function' || !memberOrId) return null
-  const id = typeof memberOrId === 'string' ? memberOrId : (memberOrId.id || memberOrId.user?.id)
-  if (!id) return null
-  try {
-    return channel.permissionsOf(id)
-  } catch (_) {
-    if (typeof memberOrId === 'object') {
-      try { return channel.permissionsOf(memberOrId) } catch (__) {}
-    }
-    return null
-  }
 }
 
 function canReadChannel (channel, memberOrId) {
@@ -679,12 +655,6 @@ async function fetchAuditModerationHistory (guild, targetUserID, { limit = 50 } 
   return { auditReadable, entries, currentBan }
 }
 
-function offenderRoleIds () {
-  const raw = String(process.env.ALT_OFFENDER_ROLE_IDS || '').trim()
-  if (!raw) return DEFAULT_OFFENDER_ROLE_IDS
-  return raw.split(/[,\s]+/).map(s => s.trim()).filter(Boolean)
-}
-
 function resolveMemberTarget (guild, who, storedProfiles = []) {
   const text = String(who || '').trim()
   const idMatch = text.match(/^<@!?(\d{15,22})>$/)?.[1] || (/^\d{15,22}$/.test(text) ? text : null)
@@ -782,8 +752,7 @@ async function buildModerationDossier (guild, who) {
   const roles = liveMember
     ? (liveMember.roles || []).map(id => guild.roles?.get?.(id)).filter(r => r && !r.managed).sort((a, b) => (b.position ?? 0) - (a.position ?? 0)).map(r => r.name)
     : []
-  const offenderIds = offenderRoleIds()
-  const hasOffenderRole = Boolean(liveMember?.roles?.some(id => offenderIds.includes(id)))
+  const hasOffenderRole = altDetector.hasOffenderRole(liveMember)
   const createdAt = snowflakeToDate(userID) || profile?.accountCreatedAt || null
   const joinedAt = liveMember?.joinedAt ? new Date(liveMember.joinedAt) : (profile?.joinedAt || null)
   const timeoutUntil = liveMember?.communicationDisabledUntil ? new Date(liveMember.communicationDisabledUntil) : null

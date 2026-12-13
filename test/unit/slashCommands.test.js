@@ -198,10 +198,11 @@ test('setcmd text command registers the current slashcommandconstants definition
   assert.equal(globalEdited.length, commands.length)
 })
 
-test('eventmiddleware handles raw messageDeleteBulk payloads and voiceChannelSwitch guild checks without crashing', async () => {
+test('eventmiddleware lets messageDeleteBulk reach DB cleanup while gating unconfigured voiceChannelSwitch', async () => {
   const middleware = require('../../src/bot/modules/eventmiddleware')
   const listeners = {}
-  let handled = 0
+  let bulkHandled = 0
+  let voiceHandled = 0
   global.bot = {
     user: { id: 'bot' },
     guildSettingsCache: {
@@ -212,12 +213,13 @@ test('eventmiddleware handles raw messageDeleteBulk payloads and voiceChannelSwi
     getChannel: () => null,
     on: (name, fn) => { listeners[name] = fn }
   }
-  await middleware({ name: 'messageDeleteBulk', handle: async () => { handled++ } }, 'on')
-  await middleware({ name: 'voiceChannelSwitch', handle: async () => { handled++ } }, 'on')
+  await middleware({ name: 'messageDeleteBulk', handle: async () => { bulkHandled++ } }, 'on')
+  await middleware({ name: 'voiceChannelSwitch', handle: async () => { voiceHandled++ } }, 'on')
   await listeners.messageDeleteBulk([])
   await listeners.messageDeleteBulk([{ id: '1', guildID: 'g1' }])
   await listeners.voiceChannelSwitch({ id: 'u1', guild: { id: 'g1' } }, { id: 'c2', guild: { id: 'g1' } }, { id: 'c1', guild: { id: 'g1' } })
-  assert.equal(handled, 0, 'unconfigured guild events do not bypass middleware or crash on raw payloads')
+  assert.equal(bulkHandled, 2, 'messageDeleteBulk always runs so stored messages and mention_logs are purged even without bulk-delete logging')
+  assert.equal(voiceHandled, 0, 'unconfigured voiceChannelSwitch is gated by middleware')
 })
 
 test('a slash command that throws never leaves the user on "thinking…"', async () => {

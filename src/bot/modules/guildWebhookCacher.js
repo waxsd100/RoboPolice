@@ -7,7 +7,7 @@ const UNKNOWN_CHANNEL = 10003
 
 // Stops logging to a channel that no longer exists.
 async function forgetLogChannel (guildID, channelID) {
-  await global.redis.del(`webhook-${channelID}`)
+  await webhookCache.deleteWebhook(channelID)
   global.bot.guildSettingsCache[guildID]?.clearEventByID(channelID)
   await clearEventByID(guildID, channelID)
   await cacheGuild(guildID)

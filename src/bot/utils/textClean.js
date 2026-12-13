@@ -83,4 +83,14 @@ function cleanSummary (text) {
   return items.join('\n')
 }
 
-module.exports = { withoutCharCount, cleanSummary, fmtSeconds }
+// Truncates a string to at most `max` UTF-16 code units with an ellipsis, avoiding split surrogate pairs.
+function clamp (str, max) {
+  const s = String(str ?? '')
+  if (s.length <= max) return s
+  let cut = s.slice(0, max - 1)
+  const last = cut.charCodeAt(cut.length - 1)
+  if (last >= 0xD800 && last <= 0xDBFF) cut = cut.slice(0, -1)
+  return `${cut}…`
+}
+
+module.exports = { withoutCharCount, cleanSummary, fmtSeconds, clamp }

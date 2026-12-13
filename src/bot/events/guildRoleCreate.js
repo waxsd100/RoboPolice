@@ -1,4 +1,5 @@
 const send = require('../modules/webhooksender')
+const { isRecentSnowflake } = require('../utils/snowflake')
 
 module.exports = {
   name: 'guildRoleCreate',
@@ -32,7 +33,7 @@ module.exports = {
         ? await guild.getAuditLog({ limit: 5, actionType: 30 }).catch(() => ({ entries: [], users: [] }))
         : { entries: [], users: [] }
       const entries = Array.isArray(logs?.entries) ? logs.entries : []
-      const log = entries.find(e => e.targetID === role.id && (new Date().getTime() - new Date((e.id / 4194304) + 1420070400000).getTime()) < 3000)
+      const log = entries.find(e => e.targetID === role.id && isRecentSnowflake(e.id, 3000))
       if (log) {
         const perp = log.user
         if (!perp) return await send(guildRoleCreateEvent)

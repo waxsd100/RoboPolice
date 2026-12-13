@@ -1,20 +1,25 @@
 const fs = require('fs')
 const path = require('path')
 const Eris = require('eris')
+const { NewsThreadChannel, PrivateThreadChannel, PublicThreadChannel } = Eris
 const { EMBED_COLORS } = require('../utils/constants')
 const { getEmbedFooter, getAuthorField } = require('../utils/embeds')
-const { NewsThreadChannel, PrivateThreadChannel, PublicThreadChannel } = require('eris')
 const { isCreator } = require('../utils/creatorIds')
 const { hasStaffAccess } = require('../utils/staffAccess')
 const { langOf, pick } = require('../utils/i18n') // also keeps each interaction's language
 const { formatPermissions } = require('../utils/displayLabels')
 
-let slashCommands = fs.readdirSync(path.resolve('src', 'bot', 'slashcommands')).map(filename => {
-  return require(path.resolve('src', 'bot', 'slashcommands', filename))
-})
+const SLASH_COMMANDS_DIR = path.resolve(__dirname, '../slashcommands')
+
+function loadSlashCommands () {
+  return fs.readdirSync(SLASH_COMMANDS_DIR)
+    .filter(filename => filename.endsWith('.js'))
+    .map(filename => require(path.join(SLASH_COMMANDS_DIR, filename)))
+}
+
+let slashCommands = loadSlashCommands()
 
 const waitingCustomIDs = new Map()
-const waitingTimeouts = new Map()
 
 const LOADING_FLAG = 1 << 7 // a deferred reply still showing "thinking…"
 
@@ -77,23 +82,7 @@ async function replyCommandFailure (interaction, state = null) {
   } catch (_) {}
 }
 
-function safePermissionsOf (channel, memberOrId) {
-  if (typeof channel?.permissionsOf !== 'function') return null
-  const id = typeof memberOrId === 'string'
-    ? memberOrId
-    : (memberOrId?.user?.id || memberOrId?.id)
-  if (id) {
-    try {
-      const perms = channel.permissionsOf(id)
-      if (perms) return perms
-    } catch (_) {}
-  }
-  try {
-    return channel.permissionsOf(memberOrId) || null
-  } catch (_) {
-    return null
-  }
-}
+const { safePermissionsOf } = require('../utils/permissions')
 
 function replyComponentNotice (interaction, content) {
   if (typeof interaction.createMessage !== 'function') return Promise.resolve()
@@ -108,7 +97,7 @@ module.exports = {
   type: 'on',
   safePermissionsOf,
   handle (interaction) {
-    return new Promise((resolve, reject) => { // why use a promise? awaitCustomID and handle are still sync and can share the timeout/callback maps nicely?
+    return new Promise((resolve, reject) => {
       if (interaction.applicationID !== global.bot.user.id) {
         resolve()
         return
@@ -131,7 +120,6 @@ module.exports = {
           }
           waitingCustomIDs.delete(customID)
           clearTimeout(entry.timer)
-          waitingTimeouts.delete(customID)
           Promise.resolve()
             .then(() => typeof interaction.acknowledge === 'function' ? interaction.acknowledge() : undefined)
             .catch(() => {})
@@ -160,13 +148,19 @@ module.exports = {
           resolve()
           return
         }
-        if (cmdName === 'reloadinteractions' && actorUser && isCreator(actorUser.id)) {
-          fs.readdirSync(path.resolve('src', 'bot', 'slashcommands')).forEach(filename => {
-            delete require.cache[require.resolve(path.resolve('src', 'bot', 'slashcommands', filename))]
+        if (cmdName === 'reloadinteractions') {
+          if (!actorUser || !isCreator(actorUser.id)) {
+            interaction.createMessage({
+              content: pick(interaction, { ja: 'このコマンドはBOT開発者専用です。', en: 'This command is only for the bot\'s developers.' }),
+              flags: Eris.Constants.MessageFlags.EPHEMERAL
+            }).catch(() => {})
+            resolve()
+            return
+          }
+          fs.readdirSync(SLASH_COMMANDS_DIR).filter(f => f.endsWith('.js')).forEach(filename => {
+            delete require.cache[require.resolve(path.join(SLASH_COMMANDS_DIR, filename))]
           })
-          slashCommands = fs.readdirSync(path.resolve('src', 'bot', 'slashcommands')).map(filename => {
-            return require(path.resolve('src', 'bot', 'slashcommands', filename))
-          })
+          slashCommands = loadSlashCommands()
           interaction.createMessage({ content: '🆗 reloaded slash commands', flags: Eris.Constants.MessageFlags.EPHEMERAL }).catch(() => {})
           resolve()
           return
@@ -307,26 +301,26 @@ module.exports = {
   },
   // Stops waiting for `id` without settling its promise, e.g. for the buttons that were not pressed.
   cancelCustomID (id) {
-    clearTimeout(waitingTimeouts.get(id))
-    waitingTimeouts.delete(id)
-    waitingCustomIDs.delete(id)
+    const entry = waitingCustomIDs.get(id)
+    if (entry) {
+      clearTimeout(entry.timer)
+      waitingCustomIDs.delete(id)
+    }
   },
   awaitCustomID (id, userIDToLock, timeoutMs = 60000) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         waitingCustomIDs.delete(id)
-        waitingTimeouts.delete(id)
         reject(new Error(`Custom ID ${id} did not receive a response.`))
       }, timeoutMs)
       timer.unref?.()
-      waitingTimeouts.set(id, timer)
       waitingCustomIDs.set(id, {
         userID: userIDToLock,
         timer,
         run: (...toReturn) => {
-          if (waitingTimeouts.has(id)) {
-            clearTimeout(waitingTimeouts.get(id))
-            waitingTimeouts.delete(id)
+          const current = waitingCustomIDs.get(id)
+          if (current) {
+            clearTimeout(current.timer)
             waitingCustomIDs.delete(id)
           }
           resolve(...toReturn)

@@ -1,6 +1,7 @@
 const send = require('../modules/webhooksender')
 const altDetector = require('../modules/altDetector')
 const crossServerBan = require('../modules/crossServerBan')
+const { isRecentSnowflake } = require('../utils/snowflake')
 
 module.exports = {
   name: 'guildBanAdd',
@@ -52,14 +53,7 @@ module.exports = {
         })
         return
       }
-      const log = logs.entries.find(e => {
-        if (e.targetID !== user.id) return false
-        try {
-          return Date.now() - (Number(BigInt(e.id) >> 22n) + 1420070400000) < 60000
-        } catch (_) {
-          return false
-        }
-      })
+      const log = logs.entries.find(e => e.targetID === user.id && isRecentSnowflake(e.id, 60000))
       if (!log) {
         global.logger.warn(`Guild Ban Add on ${guild.name} (${guild.id}) was not able to match a log.`)
         await send(guildBanAddEvent)

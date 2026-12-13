@@ -1,5 +1,6 @@
 const send = require('../modules/webhooksender')
 const escape = require('markdown-escape')
+const { snowflakeToMs, isRecentSnowflake } = require('../utils/snowflake')
 const CHANNEL_TYPE_MAP = {
   0: 'テキストチャンネル',
   2: 'ボイスチャンネル',
@@ -30,16 +31,6 @@ function getAuditLogSafe (guild, query) {
   return guild.getAuditLog(query).catch(() => ({ entries: [], users: [] }))
 }
 
-const canUseExternal = guild => {
-  const logChannelID = global.bot.guildSettingsCache[guild.id]?.event_logs?.channelUpdate
-  if (logChannelID) {
-    const logChannel = global.bot.getChannel(logChannelID)
-    const permOverwrite = !!logChannel?.permissionOverwrites?.get?.(guild.id)?.json?.useExternalEmojis
-    if (permOverwrite) return true
-  }
-  return !!guild.roles?.get?.(guild.id)?.permissions?.json?.useExternalEmojis
-}
-
 // How old an audit log entry may be and still be taken as the cause of the update just received.
 const AUDIT_LOG_FRESH_MS = 10000
 
@@ -52,19 +43,19 @@ module.exports = {
     if (channel.position !== oldChannel.position) return // flawed logic
     const guildSettings = global.bot.guildSettingsCache[channel.guild.id]
     if (guildSettings?.isChannelIgnored?.(channel.id)) return
+    const createdMs = snowflakeToMs(channel.id)
     const channelUpdateEvent = {
       guildID: channel.guild.id,
       eventName: 'channelUpdate',
       embeds: [{
         author: {
-          name: '不明なユーザー',
-          icon_url: 'https://logger.bot/staticfiles/red-x.png'
+          name: '不明なユーザー'
         },
         color: 0x03d3fc,
         description: `${CHANNEL_TYPE_MAP[channel.type] ? CHANNEL_TYPE_MAP[channel.type] : '非対応のチャンネル'} <#${channel.id}> が更新されました (${escape(channel.name || '')})`,
         fields: [{
           name: '作成日時',
-          value: `<t:${Math.round(((channel.id / 4194304) + 1420070400000) / 1000)}:F>`,
+          value: createdMs !== null ? `<t:${Math.round(createdMs / 1000)}:F>` : '不明',
           inline: true
         }]
       }]
@@ -93,7 +84,7 @@ module.exports = {
     // A recent entry only: without the age check, a change the audit log does not record (or
     // records late) was pinned on whoever last changed this channel, with that older change's
     // before/after shown as this one's.
-    const log = entries.find(e => e.targetID === channel.id && Date.now() - ((e.id / 4194304) + 1420070400000) < AUDIT_LOG_FRESH_MS)
+    const log = entries.find(e => e.targetID === channel.id && isRecentSnowflake(e.id, AUDIT_LOG_FRESH_MS))
     const user = log?.user
     if (user?.bot && !guildSettings?.isLogBots?.()) return
 
@@ -211,15 +202,15 @@ module.exports = {
               const hasOld = Object.prototype.hasOwnProperty.call(oldOverwrite.json, perm)
               if (hasNew && hasOld) {
                 if (newOverwrite.json[perm] === true && oldOverwrite.json[perm] === false) {
-                  fields[counter].value += `\n${canUseExternal(channel.guild) ? '<:onswitch:1223589267398328402>' : 'ALLOW'} ${perm}`
+                  fields[counter].value += `\n✅ ${perm}`
                 } else if (newOverwrite.json[perm] === false && oldOverwrite.json[perm] === true) {
-                  fields[counter].value += `\n${canUseExternal(channel.guild) ? '<:offswitch:1223589245827154082>' : 'DENY'} ${perm}`
+                  fields[counter].value += `\n❌ ${perm}`
                 }
               } else if (hasNew && !hasOld) {
                 if (newOverwrite.json[perm]) {
-                  fields[counter].value += `\n${canUseExternal(channel.guild) ? '<:onswitch:1223589267398328402>' : 'ALLOW'} ${perm}`
+                  fields[counter].value += `\n✅ ${perm}`
                 } else {
-                  fields[counter].value += `\n${canUseExternal(channel.guild) ? '<:offswitch:1223589245827154082>' : 'DENY'} ${perm}`
+                  fields[counter].value += `\n❌ ${perm}`
                 }
               } else if (!hasNew && hasOld) {
                 fields[counter].value += `\n⚖️ neutral/inherit ${perm}`
@@ -268,9 +259,6 @@ function transformAuditLogEntry (nameOfKey, before, after) {
   switch (nameOfKey) {
     case 'nsfw': {
       return { before: before ? 'enabled' : 'disabled', after: after ? 'enabled' : 'disabled' }
-    }
-    case 'topic': {
-      return { before: before ? escape(before.replace(/~/g, '\\~'), ['angle brackets']) : '<トピック未設定>', after: after ? escape(after.replace(/~/g, '\\~'), ['angle brackets']) : '<トピック未設定>' }
     }
     case 'rate_limit_per_user': {
       return { before: `${before} second(s)`, after: `${after} seconds` }

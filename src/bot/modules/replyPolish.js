@@ -10,7 +10,7 @@
 //
 // Only chat replies, and not those of the stronger model (stories and other long writing, whose
 // style is the work itself). Anything that goes wrong leaves the reply as it was.
-// REPLY_POLISH=false turns it off.
+// Off by default; REPLY_POLISH=true turns it on.
 const prompts = require('../utils/prompts')
 const fs = require('fs')
 const path = require('path')

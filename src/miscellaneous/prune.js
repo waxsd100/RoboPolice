@@ -13,10 +13,8 @@ function getPool () {
 //
 // Two ways to run it, pick one (running both is harmless, just redundant):
 //   - In-process: the bot schedules this itself on the worker owning shard 0. This is the default.
-//   - Railway Cron: add a second service on this repo with start command
-//       node src/miscellaneous/prune.js
-//     a cron schedule, and the same PG* variables, then set PRUNE_EXTERNAL=true on the bot service
-//     so it stops scheduling its own sweep.
+//   - External CronJob: run `node src/miscellaneous/prune.js` on a schedule with the same PG*
+//     variables, and set PRUNE_EXTERNAL=true on the bot service so it stops scheduling its own sweep.
 //
 // Deletion is batched: on a busy server the first run can face millions of rows, and one unbounded
 // DELETE would hold a long transaction open and bloat the table.
@@ -30,10 +28,10 @@ let sweeping = false
 async function prune () {
   const days = getRetentionDays()
   // No MESSAGE_HISTORY_DAYS configured means retention is unlimited by design, not an error: a
-  // deployment can deliberately keep messages forever. Prune nothing rather than failing, so a
-  // Railway Cron job (or a direct `node prune.js`) run without it set is a clean no-op, not a
+  // deployment can deliberately keep messages forever. Prune nothing rather than failing, so an
+  // external cron job (or a direct `node prune.js`) run without it set is a clean no-op, not a
   // recurring failure.
-  if (!days) return { deleted: 0, mentionLogsDeleted: 0, days: null }
+  if (!days) return { deleted: 0, mentionLogsDeleted: 0, altSnapshotsDeleted: 0, days: null }
   const pool = getPool()
   let deleted = 0
   for (let i = 0; i < MAX_BATCHES_PER_RUN; i++) {
@@ -75,9 +73,9 @@ async function sweep () {
   if (sweeping) return
   sweeping = true
   try {
-    const { deleted, mentionLogsDeleted, days } = await prune()
-    if (deleted > 0 || mentionLogsDeleted > 0) {
-      const msg = `[PRUNE]: Deleted ${deleted.toLocaleString()} message rows and ${mentionLogsDeleted.toLocaleString()} mention_logs rows older than ${days} days.`
+    const { deleted, mentionLogsDeleted, altSnapshotsDeleted, days } = await prune()
+    if (deleted > 0 || mentionLogsDeleted > 0 || altSnapshotsDeleted > 0) {
+      const msg = `[PRUNE]: Deleted ${deleted.toLocaleString()} message rows, ${mentionLogsDeleted.toLocaleString()} mention_logs rows, and ${altSnapshotsDeleted.toLocaleString()} alt_message_snapshots rows older than ${days} days.`
       global.logger.info(msg)
       global.webhook.generic(msg)
     }
@@ -108,11 +106,11 @@ async function main () {
   const pool = getPool()
   let exitCode = 0
   try {
-    const { deleted, mentionLogsDeleted, days } = await prune()
+    const { deleted, mentionLogsDeleted, altSnapshotsDeleted, days } = await prune()
     if (days === null) {
       console.log('[PRUNE]: MESSAGE_HISTORY_DAYS is not set. Message retention is unlimited: nothing to prune.')
     } else {
-      console.log(`[PRUNE]: Deleted ${deleted.toLocaleString()} message rows and ${mentionLogsDeleted.toLocaleString()} mention_logs rows older than ${days} days.`)
+      console.log(`[PRUNE]: Deleted ${deleted.toLocaleString()} message rows, ${mentionLogsDeleted.toLocaleString()} mention_logs rows, and ${altSnapshotsDeleted.toLocaleString()} alt_message_snapshots rows older than ${days} days.`)
     }
   } catch (e) {
     console.error(`[PRUNE]: ${e.message}`)

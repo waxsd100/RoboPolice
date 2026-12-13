@@ -8,7 +8,7 @@
 // BACKFILL_CHANNELS=false turns that off. By hand: node src/miscellaneous/backfillChannels.js
 // (npm run backfill-channels). Safe to stop and run again: it only touches rows whose channel is
 // still unknown.
-const DISCORD_EPOCH = 1420070400000n
+const { DISCORD_EPOCH_BIGINT: DISCORD_EPOCH } = require('../bot/utils/snowflake')
 const API = 'https://discord.com/api/v10'
 // Channel types whose messages can be read: text, voice, announcement, stage, and threads.
 const WITH_MESSAGES = new Set([0, 2, 5, 13, 10, 11, 12])

@@ -16,7 +16,7 @@ module.exports = {
     }
     try {
       const isLoggingBots = await toggleLogBots(interaction.guildID)
-      interaction.createMessage({
+      return interaction.createMessage({
         embeds: [{
           description: isLoggingBots
             ? pick(interaction, { ja: 'BOT が送ったメッセージの編集・削除もログに __出す__ ようにしました。', en: 'Edits and deletions of bots\' messages are now __logged__.' })
@@ -28,7 +28,7 @@ module.exports = {
       }).catch(() => {})
     } catch (e) {
       global.logger.error(e)
-      interaction.createMessage({
+      return interaction.createMessage({
         embeds: [{
           title: pick(interaction, { ja: 'エラー', en: 'Error' }),
           description: pick(interaction, { ja: 'logbots を切り替えられませんでした。もう一度お試しください。', en: 'Could not change logbots. Please try again.' }),

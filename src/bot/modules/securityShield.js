@@ -99,9 +99,7 @@ function findDangerousAttachments (attachments) {
 // to process memory if Redis is unreachable: the cap limits cost and must never block moderation.
 const AI_QUOTA_TTL_SECONDS = 2 * 24 * 60 * 60
 
-function jstDay (now = Date.now()) {
-  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Tokyo' }).format(new Date(now))
-}
+const { jstDay } = require('../utils/time')
 
 const aiQuota = {
   memory: new Map(), // `${guildID}:${YYYY-MM-DD}` -> number

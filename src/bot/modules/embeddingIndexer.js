@@ -78,10 +78,6 @@ function plainText (stored) {
 
 let verifiedMessageModel = null
 let verifiedResetFn = null
-function resetVerifiedMessageModel () {
-  verifiedMessageModel = null
-  verifiedResetFn = null
-}
 
 // Embeds the newest messages not handled yet, after sending those embedded by another model back
 // to be done again. Resolves to how many were embedded.
@@ -235,4 +231,4 @@ function startIndexer () {
   return setInterval(runOnce, minutes * 60 * 1000)
 }
 
-module.exports = { MAX_BATCH_HOURS, startIndexer, runOnce, indexVideos, indexMessages, resetVerifiedMessageModel, batchPastMessages, batchAfterHours, cleanseMessages, cleanse, messageEmbeddingsEnabled, videoText, hashOf }
+module.exports = { MAX_BATCH_HOURS, startIndexer, runOnce, indexVideos, indexMessages, batchPastMessages, batchAfterHours, cleanseMessages, cleanse, messageEmbeddingsEnabled, videoText, hashOf }

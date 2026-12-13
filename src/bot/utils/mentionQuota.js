@@ -97,23 +97,7 @@ function flexAt (limits = {}) {
   return percent / 100
 }
 
-const DEFAULT_OP_TIMEOUT_MS = 3000
-
-function opTimeoutMs () {
-  const n = Number(process.env.REDIS_OP_TIMEOUT_MS)
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_OP_TIMEOUT_MS
-}
-
-function withTimeout (promise) {
-  const ms = opTimeoutMs()
-  let timer
-  const timeout = new Promise((resolve, reject) => {
-    // Keep the timer ref'd so the timeout still fires if nothing else holds the event loop;
-    // finally() clears it as soon as the operation settles.
-    timer = setTimeout(() => reject(new Error(`Redis operation timed out after ${ms}ms`)), ms)
-  })
-  return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer))
-}
+const { withTimeout } = require('./aiCache')
 
 // Whether `userID` may have a mention answered now, in a server with `limits` (its own, see
 // windowLimit). Resolves to { allowed, flex } (flex: past the share where it slows down to Flex,

@@ -134,13 +134,6 @@ function canDecide () {
   return geminiDecisionUsable()
 }
 
-function geminiDecisionHeaders () {
-  const headers = { 'Content-Type': 'application/json', ...require('./aiGateway').gatewayAuthHeaders() }
-  if (process.env.GEMINI_API_KEY) headers['x-goog-api-key'] = process.env.GEMINI_API_KEY
-  if (process.env.CLOUDFLARE_AI_GATEWAY_BYOK_ALIAS) headers['cf-aig-byok-alias'] = process.env.CLOUDFLARE_AI_GATEWAY_BYOK_ALIAS
-  return headers
-}
-
 // Sends a single System-1 decision query directly to Google's Decisions API (`POST /v1beta/decisions`).
 // `state` may be a plain string or an array of multimodal content blocks (text / image).
 async function callGeminiDecision (state, questions, options = {}) {
@@ -148,13 +141,13 @@ async function callGeminiDecision (state, questions, options = {}) {
   const normalized = normalizeDecisionInput(state, options.maxStateChars || MAX_STATE_CHARS)
   if (!normalized || !questions || typeof questions !== 'object' || !Object.keys(questions).length) return null
   const model = geminiDecisionModel()
-  const { gatewayURL } = require('./aiGateway')
+  const { gatewayURL, geminiHeaders } = require('./aiGateway')
   const url = gatewayURL('google-ai-studio/v1beta/decisions')
   const timeout = options.timeoutMs || timeoutMs()
   try {
     const res = await fetch(url, {
       method: 'POST',
-      headers: geminiDecisionHeaders(),
+      headers: geminiHeaders(),
       body: JSON.stringify({ model, input: normalized, questions }),
       signal: AbortSignal.timeout(timeout)
     })
@@ -196,10 +189,6 @@ async function callGeminiDecision (state, questions, options = {}) {
     global.logger?.debug?.(`[GEMINI-DECISION]: /v1beta/decisions request failed, falling back: ${e.message}`)
     return null
   }
-}
-
-async function decideState (state, questions, options = {}) {
-  return callGeminiDecision(state, questions, options)
 }
 
 function scoreToThinkingLevel (score, intent) {
@@ -268,7 +257,7 @@ async function classifyMentionRequest (request, referencedText = '', channelCont
     : reqClean
 
   // The questions are in prompts/sokudan/mention.md (with the notes on how to write them).
-  const data = await decideState(state, MENTION_QUESTIONS())
+  const data = await callGeminiDecision(state, MENTION_QUESTIONS())
   if (!data?.answers) return null
 
   const intentAns = data.answers.intent
@@ -315,7 +304,7 @@ async function detectRefusalReply (text, requestText = '') {
     ? `依頼メッセージ:\n${reqClean}\n\nBOTの返事:\n${replyClean}`
     : cleaned
 
-  const data = await decideState(state, REFUSAL_QUESTIONS())
+  const data = await callGeminiDecision(state, REFUSAL_QUESTIONS())
   const prob = Number.isFinite(data?.answers?.refusal?.noul) ? data.answers.refusal.noul : 0
   const threshold = boolThreshold('GEMINI_DECISION_REFUSAL_THRESHOLD', DEFAULT_REFUSAL_THRESHOLD)
   return {
@@ -333,7 +322,7 @@ async function detectStiffAiReply (text) {
   const cleaned = cleanState(text, MAX_STATE_CHARS)
   if (!cleaned) return null
 
-  const data = await decideState(cleaned, STIFFNESS_QUESTIONS())
+  const data = await callGeminiDecision(cleaned, STIFFNESS_QUESTIONS())
   if (!data?.answers) return null
 
   const score = Number.isFinite(data.answers.stiffness?.score) ? data.answers.stiffness.score : null
@@ -357,7 +346,7 @@ async function detectStiffAiReply (text) {
 // calibrated fallback when generative Gemini is unavailable or rate-limited).
 async function screenAltCandidate (input, options = {}) {
   if (!canDecide()) return null
-  const data = await decideState(input, ALT_QUESTIONS(), {
+  const data = await callGeminiDecision(input, ALT_QUESTIONS(), {
     maxStateChars: options.maxStateChars || MAX_ALT_TEXT_CHARS,
     timeoutMs: options.timeoutMs || Math.max(timeoutMs(), 8000)
   })
@@ -421,7 +410,7 @@ async function screenAltCandidate (input, options = {}) {
 // ($0.10/1M input tokens, $0 output tokens). Returns `null` when unavailable.
 async function classifyModerationRisk (input, options = {}) {
   if (!canDecide()) return null
-  const data = await decideState(input, MODERATION_QUESTIONS(), {
+  const data = await callGeminiDecision(input, MODERATION_QUESTIONS(), {
     maxStateChars: options.maxStateChars || 1600,
     timeoutMs: options.timeoutMs || Math.max(timeoutMs(), 6000),
     returnSafetyBlock: true
@@ -474,7 +463,7 @@ async function classifyEditTrap (oldText, newText, options = {}) {
   const agePart = Number.isFinite(options.ageSec) ? `投稿からの経過時間: ${Math.floor(options.ageSec)}秒\n` : ''
   const state = `${agePart}編集前:\n${oldClean}\n\n編集後:\n${newClean}`
 
-  const data = await decideState(state, EDIT_TRAP_QUESTIONS(), {
+  const data = await callGeminiDecision(state, EDIT_TRAP_QUESTIONS(), {
     maxStateChars: 1400,
     timeoutMs: options.timeoutMs || timeoutMs()
   })
@@ -512,7 +501,6 @@ module.exports = {
   boolThreshold,
   polishScoreThreshold,
   callGeminiDecision,
-  decideState,
   scoreToThinkingLevel,
   classifyMentionRequest,
   detectRefusalReply,

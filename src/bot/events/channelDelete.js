@@ -1,4 +1,5 @@
 const send = require('../modules/webhooksender')
+const { snowflakeToMs, isRecentSnowflake } = require('../utils/snowflake')
 const CHANNEL_TYPE_MAP = {
   0: 'テキストチャンネル',
   2: 'ボイスチャンネル',
@@ -13,13 +14,13 @@ module.exports = {
   type: 'on',
   handle: async channel => {
     if (!channel?.guild || channel.type === 1 || channel.type === 3) return
+    const createdMs = snowflakeToMs(channel.id)
     const channelDeleteEvent = {
       guildID: channel.guild.id,
       eventName: 'channelDelete',
       embeds: [{
         author: {
-          name: '不明なユーザー',
-          icon_url: 'https://logger.bot/staticfiles/red-x.png'
+          name: '不明なユーザー'
         },
         description: `${CHANNEL_TYPE_MAP[channel.type] ? CHANNEL_TYPE_MAP[channel.type] : 'Unsupported channel type'} が削除されました (${channel.name})`,
         fields: [{
@@ -27,7 +28,7 @@ module.exports = {
           value: channel.name || '不明'
         }, {
           name: '作成日時',
-          value: `<t:${Math.round(((channel.id / 4194304) + 1420070400000) / 1000)}:F>`
+          value: createdMs !== null ? `<t:${Math.round(createdMs / 1000)}:F>` : '不明'
         },
         {
           name: '位置',
@@ -38,17 +39,6 @@ module.exports = {
         }],
         color: 3553599
       }]
-    }
-    let lastCachedMessage = channel.lastMessageID ? await global.redis.get(channel.lastMessageID).catch(() => null) : null
-    if (lastCachedMessage) {
-      try {
-        lastCachedMessage = JSON.parse(lastCachedMessage)
-        const user = global.bot.users.get(lastCachedMessage.userID)
-        channelDeleteEvent.embeds[0].fields.push({
-          name: '最後のメッセージ',
-          value: `Author: **${user ? `${user.username}#${user.discriminator}` : lastCachedMessage.userID}**\n${lastCachedMessage.content}`
-        })
-      } catch (_) {}
     }
     if (channel.permissionOverwrites?.size) {
       channel.permissionOverwrites.forEach(overwrite => {
@@ -68,7 +58,7 @@ module.exports = {
       ? await channel.guild.getAuditLog({ limit: 5, actionType: 12 }).catch(() => ({ entries: [], users: [] }))
       : { entries: [], users: [] }
     const entries = Array.isArray(logs?.entries) ? logs.entries : []
-    const log = entries.find(e => e.targetID === channel.id && Date.now() - ((e.id / 4194304) + 1420070400000) < 3000)
+    const log = entries.find(e => e.targetID === channel.id && isRecentSnowflake(e.id, 3000))
     if (log) { // if the audit log is less than 3 seconds off
       const user = log.user
       if (user?.bot && !global.bot.guildSettingsCache[channel.guild.id]?.isLogBots?.()) return

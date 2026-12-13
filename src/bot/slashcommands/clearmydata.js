@@ -1,5 +1,5 @@
 const Eris = require('eris')
-const { getAuthorField } = require('../utils/embeds.js')
+const { getAuthorField, getEmbedFooter } = require('../utils/embeds.js')
 const { LEGAL_LINKS, SUPPORT_SERVER_URL } = require('../utils/constants.js')
 const { retentionDeletionClause } = require('../utils/retention.js')
 const { langOf, pick } = require('../utils/i18n')
@@ -8,7 +8,7 @@ module.exports = {
   name: 'clearmydata',
   func: async interaction => {
     const lang = langOf(interaction)
-    interaction.createMessage({
+    return interaction.createMessage({
       embeds: [{
         title: pick(interaction, { ja: '対応が必要です', en: 'Action needed' }),
         description: pick(interaction, {
@@ -17,14 +17,11 @@ module.exports = {
         }),
         color: 16711680,
         timestamp: new Date(),
-        footer: {
-          icon_url: global.bot.user.avatarURL,
-          text: `${global.bot.user.username}#${global.bot.user.discriminator}`
-        },
+        footer: getEmbedFooter(global.bot.user),
         author: getAuthorField(interaction.member.user),
         fields: []
       }],
       flags: Eris.Constants.MessageFlags.EPHEMERAL
-    }).catch(() => { })
+    }).catch(() => {})
   }
 }

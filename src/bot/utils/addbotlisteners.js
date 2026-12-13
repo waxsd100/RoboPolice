@@ -7,10 +7,9 @@ let webhookErrorCount = 0
 let lastRetryAfter
 
 module.exports = () => {
-  global.bot.on('global-ratelimit-hit', timeLeft => { // using global. instead of just passing the bot instance is lazy
+  global.bot.on('global-ratelimit-hit', timeLeft => {
     global.webhook.error(`${new Date().toISOString()} [${cluster.worker.rangeForShard}] global ratelimit hit, time remaining: ${timeLeft}`)
     console.warn(`${new Date().toISOString()} [${cluster.worker.rangeForShard}] global ratelimit hit, time remaining: ${timeLeft}`)
-    global.redis.set('logger-global', timeLeft, 'EX', timeLeft)
   })
 
   global.bot.on('ratelimit-hit', info => {

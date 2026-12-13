@@ -23,8 +23,8 @@ const sokudan = require('../utils/sokudan')
 const untrusted = require('../utils/untrusted')
 const urlFetcher = require('../utils/urlFetcher')
 const zenoh = require('../../miscellaneous/zenoh')
+const { snowflakeToDate } = require('../utils/snowflake')
 
-const DISCORD_EPOCH = 1420070400000
 const MESSAGE_MILESTONES = [5, 15, 30]
 const SLEEPER_CHECK_MILESTONES = [10, 30]
 const MAX_COUNTER_ENTRIES = 10000
@@ -251,15 +251,6 @@ function alertCooldownHours () {
 
 function messageWatchDays () {
   return MESSAGE_WATCH_DAYS
-}
-
-function snowflakeToDate (id) {
-  if (!id || !/^\d{15,22}$/.test(String(id))) return null
-  try {
-    return new Date(Number(BigInt(String(id)) >> 22n) + DISCORD_EPOCH)
-  } catch (_) {
-    return null
-  }
 }
 
 function avatarUrlOf (obj) {

@@ -122,10 +122,7 @@ function validateRuleInput (input = {}, { existing = null } = {}) {
     return { error: 'enabled must be a boolean' }
   }
 
-  // `createdBy` is accepted as a legacy alias of `updatedBy`.
-  const updatedBy = normalizeActor(
-    input.updatedBy ?? input.updated_by ?? input.createdBy ?? input.created_by ?? existing?.updatedBy ?? null
-  )
+  const updatedBy = normalizeActor(input.updatedBy ?? input.updated_by ?? existing?.updatedBy ?? null)
 
   return {
     value: {
@@ -220,7 +217,7 @@ async function upsertRule (guildID, input = {}) {
   if (validated.error) throw Object.assign(new Error(validated.error), { status: 400 })
   const v = validated.value
   const gId = String(guildID)
-  await require('./read').getGuild(gId)
+  await require('./read').ensureGuild(gId)
   const { rows } = await pool.query(
     `INSERT INTO guild_server_tag_rules
        (guild_id, match_type, match_value, action, role_id, delay_min_sec, delay_max_sec, note, enabled, updated_by)
@@ -307,13 +304,10 @@ async function deleteRuleByMatch (guildID, matchType, matchValue) {
 }
 
 module.exports = {
-  MATCH_TYPES,
   ACTIONS,
   DEFAULT_DELAY_MIN_SEC,
   DEFAULT_DELAY_MAX_SEC,
   MAX_DELAY_SEC,
-  MAX_NOTE_LEN,
-  MAX_TAG_TEXT_LEN,
   SNOWFLAKE_RE,
   parseRoleId: parseSnowflake,
   normalizeMatchValue,

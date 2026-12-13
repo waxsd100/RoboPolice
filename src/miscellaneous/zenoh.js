@@ -2,8 +2,8 @@
 // When ZENOH_REST_URL is unset, all exports gracefully act as no-ops / disabled.
 const crypto = require('crypto')
 
-const VALID_KINDS = new Set(['alt-alert', 'cross-ban', 'ai-log', 'member', 'live'])
-const VALID_SEVERITIES = new Set(['info', 'warn', 'high', 'ok'])
+const VALID_KINDS = new Set(['alt-alert', 'cross-ban', 'ai-log', 'member', 'live', 'security'])
+const VALID_SEVERITIES = new Set(['info', 'warn', 'high', 'critical', 'ok'])
 const SEGMENT_RE = /^[A-Za-z0-9_-]{1,64}$/
 const KEY_EXPR_RE = /^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/
 
@@ -79,20 +79,13 @@ function sanitizeMeta (meta) {
 }
 
 async function putJson (base, keyExpr, data, { fetchImpl = fetch, timeoutMs = publishTimeoutMs() } = {}) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  timer.unref?.()
-  try {
-    const res = await fetchImpl(`${base}/${keyExpr}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-      signal: controller.signal
-    })
-    return Boolean(res && res.ok)
-  } finally {
-    clearTimeout(timer)
-  }
+  const res = await fetchImpl(`${base}/${keyExpr}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+    signal: AbortSignal.timeout(timeoutMs)
+  })
+  return Boolean(res && res.ok)
 }
 
 async function publishEvent ({ guildId, kind, severity = 'info', title, summary = '', meta = {} } = {}, { fetchImpl = fetch } = {}) {
@@ -195,9 +188,6 @@ async function queryWorker (keyExpr, payload, { timeoutMs, fetchImpl = fetch, al
   const effectiveTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
     ? Number(timeoutMs)
     : queryTimeoutMs(keyExpr)
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), effectiveTimeout)
-  timer.unref?.()
 
   try {
     const res = await fetchImpl(`${base}/${keyExpr}`, {
@@ -207,7 +197,7 @@ async function queryWorker (keyExpr, payload, { timeoutMs, fetchImpl = fetch, al
         Accept: 'application/json'
       },
       body: JSON.stringify(payload ?? {}),
-      signal: controller.signal
+      signal: AbortSignal.timeout(effectiveTimeout)
     })
     if (!res || !res.ok) {
       recordWorkerFailure()
@@ -224,8 +214,6 @@ async function queryWorker (keyExpr, payload, { timeoutMs, fetchImpl = fetch, al
   } catch (_) {
     recordWorkerFailure()
     return null
-  } finally {
-    clearTimeout(timer)
   }
 }
 
@@ -259,22 +247,17 @@ async function fetchSnapshot ({ restUrl = restBaseUrl(), fetchImpl = fetch } = {
   const base = String(restUrl).replace(/\/+$/, '')
 
   const getJson = async pathExpr => {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), queryTimeoutMs())
-    timer.unref?.()
     try {
       const res = await fetchImpl(`${base}/${pathExpr}`, {
         method: 'GET',
         headers: { Accept: 'application/json' },
-        signal: controller.signal
+        signal: AbortSignal.timeout(queryTimeoutMs())
       })
       if (!res || !res.ok) return []
       const data = await res.json().catch(() => [])
       return Array.isArray(data) ? data : []
     } catch (_) {
       return []
-    } finally {
-      clearTimeout(timer)
     }
   }
 
@@ -568,8 +551,6 @@ function createEventHub ({ restUrl = restBaseUrl(), fetchImpl = fetch, pingInter
 }
 
 module.exports = {
-  VALID_KINDS,
-  VALID_SEVERITIES,
   isEnabled,
   isWorkerEnabled,
   restBaseUrl,
@@ -578,9 +559,7 @@ module.exports = {
   publishBotStatus,
   queryTimeoutMs,
   queryWorker,
-  fetchSnapshot,
   createEventHub,
   isWorkerOnline,
-  parseSseFrames,
   resetRuntimeState
 }

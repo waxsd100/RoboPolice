@@ -5,6 +5,8 @@ module.exports = {
   name: 'guildDelete',
   type: 'on',
   handle: async guild => {
+    if (!guild?.id) return
+    if (global.bot?.guildSettingsCache) delete global.bot.guildSettingsCache[guild.id]
     await deleteGuild(guild.id)
     await deleteGuildYouTube(guild.id)
   }

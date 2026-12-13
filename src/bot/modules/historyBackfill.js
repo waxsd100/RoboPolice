@@ -12,7 +12,7 @@
 // A channel that stopped at the limits is read on from where it stopped when they are widened later
 // (an earlier date, more days or more messages); one read to its start is not read again.
 // 100 messages a request, one request every
-// HISTORY_BACKFILL_DELAY_MS; where each channel got to is kept (message_backfill), so a restart goes
+// HISTORY_BACKFILL_DELAY_MS; where each channel got to is kept (channels.backfill_before_id / backfill_done), so a restart goes
 // on from there. Every worker does the servers it hosts, checking hourly for new channels and
 // servers that turned a message log on. HISTORY_BACKFILL=false turns it off.
 const { toStoredContent } = require('../../db/interfaces/postgres/create')

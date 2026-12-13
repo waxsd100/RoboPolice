@@ -1,18 +1,8 @@
 const send = require('../modules/webhooksender')
-const cacheGuild = require('../utils/cacheGuild')
 const arrayCompare = require('../utils/arraycompare')
 const markdownEscape = require('markdown-escape')
 const altDetector = require('../modules/altDetector')
-
-const canUseExternal = guild => {
-  const logChannelID = global.bot.guildSettingsCache[guild.id]?.event_logs?.guildMemberUpdate
-  if (logChannelID) {
-    const logChannel = global.bot.getChannel(logChannelID)
-    const permOverwrite = !!logChannel?.permissionOverwrites?.get?.(guild.id)?.json?.useExternalEmojis
-    if (permOverwrite) return true
-  }
-  return !!guild.roles?.get?.(guild.id)?.permissions?.json?.useExternalEmojis
-}
+const { isRecentSnowflake } = require('../utils/snowflake')
 
 module.exports = {
   name: 'guildMemberUpdate',
@@ -24,39 +14,34 @@ module.exports = {
     altDetector.onMemberUpdate(guild, member, oldMember).catch(e => {
       global.logger?.warn(`[ALT]: onMemberUpdate failed in ${guild.id}: ${e.message}`)
     })
-    if (!global.bot.guildSettingsCache[guild.id]) {
-      await cacheGuild(guild.id)
-    }
     const guildSettings = global.bot.guildSettingsCache[guild.id]
     if (!guildSettings) return
 
     if (oldMember && member.nick !== oldMember.nick) { // if member is cached and nick is different
       if (member.bot && !guildSettings.isLogBots()) return
       const newNickValue = `${member.nick ? member.nick : member.username}#${member.discriminator}`
-      if (newNickValue) {
-        const nickEvent = {
-          guildID: guild.id,
-          eventName: 'guildMemberNickUpdate',
-          embeds: [{
-            description: `${member.mention} ${member.nick ? `(現在: ${member.nick})` : ''} のニックネームが変更されました`,
-            fields: [
-              {
-                name: '変更後の名前',
-                value: newNickValue
-              },
-              {
-                name: '変更前の名前',
-                value: `${oldMember.nick ? oldMember.nick : member.username}#${member.discriminator}`
-              },
-              {
-                name: 'ID',
-                value: `\`\`\`ini\nユーザー = ${member.id}\`\`\``
-              }
-            ]
-          }]
-        }
-        await send(nickEvent)
+      const nickEvent = {
+        guildID: guild.id,
+        eventName: 'guildMemberNickUpdate',
+        embeds: [{
+          description: `${member.mention} ${member.nick ? `(現在: ${member.nick})` : ''} のニックネームが変更されました`,
+          fields: [
+            {
+              name: '変更後の名前',
+              value: newNickValue
+            },
+            {
+              name: '変更前の名前',
+              value: `${oldMember.nick ? oldMember.nick : member.username}#${member.discriminator}`
+            },
+            {
+              name: 'ID',
+              value: `\`\`\`ini\nユーザー = ${member.id}\`\`\``
+            }
+          ]
+        }]
       }
+      await send(nickEvent)
     } else if (oldMember?.pending && !member.pending && guild.features?.includes?.('MEMBER_VERIFICATION_GATE_ENABLED')) {
       const verifyEvent = {
         guildID: guild.id,
@@ -99,10 +84,9 @@ module.exports = {
     if (!canViewAuditLog) return
     const logs = await guild.getAuditLog({ limit: 5 }).catch(() => ({ entries: [], users: [] }))
     if (!logs?.entries?.[0]) return
-    const possibleRoleLog = logs.entries.find(e => e?.targetID === member.id && e.actionType === 25 && Date.now() - ((e.id / 4194304) + 1420070400000) < 3000)
-    const possibleTimeoutLog = logs.entries.find(e => e?.targetID === member.id && e.actionType === 24 && (e.before?.communication_disabled_until || e.after?.communication_disabled_until) && Date.now() - ((e.id / 4194304) + 1420070400000) < 3000)
+    const possibleRoleLog = logs.entries.find(e => e?.targetID === member.id && e.actionType === 25 && isRecentSnowflake(e.id, 3000))
+    const possibleTimeoutLog = logs.entries.find(e => e?.targetID === member.id && e.actionType === 24 && (e.before?.communication_disabled_until || e.after?.communication_disabled_until) && isRecentSnowflake(e.id, 3000))
     if (possibleRoleLog) {
-      possibleRoleLog.guild = []
       const user = possibleRoleLog.user
       if (user == null) return
       if (user.bot && !guildSettings.isLogBots()) return
@@ -122,7 +106,7 @@ module.exports = {
         roleColor = guild.roles?.get?.(removed[0].id)?.color
       }
       // Add a + or - emoji when roles are manipulated for a user, stringify it, and assign a field value to it.
-      let changeValue = `${added.map(role => `${canUseExternal(guild) ? '<:greenplus:1223588616786415646>' : '➕'} **${role.name}**`).join('\n')}${removed.map((role, i) => `${i === 0 && added.length !== 0 ? '\n' : ''}\n:x: **${role.name}**`).join('\n')}`
+      let changeValue = `${added.map(role => `➕ **${role.name}**`).join('\n')}${removed.map((role, i) => `${i === 0 && added.length !== 0 ? '\n' : ''}\n:x: **${role.name}**`).join('\n')}`
       if (!changeValue) return
       if (changeValue.length > 1024) {
         changeValue = changeValue.slice(0, 1021) + '...'

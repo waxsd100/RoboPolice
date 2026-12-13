@@ -11,18 +11,7 @@ const altDetector = require('../modules/altDetector')
 const tokenBombGuard = require('../modules/tokenBombGuard')
 const securityShield = require('../modules/securityShield')
 
-// markdown-escape is a single exported function, I probably don't need it as a node module lol
-
-function clampStr (str, maxLen) {
-  if (typeof str !== 'string') str = String(str ?? '')
-  if (str.length <= maxLen) return str
-  let cut = str.slice(0, maxLen - 1)
-  const lastCode = cut.charCodeAt(cut.length - 1)
-  if (lastCode >= 0xD800 && lastCode <= 0xDBFF) {
-    cut = cut.slice(0, -1)
-  }
-  return cut + '…'
-}
+const { clamp: clampStr } = require('../utils/textClean')
 
 module.exports = {
   name: 'messageUpdate',

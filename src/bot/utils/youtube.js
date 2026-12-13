@@ -123,21 +123,7 @@ function formatCount (value, unit = '') {
   return n >= 10000 ? `${comma}（${formatJaMyriad(n)}${unit}）` : comma
 }
 
-const JST_OFFSET_MS = 9 * 60 * 60 * 1000
-
-function formatJstDate (input) {
-  if (input === null || input === undefined || input === '') return null
-  const d = input instanceof Date ? input : new Date(input)
-  if (Number.isNaN(d.getTime())) return null
-  return new Date(d.getTime() + JST_OFFSET_MS).toISOString().slice(0, 10)
-}
-
-function formatJstIso (input) {
-  if (input === null || input === undefined || input === '') return null
-  const d = input instanceof Date ? input : new Date(input)
-  if (Number.isNaN(d.getTime())) return null
-  return `${new Date(d.getTime() + JST_OFFSET_MS).toISOString().slice(0, 19)}+09:00`
-}
+const { formatJstDate, formatJstIso } = require('./time')
 
 function toVideo (v) {
   return {

@@ -1,6 +1,12 @@
 const cluster = require('cluster')
 let reconnects = 0
 
+if (global._robopoliceDisconnectTimer) clearInterval(global._robopoliceDisconnectTimer)
+global._robopoliceDisconnectTimer = setInterval(() => {
+  reconnects = 0 // Reset reconnect loop counter
+}, 120000)
+global._robopoliceDisconnectTimer.unref?.()
+
 module.exports = {
   name: 'disconnect',
   type: 'on',
@@ -12,7 +18,3 @@ module.exports = {
     }
   }
 }
-
-setInterval(() => {
-  reconnects = 0 // Reset reconnect loop counter
-}, 120000)

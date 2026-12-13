@@ -15,6 +15,7 @@
   const LIVE_KIND_LABEL = {
     'alt-alert': ['別垢検知', 'badge-danger'],
     'cross-ban': ['他鯖BAN', 'badge-danger'],
+    security: ['セキュリティ防御', 'badge-danger'],
     'ai-log': ['AIログ', 'badge-info'],
     member: ['メンバー', 'badge-warn'],
     live: ['配信', 'badge-ok']
@@ -66,7 +67,6 @@
     knowledgeTab: 'facts',
     knowledgeFilter: { source: '', hasSummary: '', q: '', offset: 0 },
     settingsGuildId: '',
-    settingsData: null,
     live: {
       enabled: false,
       connected: false,
@@ -1355,7 +1355,6 @@
     state.settingsGuildId = targetGuild
 
     const data = await api(`/api/guilds/${encodeURIComponent(targetGuild)}/settings`)
-    state.settingsData = data
     const s = data.settings
     const meta = state.meta
     const channels = data.channels || []
@@ -2326,6 +2325,7 @@
       ['', 'すべて'],
       ['alt-alert', '別垢検知'],
       ['cross-ban', '他鯖BAN'],
+      ['security', 'セキュリティ防御'],
       ['ai-log', 'AIログ'],
       ['member', 'メンバー'],
       ['live', '配信']

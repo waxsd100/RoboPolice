@@ -38,10 +38,6 @@ module.exports = {
       global.logger?.warn?.(`[ALT]: onMessageDelete failed: ${e.message}`)
     })
 
-    const evict = messageBatcher.evictMessage || messageBatcher.removeMessage
-    if (typeof evict === 'function') {
-      evict(message.id)
-    }
     try {
       await deleteMessage(message.id)
     } catch (e) {
@@ -73,7 +69,7 @@ module.exports = {
       embeds: [{
         author: {
           name: cachedUser ? `${cachedUser.username}#${cachedUser.discriminator} ${nick ? `(${nick})` : ''}` : `不明なユーザー <@${cachedMessage.author_id}>`,
-          icon_url: cachedUser ? cachedUser.avatarURL : 'https://logger.bot/staticfiles/red-x.png'
+          ...(cachedUser?.avatarURL ? { icon_url: cachedUser.avatarURL } : {})
         },
         description: `<#${message.channel.id}> でメッセージが削除されました`,
         fields: [],
@@ -133,8 +129,7 @@ function expiredMessageEvent (message) {
     eventName: 'messageDelete',
     embeds: [{
       author: {
-        name: '不明なユーザー',
-        icon_url: 'https://logger.bot/staticfiles/red-x.png'
+        name: '不明なユーザー'
       },
       description: `<#${message.channel.id}> でメッセージが削除されました`,
       fields: [{

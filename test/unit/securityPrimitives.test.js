@@ -44,7 +44,7 @@ describe('settingsStore (generic per-guild settings)', () => {
     const storeB = createSettingsStore({ table: 'unit_settings_b', label: 'b', fields: fields.slice(2) })
     let row = { guild_id: GUILD, a_enabled: true, a_mode: 'x', a_limit: 3, a_role_id: null, updated_by: null, updated_at: new Date() }
     const calls = []
-    t.mock.method(read, 'getGuild', async () => ({}))
+    t.mock.method(read, 'ensureGuild', async () => {})
     t.mock.method(pool, 'query', async (sql, params) => {
       calls.push({ sql, params })
       if (/^SELECT/.test(sql)) return { rows: [row] }

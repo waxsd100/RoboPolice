@@ -97,18 +97,7 @@ const LIVE_LABELS = { live: '配信中', upcoming: '配信予定' }
 
 const CHANNEL_TYPES = { 0: 'text', 2: 'voice', 4: 'category', 5: 'announcement', 13: 'stage', 15: 'forum', 16: 'media', 10: 'thread', 11: 'thread', 12: 'thread' }
 
-function safePermissionsOf (channel, memberOrId) {
-  if (!channel || typeof channel.permissionsOf !== 'function' || !memberOrId) return null
-  const id = typeof memberOrId === 'string' ? memberOrId : (memberOrId.id || memberOrId.user?.id)
-  try {
-    return channel.permissionsOf(id)
-  } catch (_) {
-    if (typeof memberOrId === 'object') {
-      try { return channel.permissionsOf(memberOrId) } catch (__) {}
-    }
-    return null
-  }
-}
+const { safePermissionsOf } = require('../utils/permissions')
 
 function canView (channel, memberOrId) {
   const perms = safePermissionsOf(channel, memberOrId)

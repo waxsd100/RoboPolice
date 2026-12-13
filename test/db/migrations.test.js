@@ -346,10 +346,9 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
     const views = (await q("SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY viewname")).map(r => r.viewname)
     assert.ok(views.every(v => v.startsWith('v_')))
     assert.deepEqual(views, [
-      'v_alt_alerts', 'v_discord_channels', 'v_discord_posts', 'v_gemini_batches', 'v_guild_ai_models',
       'v_guild_emojis', 'v_guild_lore', 'v_guilds', 'v_knowledge_facts',
-      'v_knowledge_sections', 'v_mention_ai_calls', 'v_mention_ai_messages', 'v_mention_log_events', 'v_mention_logs', 'v_mention_threads', 'v_messages', 'v_steam_games',
-      'v_twitch_videos', 'v_youtube_live_events', 'v_youtube_videos'
+      'v_mention_ai_calls', 'v_mention_log_events', 'v_mention_logs', 'v_mention_threads',
+      'v_messages', 'v_youtube_videos'
     ])
     for (const view of views) {
       await q(`SELECT * FROM ${view}`)
@@ -358,16 +357,13 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       SELECT table_name, column_name FROM information_schema.columns
       WHERE table_schema = 'public' AND table_name LIKE 'v\\_%' ESCAPE '\\' AND column_name = 'embedding'`)
     assert.deepEqual(vectorViewCols, [])
-    assert.deepEqual(await q('SELECT id, event_log_count, ignored_channel_count, has_lore_style FROM v_guilds ORDER BY id'), [
-      { id: 'g1', event_log_count: 2, ignored_channel_count: 2, has_lore_style: true },
-      { id: 'g2', event_log_count: 0, ignored_channel_count: 0, has_lore_style: false }
+    assert.deepEqual(await q('SELECT id, icon_url, event_log_count, ignored_channel_count, has_lore_style FROM v_guilds ORDER BY id'), [
+      { id: 'g1', icon_url: null, event_log_count: 2, ignored_channel_count: 2, has_lore_style: true },
+      { id: 'g2', icon_url: null, event_log_count: 0, ignored_channel_count: 0, has_lore_style: false }
     ])
     assert.deepEqual(await q("SELECT id, attachment_urls, reply_to, has_embedding FROM v_messages WHERE id IN ('m1', 'm2') ORDER BY id"), [
       { id: 'm1', attachment_urls: ['https://cdn/a.png', 'https://cdn/b.png'], reply_to: null, has_embedding: true },
       { id: 'm2', attachment_urls: [], reply_to: 'm1', has_embedding: false }
-    ])
-    assert.deepEqual(await q("SELECT image_url, fact_count FROM v_knowledge_sections WHERE url = 'https://w.example/d/chars'"), [
-      { image_url: 'https://w.example/a.png', fact_count: 1 }
     ])
     assert.deepEqual(await q("SELECT name, aliases, page_title FROM v_knowledge_facts WHERE source = 'wiki'"), [
       { name: 'よつろん', aliases: ['よつ', 'yotsuron'], page_title: 'キャラクター' }
@@ -388,30 +384,20 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       { event: 'refused', detail: 'SAFETY' },
       { event: 'status', detail: 'failed' }
     ])
-    assert.deepEqual(await q('SELECT seq, direction, kind, content FROM v_mention_ai_messages ORDER BY seq'), [
-      { seq: 0, direction: 'sent', kind: 'text', content: 'やあ' },
-      { seq: 1, direction: 'received', kind: 'text', content: 'こんにちは' }
-    ])
     assert.deepEqual(await q('SELECT video_id, channel_title, is_external, has_summary, has_embedding FROM v_youtube_videos ORDER BY video_id'), [
       { video_id: 'v1', channel_title: 'チャンネル', is_external: false, has_summary: true, has_embedding: true },
       { video_id: 'v2', channel_title: 'チャンネル', is_external: false, has_summary: false, has_embedding: false },
       { video_id: 'x9', channel_title: null, is_external: true, has_summary: true, has_embedding: false }
     ])
-    assert.deepEqual(await q('SELECT app_id, app_name, owned, wishlisted, has_review FROM v_steam_games ORDER BY app_id'), [
-      { app_id: 570, app_name: 'Dota 2', owned: true, wishlisted: false, has_review: true },
-      { app_id: 620, app_name: 'App 620', owned: false, wishlisted: false, has_review: true },
-      { app_id: 1091500, app_name: 'サイバーパンク2077', owned: false, wishlisted: true, has_review: false }
-    ])
-    assert.deepEqual(await q('SELECT name, kind, item_count FROM v_gemini_batches ORDER BY name'), [
-      { name: 'batches/e1', kind: 'embedding', item_count: 1 },
-      { name: 'batches/s1', kind: 'youtube_summary', item_count: 2 }
-    ])
   })
 
-  test('indexes match query patterns without dead view_count index, and high-churn tables tune autovacuum', async () => {
+  test('indexes match query patterns without dead indexes, and high-churn tables tune autovacuum', async () => {
     const indexes = new Set((await q("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'")).map(r => r.indexname))
     assert.ok(!indexes.has('youtube_videos_channel_views'), 'unused view_count index is dropped so stats syncs use HOT updates')
     assert.ok(!indexes.has('mention_logs_user_created'), 'standalone user_id index replaced by composite guild+user index')
+    assert.ok(!indexes.has('messages_guild'), 'redundant single-column guild_id index superseded by messages_guild_author_ts')
+    assert.ok(!indexes.has('member_activity_profiles_guild_joined'), 'unused joined_at index is dropped')
+    assert.ok(!indexes.has('mention_logs_unfinished'), 'unused unfinished mention_logs index is dropped')
     for (const expected of [
       'youtube_videos_channel_published',
       'youtube_videos_live',
@@ -420,6 +406,8 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       'messages_unembedded',
       'mention_logs_guild_created',
       'mention_logs_guild_user_created',
+      'mention_logs_message_id',
+      'mention_logs_reply_message_id',
       'guild_emojis_guild',
       'knowledge_facts_kind',
       'knowledge_sections_unextracted',

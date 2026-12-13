@@ -100,6 +100,20 @@ module.exports = {
     // all calls of this must function .release() on the return value
     return connectWithRetry()
   },
+  inTransaction: async (work) => {
+    const client = await connectWithRetry()
+    try {
+      await client.query('BEGIN')
+      const result = await work(client)
+      await client.query('COMMIT')
+      return result
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {})
+      throw e instanceof Error ? e : new Error(String(e))
+    } finally {
+      client.release()
+    }
+  },
   end: cb => {
     if (!pool) {
       if (typeof cb === 'function') cb()

@@ -51,7 +51,18 @@ async function getChannelHistory (channelID, limit) {
   return [...pending, ...stored.rows].slice(0, limit)
 }
 
+// Lightweight FK existence check: only creates the guild row if missing, avoiding the full
+// GUILD_SETTINGS correlated subqueries when the caller does not need event_logs/ignored_channels.
+async function ensureGuild (guildID) {
+  if (!guildID) return
+  const { rowCount } = await pool.query('SELECT 1 FROM guilds WHERE id = $1', [guildID])
+  if (rowCount > 0) return
+  const discordGuild = global.bot?.guilds?.get?.(guildID)
+  if (discordGuild) await createGuild(discordGuild)
+}
+
 exports.getMessageById = getMessageById
 exports.getChannelHistory = getChannelHistory
 exports.getAllGuilds = getAllGuilds
 exports.getGuild = getGuild
+exports.ensureGuild = ensureGuild

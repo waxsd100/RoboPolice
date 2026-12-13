@@ -173,7 +173,7 @@ pub fn compare_hashes(a: AvatarHash, b: AvatarHash) -> (f64, f64, f64) {
 
 pub struct AvatarEngine {
     client: Client,
-    cache: Arc<Mutex<IndexMap<String, Option<AvatarHash>>>>,
+    cache: Arc<Mutex<IndexMap<String, AvatarHash>>>,
     fetch_sem: Arc<Semaphore>,
 }
 
@@ -182,7 +182,7 @@ impl AvatarEngine {
         let client = Client::builder()
             .redirect(Policy::none())
             .timeout(Duration::from_secs(5))
-            .user_agent("robopolice-worker/0.1.0")
+            .user_agent(concat!("robopolice-worker/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {
             client,
@@ -199,14 +199,14 @@ impl AvatarEngine {
         }
     }
 
-    fn get_cached(&self, key: &str) -> Option<Option<AvatarHash>> {
+    fn get_cached(&self, key: &str) -> Option<AvatarHash> {
         let mut guard = self.cache.lock().ok()?;
         let val = guard.shift_remove(key)?;
         guard.insert(key.to_string(), val);
         Some(val)
     }
 
-    fn put_cached(&self, key: String, val: Option<AvatarHash>) {
+    fn put_cached(&self, key: String, val: AvatarHash) {
         if let Ok(mut guard) = self.cache.lock() {
             if guard.len() >= MAX_CACHE_ENTRIES {
                 guard.shift_remove_index(0);
@@ -219,12 +219,12 @@ impl AvatarEngine {
         let valid_url = validate_discord_avatar_url(raw_url).ok()?;
         let key = Self::cache_key(valid_url.as_str(), hash_hint);
         if let Some(cached) = self.get_cached(&key) {
-            return cached;
+            return Some(cached);
         }
 
         let _permit = self.fetch_sem.acquire().await.ok()?;
         if let Some(cached) = self.get_cached(&key) {
-            return cached;
+            return Some(cached);
         }
 
         let mut resp = self.client.get(valid_url).send().await.ok()?;
@@ -250,7 +250,7 @@ impl AvatarEngine {
             .flatten();
 
         if let Some(h) = computed {
-            self.put_cached(key, Some(h));
+            self.put_cached(key, h);
         }
         computed
     }

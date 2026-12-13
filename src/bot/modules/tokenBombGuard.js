@@ -20,10 +20,10 @@ const altDetector = require('./altDetector')
 const wickModeration = require('./wickModeration')
 const moderation = require('../utils/moderationActions')
 const { EMBED_COLORS } = require('../utils/constants')
-const { formatJstDate } = require('../utils/youtube')
+const { formatJstDate } = require('../utils/time')
+const { DISCORD_EPOCH, snowflakeToDate } = require('../utils/snowflake')
 const zenoh = require('../../miscellaneous/zenoh')
 
-const { DISCORD_EPOCH } = moderation
 const TOKEN_BOMB_REASON_PREFIX = 'トークン爆撃検知'
 const AUTOMOD_RULE_NAME = 'RoboPolice: Token Bombing Shield'
 
@@ -388,7 +388,7 @@ function buildTokenBombAlertEmbed ({
   const author = message?.author || {}
   const userID = String(author.id || '不明')
   const username = author.username || '不明'
-  const createdAt = wickModeration.snowflakeToDate(userID)
+  const createdAt = snowflakeToDate(userID)
 
   const sources = [...new Set(hits.map(h => {
     if (h.source === 'attachment') return `添付ファイル (${h.filename || 'file'})`

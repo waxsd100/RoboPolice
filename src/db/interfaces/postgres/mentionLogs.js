@@ -64,7 +64,7 @@ const COLUMNS = {
 //   aiTranscript: the AI calls so far (aiTranscript.forLog): those not yet saved are added
 async function updateMentionLog (id, fields = {}) {
   if (fields.status !== undefined && !STATUSES.includes(fields.status)) throw new Error(`Unknown mention status: ${fields.status}`)
-  return inTransaction(async client => {
+  return pool.inTransaction(async client => {
     const sets = []
     const values = [id]
     for (const [key, column] of Object.entries(COLUMNS)) {
@@ -149,21 +149,6 @@ async function saveMentionLog ({ guildID, channelID, messageID, userID, userName
   return id
 }
 
-async function inTransaction (work) {
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
-    const result = await work(client)
-    await client.query('COMMIT')
-    return result
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
-}
-
 // A mention's conversation: every mention of its thread, from the first, in order.
 async function getThread (mentionLogID) {
   const res = await pool.query(
@@ -213,11 +198,22 @@ async function saveTranscript (client, mentionLogID, rows) {
 
 const json = value => value === null || value === undefined ? null : JSON.stringify(value)
 
-// The AI calls of a mention, in order, each with its messages (for tests and tools).
+// The AI calls of a mention, in order, each with its messages JSONB array in a single query.
 async function getAiCalls (mentionLogID) {
-  const calls = (await pool.query('SELECT * FROM v_mention_ai_calls WHERE mention_log_id = $1 ORDER BY seq', [mentionLogID])).rows
-  const messages = (await pool.query('SELECT * FROM v_mention_ai_messages WHERE mention_log_id = $1 ORDER BY call_seq, seq', [mentionLogID])).rows
-  return calls.map(call => ({ ...call, messages: messages.filter(m => m.call_id === call.call_id) }))
+  const { rows } = await pool.query(
+    `SELECT v.*, a.messages
+     FROM v_mention_ai_calls v
+     JOIN mention_ai_calls a ON a.id = v.call_id
+     WHERE v.mention_log_id = $1
+     ORDER BY v.seq`,
+    [mentionLogID]
+  )
+  return rows.map(row => ({
+    ...row,
+    messages: Array.isArray(row.messages)
+      ? row.messages.map(m => ({ call_id: row.call_id, mention_log_id: row.mention_log_id, call_seq: row.seq, ...m }))
+      : []
+  }))
 }
 
 async function getMentionLogs (guildID, { limit = 50, userID = null } = {}) {
@@ -281,7 +277,7 @@ async function isReplyMessage (guildID, messageID) {
       `SELECT 1 FROM mention_logs l
        WHERE l.guild_id = $1 AND (
          l.reply_message_id = $2
-         OR EXISTS (SELECT 1 FROM mention_log_follow_ups f WHERE f.mention_log_id = l.id AND f.message_id = $2)
+         OR l.follow_up_message_ids @> ARRAY[$2::text]
        )
        LIMIT 1`,
       [guildID, messageID]
@@ -293,4 +289,4 @@ async function isReplyMessage (guildID, messageID) {
   }
 }
 
-module.exports = { STATUSES, startMentionLog, updateMentionLog, saveMentionLog, getMentionLogs, getEvents, getAiCalls, getThread, findPostCreator, isReplyMessage }
+module.exports = { startMentionLog, updateMentionLog, saveMentionLog, getMentionLogs, getEvents, getAiCalls, getThread, findPostCreator, isReplyMessage }

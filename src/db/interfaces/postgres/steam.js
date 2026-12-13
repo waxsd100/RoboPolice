@@ -4,9 +4,7 @@ const pool = require('../../clients/postgres')
 // Follows exactly these Steam accounts ([{ steamId, accountRef, personaName, customUrl, summary,
 // memberSince, level, gameCount, wishlistCount }]): others are dropped with their games and reviews.
 async function setProfiles (profiles) {
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
+  await pool.inTransaction(async client => {
     await client.query('DELETE FROM steam_profiles WHERE NOT (steam_id = ANY($1::text[]))', [profiles.map(p => p.steamId)])
     for (const p of profiles) {
       await client.query('DELETE FROM steam_profiles WHERE account_ref = $1 AND steam_id <> $2', [p.accountRef, p.steamId])
@@ -34,13 +32,7 @@ async function setProfiles (profiles) {
           Number.isInteger(p.wishlistCount) ? p.wishlistCount : null
         ])
     }
-    await client.query('COMMIT')
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  })
 }
 
 async function listProfiles () {
@@ -64,9 +56,7 @@ async function knownApps (appIds) {
 // Updates titles of already-stored games when freshly resolved from the Steam store.
 async function saveApps (apps) {
   if (!apps.length) return
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
+  await pool.inTransaction(async client => {
     for (const a of apps) {
       await client.query(
         `UPDATE steam_games
@@ -74,22 +64,14 @@ async function saveApps (apps) {
          WHERE app_id = $1`,
         [a.appId, a.name, a.nameEn || null])
     }
-    await client.query('COMMIT')
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  })
 }
 
 // Stores an account's games, reviews and wishlist. Games accumulate across syncs (so a game seen in
 // recent play or a past year's replay stays); reviews and wishlist are replaced when a non-empty list
 // is read. App titles live directly on steam_games. Resolves to { newGames, newReviews }.
 async function saveAccountData (steamId, { profile = {}, games = [], reviews = null, wishlist = null } = {}) {
-  const client = await pool.getPostgresClient()
-  try {
-    await client.query('BEGIN')
+  return pool.inTransaction(async client => {
     const knownGames = new Set((await client.query('SELECT app_id FROM steam_games WHERE steam_id = $1 AND owned', [steamId])).rows.map(r => r.app_id))
     const knownReviews = new Set((await client.query('SELECT app_id FROM steam_games WHERE steam_id = $1 AND review_content IS NOT NULL', [steamId])).rows.map(r => r.app_id))
 
@@ -239,17 +221,11 @@ async function saveAccountData (steamId, { profile = {}, games = [], reviews = n
         Number.isInteger(profile.wishlistCount) ? profile.wishlistCount : null
       ])
 
-    await client.query('COMMIT')
     return {
       newGames: games.filter(g => !knownGames.has(g.appId)).length,
       newReviews: Array.isArray(reviews) ? reviews.filter(r => !knownReviews.has(r.appId)).length : 0
     }
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  })
 }
 
 async function getOverview () {

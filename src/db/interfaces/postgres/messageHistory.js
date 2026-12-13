@@ -19,7 +19,7 @@ async function backfillState (channelID) {
 // start of the channel (reachedStart) or at the limits read with (limitStart, a Date or null;
 // limitMax, a number or null).
 async function saveBackfill (guildID, channelID, { beforeID = null, done = false, readCount = 0, reachedStart = false, limitStart = null, limitMax = null } = {}) {
-  await require('./read').getGuild(guildID)
+  await require('./read').ensureGuild(guildID)
   await pool.query(
     `INSERT INTO discord_channels (
        id, guild_id, msg_before_id, msg_done, msg_read_count, msg_reached_start, msg_limit_start, msg_limit_max, msg_backfill_at

@@ -66,7 +66,7 @@ function mayChange (interaction) {
   if (isCreator(member.user.id)) return true
   const guild = global.bot.guilds?.get?.(interaction.guildID)
   if (hasStaffAccess(member.roles, guild)) return true
-  const { safePermissionsOf } = require('../events/interactionCreate')
+  const { safePermissionsOf } = require('../utils/permissions')
   const perms = safePermissionsOf(interaction.channel, member)?.json ||
     safePermissionsOf(global.bot?.getChannel?.(interaction.channel?.id), member)?.json ||
     member.permissions?.json ||
@@ -74,14 +74,7 @@ function mayChange (interaction) {
   return !!perms.manageGuild
 }
 
-function clampStr (str, max) {
-  const s = String(str ?? '')
-  if (s.length <= max) return s
-  let cut = s.slice(0, max - 1)
-  const last = cut.charCodeAt(cut.length - 1)
-  if (last >= 0xD800 && last <= 0xDBFF) cut = cut.slice(0, -1)
-  return `${cut}…`
-}
+const { clamp: clampStr } = require('../utils/textClean')
 
 async function current (guildID) {
   const { replyLength, streamerPersona } = await replySettings.getReplySettings(guildID)

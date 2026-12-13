@@ -3,15 +3,7 @@ const guildWebhookCacher = require('./guildWebhookCacher')
 const cacheGuild = require('../utils/cacheGuild')
 const enqueue = require('./bulkqueue')
 const setEventsByChannelID = require('../../db/interfaces/postgres/update').setEventsLogId
-
-function clampStr (str, max) {
-  const s = String(str ?? '')
-  if (s.length <= max) return s
-  let cut = s.slice(0, max - 1)
-  const last = cut.charCodeAt(cut.length - 1)
-  if (last >= 0xD800 && last <= 0xDBFF) cut = cut.slice(0, -1)
-  return `${cut}…`
-}
+const { clamp: clampStr } = require('../utils/textClean')
 
 function sanitizeEmbeds (embeds) {
   if (!Array.isArray(embeds)) return []
@@ -52,7 +44,7 @@ module.exports = async pkg => {
   if (!channelID) return
   const logChannel = global.bot.getChannel(channelID)
   if (!logChannel) {
-    await global.redis.del(`webhook-${channelID}`)
+    await webhookCache.deleteWebhook(channelID)
     await setEventsByChannelID(pkg.guildID, '', [pkg.eventName])
     await cacheGuild(pkg.guildID)
     return
@@ -106,8 +98,9 @@ module.exports = async pkg => {
           // global.webhook.warn(`Got ${e.code} while sending webhook to ${pkg.guildID} (${global.bot.guilds.get(pkg.guildID) ? global.bot.guilds.get(pkg.guildID).name : 'Could not find guild!'})`)
         }
         if (codeStr === '10015') { // Webhook doesn't exist anymore.
-          await global.redis.del(`webhook-${guildSettings.getEventByName(pkg.eventName)}`)
-          return await guildWebhookCacher(pkg.guildID, guildSettings.getEventByName(pkg.eventName))
+          const evChannelID = guildSettings.getEventByName(pkg.eventName)
+          await webhookCache.deleteWebhook(evChannelID)
+          return await guildWebhookCacher(pkg.guildID, evChannelID)
         } else {
           global.logger.error('Error while sending a message over webhook!', e, pkg, pkg.embeds[0]?.fields)
         }

@@ -105,8 +105,8 @@ describe('websub', () => {
     assert.deepEqual(logged, [`[WEBSUB]: hub refused ${UC}: HTTP 400 Invalid value for hub.callback: not reachable`])
   })
 
-  test('does not start without a public URL and a secret', () => {
+  test('does not start renew loop without a public URL and a secret', () => {
     delete process.env.YOUTUBE_WEBSUB_URL
-    assert.equal(websub.start(), null)
+    assert.equal(websub.startRenewLoop(), null)
   })
 })
