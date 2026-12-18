@@ -1,6 +1,7 @@
 // PostgreSQL queries and mutations backing the RoboPolice Web console.
 // Every query uses bound parameters ($1, $2, ...) and human-readable views / tables.
 const pool = require('../db/clients/postgres')
+const searchIndexes = require('../db/searchIndexes')
 const replySettings = require('../db/interfaces/postgres/replySettings')
 const altDB = require('../db/interfaces/postgres/altDetection')
 const serverTagRules = require('../db/interfaces/postgres/serverTagRules')
@@ -664,7 +665,10 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
     if (authorID) { params.push(authorID); conds.push(`s.author_id = $${params.length}`) }
     if (channelID) { params.push(channelID); conds.push(`s.channel_id = $${params.length}`) }
     if (safeDays) { params.push(safeDays); conds.push(`s.event_ts >= now() - ($${params.length}::int * INTERVAL '1 day')`) }
-    if (search) conds.push(wordPurge.buildStoredContentPredicate('s.content', search, mode, params))
+    if (search) {
+      const useBigrams = await searchIndexes.isBigramIndexReady('alt_message_snapshots')
+      conds.push(wordPurge.buildStoredContentPredicate('s.content', search, mode, params, { useBigrams }))
+    }
     const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
     const buildSnapQuery = limitOffsetClause => `
       WITH matched AS (
@@ -709,7 +713,10 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
   if (authorID) { params.push(authorID); conds.push(`m.author_id = $${params.length}`) }
   if (channelID) { params.push(channelID); conds.push(`m.channel_id = $${params.length}`) }
   if (safeDays) { params.push(safeDays); conds.push(`m.ts >= now() - ($${params.length}::int * INTERVAL '1 day')`) }
-  if (search) conds.push(wordPurge.buildStoredContentPredicate('m.content', search, mode, params))
+  if (search) {
+    const useBigrams = await searchIndexes.isBigramIndexReady('messages')
+    conds.push(wordPurge.buildStoredContentPredicate('m.content', search, mode, params, { useBigrams }))
+  }
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
   const buildMsgQuery = limitOffsetClause => `
     WITH matched AS (

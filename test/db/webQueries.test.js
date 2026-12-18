@@ -164,6 +164,18 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
       toStoredContent('確認リンク https://example.com/foo_bar (詳細)')
     ])
 
+    // 1. Works immediately after migrate() even before background GIN index finishes building
+    const searchIndexes = require('../../src/db/searchIndexes')
+    searchIndexes.resetCacheForTest()
+    assert.equal(await searchIndexes.isBigramIndexReady('messages', { forceRefresh: true }), false)
+    const preIndex = await queries.searchMessages({ guildID: gId, q: 'ロリ' })
+    assert.equal(preIndex.items.length, 2)
+
+    // 2. Build search indexes concurrently and verify bigram GIN path
+    const built = await searchIndexes.ensureSearchIndexes()
+    assert.equal(built.acquired, true)
+    assert.equal(await searchIndexes.isBigramIndexReady('messages', { forceRefresh: true }), true)
+
     // 2-char Japanese contains & count-free pagination (limit=1 -> hasMore=true, totalExact=false)
     const page1 = await queries.searchMessages({ guildID: gId, q: 'ロリ', limit: 1, offset: 0 })
     assert.equal(page1.items.length, 1)

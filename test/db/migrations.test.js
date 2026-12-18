@@ -392,6 +392,15 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
   })
 
   test('indexes match query patterns without dead indexes, and high-churn tables tune autovacuum', async () => {
+    const searchIndexes = require('../../src/db/searchIndexes')
+    searchIndexes.resetCacheForTest()
+    const fnRows = await q("SELECT proname FROM pg_proc WHERE proname = 'robopolice_bigrams'")
+    assert.equal(fnRows.length, 1, 'migration 076 defines robopolice_bigrams without blocking startup')
+    const built = await searchIndexes.ensureSearchIndexes()
+    assert.equal(built.acquired, true)
+    assert.equal(await searchIndexes.isBigramIndexReady('messages', { forceRefresh: true }), true)
+    assert.equal(await searchIndexes.isBigramIndexReady('alt_message_snapshots', { forceRefresh: true }), true)
+
     const indexes = new Set((await q("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'")).map(r => r.indexname))
     assert.ok(!indexes.has('youtube_videos_channel_views'), 'unused view_count index is dropped so stats syncs use HOT updates')
     assert.ok(!indexes.has('mention_logs_user_created'), 'standalone user_id index replaced by composite guild+user index')
