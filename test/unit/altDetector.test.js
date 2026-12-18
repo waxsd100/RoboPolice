@@ -822,6 +822,74 @@ describe('altDetector Stage 2 Gemini analysis, event hooks, and /altcheck comman
     assert.ok(requests[0].body.contents[0].parts[0].text.includes('[モデレーター削除済み]'))
   })
 
+  test('bot-initiated deletions and Eris 0.17 batched audit entries are never misclassified as self-deletions', async () => {
+    const botDeleteRegistry = require('../../src/bot/utils/botDeleteRegistry')
+    const moderation = require('../../src/bot/utils/moderationActions')
+    altDetector.resetRuntimeState()
+    const storeState = installAltDetectionStore({ enabled: { g_botdel: true } })
+
+    const t0 = new Date('2026-11-24T10:00:00Z')
+    const tDel = new Date('2026-11-24T10:01:00Z')
+    const auditEntryID = String((BigInt(tDel.getTime() - 1420070400000) << 22n) | 5n)
+
+    let auditCalls = 0
+    // Real Eris 0.17 GuildAuditLogEntry exposes `count` and `channel` directly (NOT `extra.count`)
+    const erisAuditEntries = [
+      { id: auditEntryID, actionType: 72, targetID: '600000000000000010', user: { id: 'other_bot_1' }, channel: { id: 'ch1' }, count: 3 }
+    ]
+    const guild = {
+      id: 'g_botdel',
+      members: new Map([['bot_self', { id: 'bot_self', permissions: { has: () => true } }]]),
+      getAuditLog: async () => { auditCalls++; return { entries: erisAuditEntries } }
+    }
+    global.bot.user = { id: 'bot_self' }
+    global.bot.guilds = new Map([['g_botdel', guild]])
+
+    // 1. RoboPolice deletes a message via moderationActions.deleteMessage -> recorded as moderator immediately,
+    //    without even consulting audit logs (so missing/lagging audit log never produces `self` / 本人削除).
+    await altDetector.onMessage({
+      id: 'bot_del_1',
+      content: '自動モデレーションで削除されるテスト発言',
+      timestamp: t0.getTime(),
+      author: { id: '600000000000000010', bot: false, username: 'target_u' },
+      channel: { id: 'ch1', guild }
+    }, { now: t0 })
+    const modDelRes = await moderation.deleteMessage({ id: 'bot_del_1', channel: { id: 'ch1' }, delete: async () => {} }, 'auto-mod')
+    assert.equal(modDelRes.deleted, true)
+    const snapBot = await altDetector.onMessageDelete({ id: 'bot_del_1', channel: { id: 'ch1', guild } }, null, { at: tDel, auditDelayMs: 0 })
+    assert.equal(snapBot.deletedBy, 'moderator')
+    assert.equal(snapBot.moderatorID, 'bot_self')
+    assert.equal(auditCalls, 0, 'bot-deleted message must not query audit log or risk falling back to self')
+    assert.equal(storeState.snapshots.find(s => s.messageID === 'bot_del_1').deletedBy, 'moderator')
+
+    // 2. Another bot/mod deletes 3 messages rapidly under 1 Eris audit entry (`count: 3`) ->
+    //    ALL 3 messages must be credited as `moderator` (not 1 moderator + 2 self!), and the 4th (real self-delete) is `self`.
+    for (const id of ['batch_1', 'batch_2', 'batch_3', 'real_self_4']) {
+      await altDetector.onMessage({
+        id,
+        content: `一括削除テスト発言 ${id}`,
+        timestamp: t0.getTime(),
+        author: { id: '600000000000000010', bot: false, username: 'target_u' },
+        channel: { id: 'ch1', guild }
+      }, { now: t0 })
+    }
+    const b1 = await altDetector.onMessageDelete({ id: 'batch_1', channel: { id: 'ch1', guild } }, null, { at: tDel, auditDelayMs: 0 })
+    const b2 = await altDetector.onMessageDelete({ id: 'batch_2', channel: { id: 'ch1', guild } }, null, { at: tDel, auditDelayMs: 0 })
+    const b3 = await altDetector.onMessageDelete({ id: 'batch_3', channel: { id: 'ch1', guild } }, null, { at: tDel, auditDelayMs: 0 })
+    const s4 = await altDetector.onMessageDelete({ id: 'real_self_4', channel: { id: 'ch1', guild } }, null, { at: tDel, auditDelayMs: 0 })
+    assert.equal(b1.deletedBy, 'moderator')
+    assert.equal(b2.deletedBy, 'moderator')
+    assert.equal(b3.deletedBy, 'moderator')
+    assert.equal(s4.deletedBy, 'self')
+
+    // 3. Explicit markBotDeleted also protects messages without cached content (fallback DB snapshot path)
+    storeState.messages.push({ id: 'old_bot_del', guildID: 'g_botdel', authorID: '600000000000000010', channelID: 'ch1', content: '古いBot削除発言', ts: t0 })
+    botDeleteRegistry.markBotDeleted(['old_bot_del'], { moderatorID: 'mod_web' })
+    const oldRes = await altDetector.onMessageDelete({ id: 'old_bot_del', channel: { id: 'ch1', guild } }, null, { at: tDel, auditDelayMs: 0 })
+    assert.equal(oldRes.deletedBy, 'moderator')
+    assert.equal(oldRes.moderatorID, 'mod_web')
+  })
+
   test('detects completely disguised & sleeper alts with zero avatar/name/ID/join-timing overlap', async (t) => {
     configureGateway()
     const now = new Date('2026-11-25T12:00:00Z')

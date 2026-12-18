@@ -364,10 +364,15 @@ async function recordMessageSnapshot (guildID, {
   const validDeletedBy = ['self', 'moderator', 'unknown'].includes(deletedBy) ? deletedBy : 'unknown'
   if (eventType === 'deleted') {
     const { rows } = await pool.query(
-      'SELECT 1 FROM alt_message_snapshots WHERE guild_id = $1 AND message_id = $2 AND event_type = \'deleted\' LIMIT 1',
+      'SELECT deleted_by, moderator_id FROM alt_message_snapshots WHERE guild_id = $1 AND message_id = $2 AND event_type = \'deleted\' LIMIT 1',
       [guildID, messageID]
     )
-    if (rows.length > 0) return false
+    if (rows.length > 0) {
+      if (validDeletedBy === 'moderator' && (rows[0].deleted_by !== 'moderator' || (!rows[0].moderator_id && moderatorID))) {
+        await updateSnapshotDeletionActor(guildID, messageID, { deletedBy: 'moderator', moderatorID })
+      }
+      return false
+    }
   }
   await pool.query(
     `INSERT INTO alt_message_snapshots
@@ -392,9 +397,15 @@ async function recordMessageSnapshot (guildID, {
 async function updateSnapshotDeletionActor (guildID, messageID, { deletedBy = 'unknown', moderatorID = null } = {}) {
   if (!guildID || !messageID) return false
   const validDeletedBy = ['self', 'moderator', 'unknown'].includes(deletedBy) ? deletedBy : 'unknown'
+  // Never downgrade an already-confirmed `moderator` deletion back to `self`/`unknown`
+  // (e.g. if a delayed audit-log check races with a bot-initiated deletion).
   const { rowCount } = await pool.query(
     `UPDATE alt_message_snapshots
-     SET deleted_by = $3, moderator_id = COALESCE($4, moderator_id)
+     SET deleted_by = CASE
+           WHEN deleted_by = 'moderator' AND $3::text <> 'moderator' THEN deleted_by
+           ELSE $3::text
+         END,
+         moderator_id = COALESCE($4::text, moderator_id)
      WHERE guild_id = $1 AND message_id = $2 AND event_type = 'deleted'`,
     [guildID, messageID, validDeletedBy, moderatorID || null]
   )
@@ -403,6 +414,8 @@ async function updateSnapshotDeletionActor (guildID, messageID, { deletedBy = 'u
 
 // Copies messages that are about to be deleted from `messages` into `alt_message_snapshots`
 // in a single SQL query (preserves moderator-deleted and bulk-deleted messages for alt detection).
+// When `deletedBy === 'moderator'`, also upgrades any snapshot row already inserted by a racing
+// gateway `messageDelete` event so bot-initiated deletions are never left as `unknown` or `self`.
 async function snapshotMessagesBeforeDelete (messageIDs, { deletedBy = 'unknown', moderatorID = null, eventTs = new Date() } = {}) {
   const ids = Array.isArray(messageIDs) ? messageIDs.filter(Boolean) : []
   if (!ids.length) return []
@@ -423,6 +436,17 @@ async function snapshotMessagesBeforeDelete (messageIDs, { deletedBy = 'unknown'
      RETURNING guild_id, message_id, author_id, channel_id, deleted_by, moderator_id, content, original_ts, event_ts`,
     [ids, validDeletedBy, moderatorID || null, eventTs ? new Date(eventTs) : new Date()]
   )
+  if (validDeletedBy === 'moderator') {
+    await pool.query(
+      `UPDATE alt_message_snapshots
+       SET deleted_by = 'moderator',
+           moderator_id = COALESCE($2::text, moderator_id)
+       WHERE message_id = ANY($1::text[])
+         AND event_type = 'deleted'
+         AND (deleted_by <> 'moderator' OR (moderator_id IS NULL AND $2::text IS NOT NULL))`,
+      [ids, moderatorID || null]
+    )
+  }
   return rows.map(r => ({
     guildID: r.guild_id,
     id: r.message_id,

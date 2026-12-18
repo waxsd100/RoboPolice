@@ -24,6 +24,7 @@ const untrusted = require('../utils/untrusted')
 const urlFetcher = require('../utils/urlFetcher')
 const zenoh = require('../../miscellaneous/zenoh')
 const { snowflakeToDate } = require('../utils/snowflake')
+const botDeleteRegistry = require('../utils/botDeleteRegistry')
 
 const MESSAGE_MILESTONES = [5, 15, 30]
 const SLEEPER_CHECK_MILESTONES = [10, 30]
@@ -132,6 +133,7 @@ function resetRuntimeState () {
   guildModChannelCache.clear()
   autoAiDailyCounts.clear()
   restUserCache.clear()
+  botDeleteRegistry.reset()
 }
 
 function rememberSeenMessage ({ id, guildID, authorID, channelID = null, content, ts = new Date() }) {
@@ -3555,7 +3557,8 @@ function recordAuditDeleteCount (key, count) {
 
 // Determines whether a single message deletion was performed by a moderator (Discord audit log
 // MESSAGE_DELETE, actionType 72) or by the author themselves (no audit log entry is emitted when
-// users delete their own messages). Handles Discord's extra.count batching for repeat mod deletes.
+// users delete their own messages). Handles Eris 0.17's `entry.count` / `entry.channel` shape
+// as well as Discord's `extra.count` batching for repeat or rapid multi-message mod/bot deletes.
 async function detectDeletionActorFromAuditLog (guild, { authorID, channelID = null, at = new Date() } = {}) {
   if (!guild || !authorID || typeof guild.getAuditLog !== 'function') {
     return { deletedBy: 'unknown', moderatorID: null }
@@ -3569,9 +3572,9 @@ async function detectDeletionActorFromAuditLog (guild, { authorID, channelID = n
   const atMs = at instanceof Date ? at.getTime() : new Date(at).getTime()
   for (const e of logs.entries) {
     if (!e || e.targetID !== authorID) continue
-    const entryChannelID = e.extra?.channel?.id || e.options?.channel_id || e.channelID || null
+    const entryChannelID = e.channel?.id || e.extra?.channel?.id || e.options?.channel_id || e.channelID || null
     if (channelID && entryChannelID && entryChannelID !== channelID) continue
-    const count = Math.max(1, Number(e.extra?.count ?? e.options?.count ?? 1) || 1)
+    const count = Math.max(1, Number(e.count ?? e.extra?.count ?? e.options?.count ?? 1) || 1)
     const key = `${guild.id}:${e.id}`
     const prevCount = lastModDeleteCounts.get(key)
     const entryTs = snowflakeToDate(e.id)?.getTime()
@@ -3580,7 +3583,10 @@ async function detectDeletionActorFromAuditLog (guild, { authorID, channelID = n
     const isFirstSeenFresh = prevCount === undefined && isFresh
 
     if (isCountIncrement || isFirstSeenFresh) {
-      recordAuditDeleteCount(key, count)
+      // Consume 1 credit per matched deletion (up to `count`) so a multi-message batch under
+      // the same audit log entry credits every message in the batch instead of only the first.
+      const nextConsumed = prevCount !== undefined ? Math.min(count, prevCount + 1) : 1
+      recordAuditDeleteCount(key, nextConsumed)
       const modID = e.user?.id || e.userID || null
       if (modID && modID === authorID) {
         return { deletedBy: 'self', moderatorID: null }
@@ -3596,6 +3602,7 @@ async function onMessageDelete (message, cachedMessage = null, { at = new Date()
   if (!message?.id) return { saved: false }
   const seen = recentSeenMessages.get(message.id) || null
   recentSeenMessages.delete(message.id)
+  const botDel = botDeleteRegistry.consumeBotDeleted(message.id)
 
   const guildID = cachedMessage?.guild_id || seen?.guildID || message.channel?.guild?.id || message.guildID || message.guildId || null
   const authorID = cachedMessage?.author_id || seen?.authorID || message.author?.id || null
@@ -3603,6 +3610,9 @@ async function onMessageDelete (message, cachedMessage = null, { at = new Date()
   const content = String(cachedMessage?.content || seen?.content || message.content || '').trim()
   const isBot = Boolean(message.author?.bot)
   if (isBot) return { saved: false }
+
+  const initialDeletedBy = botDel ? 'moderator' : 'unknown'
+  const initialModeratorID = botDel ? (botDel.moderatorID || global.bot?.user?.id || null) : null
 
   const guild = message.channel?.guild || (guildID ? global.bot?.guilds?.get?.(guildID) : null)
   const applyActor = async (targetGuildID, targetMsgID, targetAuthorID, targetChannelID, memRecord) => {
@@ -3613,8 +3623,10 @@ async function onMessageDelete (message, cachedMessage = null, { at = new Date()
       at
     })
     if (memRecord) {
-      memRecord.deletedBy = actor.deletedBy
-      memRecord.moderatorID = actor.moderatorID
+      if (!(memRecord.deletedBy === 'moderator' && actor.deletedBy !== 'moderator')) {
+        memRecord.deletedBy = actor.deletedBy
+      }
+      if (actor.moderatorID) memRecord.moderatorID = actor.moderatorID
     }
     if (actor.deletedBy !== 'unknown') {
       await altDB.updateSnapshotDeletionActor(targetGuildID, targetMsgID, actor).catch(() => {})
@@ -3623,6 +3635,7 @@ async function onMessageDelete (message, cachedMessage = null, { at = new Date()
   }
 
   const scheduleOrRunActor = async (targetGuildID, targetMsgID, targetAuthorID, targetChannelID, memRecord) => {
+    if (botDel) return { deletedBy: 'moderator', moderatorID: initialModeratorID }
     if (auditDelayMs <= 0) {
       return applyActor(targetGuildID, targetMsgID, targetAuthorID, targetChannelID, memRecord)
     }
@@ -3643,14 +3656,16 @@ async function onMessageDelete (message, cachedMessage = null, { at = new Date()
       content,
       originalTs,
       deletedTs: at,
-      deletedBy: 'unknown'
+      deletedBy: initialDeletedBy,
+      moderatorID: initialModeratorID
     }, at)
     await altDB.recordMessageSnapshot(guildID, {
       messageID: message.id,
       authorID,
       channelID,
       eventType: 'deleted',
-      deletedBy: 'unknown',
+      deletedBy: initialDeletedBy,
+      moderatorID: initialModeratorID,
       content,
       originalTs,
       eventTs: at
@@ -3661,8 +3676,12 @@ async function onMessageDelete (message, cachedMessage = null, { at = new Date()
 
   // Fallback for messages not in memory (e.g. older messages in ignored channels): copy from DB
   // right before `deleteMessage` removes the row.
-  const copied = await altDB.snapshotMessagesBeforeDelete([message.id], { deletedBy: 'unknown', eventTs: at }).catch(() => [])
-  let lastActor = { deletedBy: 'unknown', moderatorID: null }
+  const copied = await altDB.snapshotMessagesBeforeDelete([message.id], {
+    deletedBy: initialDeletedBy,
+    moderatorID: initialModeratorID,
+    eventTs: at
+  }).catch(() => [])
+  let lastActor = { deletedBy: initialDeletedBy, moderatorID: initialModeratorID }
   for (const row of copied) {
     const memRecord = rememberDeletedMessage(row.guildID, {
       id: row.id,
@@ -3671,7 +3690,8 @@ async function onMessageDelete (message, cachedMessage = null, { at = new Date()
       content: row.content,
       originalTs: row.ts,
       deletedTs: at,
-      deletedBy: 'unknown'
+      deletedBy: initialDeletedBy,
+      moderatorID: initialModeratorID
     }, at)
     lastActor = await scheduleOrRunActor(row.guildID, row.id, row.authorID, row.channelID, memRecord)
   }
