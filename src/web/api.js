@@ -166,6 +166,12 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
         return sendJson(res, 200, detail)
       }
 
+      // GET /api/channels
+      if (pathname === '/api/channels') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        return sendJson(res, 200, { items: await queries.listChannels({ guildID }) })
+      }
+
       // GET /api/messages
       if (pathname === '/api/messages') {
         if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
@@ -174,10 +180,50 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
           authorID: sp.get('authorId') || null,
           channelID: sp.get('channelId') || null,
           q: sp.get('q') || '',
+          days: sp.get('days') || null,
+          matchMode: sp.get('matchMode') || 'contains',
           source: sp.get('source') === 'snapshots' ? 'snapshots' : 'messages',
           limit: sp.get('limit'),
           offset: sp.get('offset')
         }))
+      }
+
+      // POST /api/messages/delete
+      if (pathname === '/api/messages/delete') {
+        if (method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed' })
+        const body = await readJsonBody(req)
+        const result = await queries.deleteMessagesByIds({
+          guildID: body.guildId || null,
+          messageIds: body.messageIds,
+          reason: body.reason || ''
+        })
+        if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+        const cleaned = [...(result.data.deletedIds || []), ...(result.data.alreadyDeletedIds || [])]
+        if (cleaned.length > 0) broadcast({ type: 'messagesDeleted', ids: cleaned })
+        return sendJson(res, 200, result.data)
+      }
+
+      // POST /api/messages/purge
+      if (pathname === '/api/messages/purge') {
+        if (method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed' })
+        const body = await readJsonBody(req)
+        const result = await queries.purgeMessagesByWord({
+          guildID: body.guildId || null,
+          word: body.word,
+          channelID: body.channelId || null,
+          authorID: body.authorId || null,
+          days: body.days ?? null,
+          matchMode: body.matchMode ?? 'contains',
+          limit: body.limit ?? 50,
+          dryRun: Boolean(body.dryRun),
+          reason: body.reason || ''
+        })
+        if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+        if (!result.data.dryRun) {
+          const cleaned = [...(result.data.deletedIds || []), ...(result.data.alreadyDeletedIds || [])]
+          if (cleaned.length > 0) broadcast({ type: 'messagesDeleted', ids: cleaned })
+        }
+        return sendJson(res, 200, result.data)
       }
 
       // GET /api/mentions/stats

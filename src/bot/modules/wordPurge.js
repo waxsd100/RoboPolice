@@ -1,0 +1,723 @@
+// Search messages containing a specific word/phrase and delete them from Discord + PostgreSQL.
+// Shared by the `/purgeword` slash command (bot worker) and the Web Operations Console (master).
+//
+// Deletion strategy follows Discord's API rules:
+//   - Messages strictly under 14 days old (with a 5-minute clock-skew margin) and >= 2 in the same
+//     channel use POST /channels/{channel_id}/messages/bulk-delete (up to 100 IDs per request).
+//   - Single messages or messages >= 14 days old use DELETE /channels/{channel_id}/messages/{id}.
+//   - If bulk-delete returns 400 (e.g. error 50034 for an aged message), that chunk falls back to
+//     single deletes automatically.
+//   - If a channel returns 403 (Missing Access / Missing Permissions), remaining items in that
+//     channel are marked `missing_permission` immediately without wasting API calls.
+const pool = require('../../db/clients/postgres')
+const deleteDB = require('../../db/interfaces/postgres/delete')
+const altDB = require('../../db/interfaces/postgres/altDetection')
+const messageBatcher = require('../../db/messageBatcher')
+const zenoh = require('../../miscellaneous/zenoh')
+const { snowflakeToMs, SNOWFLAKE_RE } = require('../utils/snowflake')
+const { clamp } = require('../utils/textClean')
+
+const DISCORD_API = 'https://discord.com/api/v10'
+const MATCH_MODES = Object.freeze(['contains', 'word', 'exact'])
+const MAX_WORD_LEN = 100
+const DEFAULT_LIMIT = 50
+const MAX_LIMIT = 100
+const MAX_DAYS = 365
+const MAX_DELETE_PER_RUN = 100
+const BULK_DELETE_CHUNK_SIZE = 100
+// Discord rejects bulk-delete for messages >= 14 days old; keep a 5-minute safety margin.
+const BULK_DELETE_MAX_AGE_MS = (14 * 24 * 60 * 60 * 1000) - (5 * 60 * 1000)
+const LIVE_SCAN_MAX_MESSAGES = 500
+const LIVE_SCAN_PAGE_SIZE = 100
+const MAX_429_RETRIES = 3
+const MAX_RETRY_WAIT_MS = 15000
+const MAX_RESET_WAIT_MS = 10000
+const MAX_AUDIT_REASON_LEN = 500
+const WORD_FILTER_SCAN_CAP = 2000
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+function cleanWord (raw) {
+  const s = String(raw ?? '').trim()
+  if (!s) return ''
+  return s.slice(0, MAX_WORD_LEN)
+}
+
+function normalizeMatchMode (raw) {
+  const s = String(raw || 'contains').trim().toLowerCase()
+  return MATCH_MODES.includes(s) ? s : 'contains'
+}
+
+function clampLimit (raw, fallback = DEFAULT_LIMIT, max = MAX_LIMIT) {
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) return fallback
+  return Math.min(Math.floor(n), max)
+}
+
+function parseDays (raw) {
+  if (raw === undefined || raw === null || raw === '') return null
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) return null
+  return Math.min(Math.floor(n), MAX_DAYS)
+}
+
+function escapeLike (text) {
+  return String(text || '').replace(/[\\%_]/g, m => `\\${m}`)
+}
+
+function escapeRegExp (text) {
+  return String(text || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+// Builds a safe literal-escaped matcher for whole-word / token matching across ASCII and Unicode.
+// For ASCII edges (letters/digits/underscore), avoids matching inside a longer ASCII identifier
+// (e.g. "cat" does not match "category"). For non-ASCII letters/digits, requires start/end or
+// whitespace/punctuation/symbol boundaries.
+function buildWordRegex (word) {
+  const escaped = escapeRegExp(word)
+  const chars = [...word]
+  const first = chars[0] || ''
+  const last = chars[chars.length - 1] || ''
+  const leftBoundary = /^[A-Za-z0-9_]$/.test(first)
+    ? '(?<![A-Za-z0-9_])'
+    : (/^[\p{L}\p{N}]$/u.test(first) ? '(?<=^|[\\s\\p{P}\\p{S}])' : '')
+  const rightBoundary = /^[A-Za-z0-9_]$/.test(last)
+    ? '(?![A-Za-z0-9_])'
+    : (/^[\p{L}\p{N}]$/u.test(last) ? '(?=$|[\\s\\p{P}\\p{S}])' : '')
+  return new RegExp(`${leftBoundary}${escaped}${rightBoundary}`, 'iu')
+}
+
+function matchesWord (content, word, matchMode = 'contains') {
+  const q = cleanWord(word)
+  if (!q) return false
+  const text = String(content ?? '')
+  if (!text) return false
+  const mode = normalizeMatchMode(matchMode)
+  if (mode === 'exact') {
+    return text.trim().toLowerCase() === q.toLowerCase()
+  }
+  if (mode === 'word') {
+    return buildWordRegex(q).test(text)
+  }
+  return text.toLowerCase().includes(q.toLowerCase())
+}
+
+function isBulkDeleteEligible (messageID, now = Date.now()) {
+  const ts = snowflakeToMs(messageID)
+  if (ts === null) return false
+  return (now - ts) < BULK_DELETE_MAX_AGE_MS
+}
+
+function summarizeTargets (items, now = Date.now()) {
+  const channelMap = new Map()
+  let bulkEligibleCount = 0
+  let oldMessageCount = 0
+  for (const item of items) {
+    const chID = String(item.channel_id || item.channelID || '')
+    if (!chID) continue
+    const chName = item.channel_name || item.channelName || null
+    const entry = channelMap.get(chID) || { channelID: chID, channelName: chName, count: 0 }
+    if (!entry.channelName && chName) entry.channelName = chName
+    entry.count++
+    channelMap.set(chID, entry)
+
+    if (isBulkDeleteEligible(item.id, now)) bulkEligibleCount++
+    else oldMessageCount++
+  }
+  const channelBreakdown = [...channelMap.values()].sort((a, b) => b.count - a.count)
+  return { channelBreakdown, bulkEligibleCount, oldMessageCount }
+}
+
+// Scans recent messages directly from a Discord channel via Eris `channel.getMessages` so
+// messages in unlogged / ignored channels (or guilds without message logging) can still be purged.
+async function scanLiveChannel (channel, {
+  guildID,
+  word,
+  authorID = null,
+  days = null,
+  matchMode = 'contains',
+  maxScan = LIVE_SCAN_MAX_MESSAGES,
+  now = Date.now()
+} = {}) {
+  if (!channel || typeof channel.getMessages !== 'function') return []
+  const cutoffMs = days ? now - (days * 24 * 60 * 60 * 1000) : null
+  const matches = []
+  let before = null
+  let scanned = 0
+
+  while (scanned < maxScan) {
+    const batchLimit = Math.min(LIVE_SCAN_PAGE_SIZE, maxScan - scanned)
+    let page
+    try {
+      const opts = { limit: batchLimit }
+      if (before) opts.before = before
+      page = await channel.getMessages(opts)
+    } catch (err) {
+      global.logger?.warn?.(`[WORD-PURGE]: Live scan failed for channel ${channel.id}: ${err?.message || err}`)
+      break
+    }
+    if (!Array.isArray(page) || page.length === 0) break
+    scanned += page.length
+
+    let hitCutoff = false
+    for (const msg of page) {
+      if (!msg?.id) continue
+      const msgMs = typeof msg.timestamp === 'number' ? msg.timestamp : (snowflakeToMs(msg.id) || 0)
+      if (cutoffMs !== null && msgMs > 0 && msgMs < cutoffMs) {
+        hitCutoff = true
+        continue
+      }
+      const msgAuthorId = String(msg.author?.id || '')
+      if (authorID && msgAuthorId !== String(authorID)) continue
+      if (!matchesWord(msg.content, word, matchMode)) continue
+      matches.push({
+        id: String(msg.id),
+        guild_id: String(guildID || channel.guild?.id || ''),
+        channel_id: String(channel.id),
+        channel_name: channel.name || null,
+        author_id: msgAuthorId || null,
+        author_username: msg.author?.username || null,
+        author_global_name: msg.author?.globalName || msg.author?.global_name || null,
+        content: String(msg.content || ''),
+        ts: msgMs ? new Date(msgMs).toISOString() : null,
+        from_live_scan: true
+      })
+    }
+
+    before = page[page.length - 1].id
+    if (hitCutoff || page.length < batchLimit) break
+  }
+
+  return matches
+}
+
+// Searches stored messages in PostgreSQL (and optionally merges recent live messages from a
+// specific Discord channel). Only returns messages with a valid channel_id (required for deletion).
+async function searchMatchingMessages ({
+  guildID,
+  word,
+  channelID = null,
+  authorID = null,
+  days = null,
+  matchMode = 'contains',
+  limit = DEFAULT_LIMIT,
+  offset = 0,
+  liveChannel = null,
+  flushBatch = false,
+  poolImpl = pool,
+  now = Date.now()
+} = {}) {
+  const clean = cleanWord(word)
+  if (!guildID || !clean) {
+    return {
+      word: clean,
+      matchMode: normalizeMatchMode(matchMode),
+      total: 0,
+      items: [],
+      truncated: false,
+      channelBreakdown: [],
+      bulkEligibleCount: 0,
+      oldMessageCount: 0,
+      liveScanned: false
+    }
+  }
+
+  const mode = normalizeMatchMode(matchMode)
+  const lim = clampLimit(limit, DEFAULT_LIMIT, MAX_LIMIT)
+  const off = Math.max(0, Math.floor(Number(offset) || 0))
+  const safeDays = parseDays(days)
+
+  if (flushBatch && typeof messageBatcher?.submitBatch === 'function') {
+    await messageBatcher.submitBatch(Infinity).catch(() => {})
+  }
+
+  const conds = ['m.guild_id = $1', 'm.channel_id IS NOT NULL']
+  const params = [String(guildID)]
+
+  if (channelID) {
+    params.push(String(channelID))
+    conds.push(`m.channel_id = $${params.length}`)
+  }
+  if (authorID) {
+    params.push(String(authorID))
+    conds.push(`m.author_id = $${params.length}`)
+  }
+  if (safeDays) {
+    params.push(safeDays)
+    conds.push(`m.ts >= now() - ($${params.length}::int * INTERVAL '1 day')`)
+  }
+  if (mode === 'exact') {
+    params.push(clean)
+    conds.push(`lower(btrim(m.content)) = lower($${params.length})`)
+  } else {
+    params.push(`%${escapeLike(clean)}%`)
+    conds.push(`m.content ILIKE $${params.length} ESCAPE '\\'`)
+  }
+
+  const where = `WHERE ${conds.join(' AND ')}`
+  const baseSelect = `
+    SELECT m.id, m.guild_id, m.channel_id, c.name AS channel_name,
+           m.author_id, p.username AS author_username, p.global_name AS author_global_name,
+           m.content, m.ts
+    FROM messages m
+    LEFT JOIN discord_channels c ON c.id = m.channel_id
+    LEFT JOIN member_activity_profiles p ON p.guild_id = m.guild_id AND p.user_id = m.author_id
+    ${where}
+    ORDER BY m.ts DESC`
+
+  let dbTotal = 0
+  let dbItems = []
+
+  if (mode === 'word') {
+    const fetchCap = Math.min(Math.max((off + lim) * 8, 500), WORD_FILTER_SCAN_CAP)
+    const { rows } = await poolImpl.query(`${baseSelect} LIMIT $${params.length + 1}`, [...params, fetchCap])
+    const filtered = rows.filter(r => matchesWord(r.content, clean, 'word'))
+    dbTotal = filtered.length
+    dbItems = filtered.slice(off, off + lim)
+  } else {
+    const [countRes, rowsRes] = await Promise.all([
+      poolImpl.query(`SELECT count(*)::int AS total FROM messages m ${where}`, params),
+      poolImpl.query(`${baseSelect} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`, [...params, lim, off])
+    ])
+    dbTotal = countRes.rows[0]?.total || 0
+    dbItems = rowsRes.rows
+  }
+
+  let items = dbItems
+  let total = dbTotal
+  let liveScanned = false
+
+  if (liveChannel && off === 0) {
+    liveScanned = true
+    const liveMatches = await scanLiveChannel(liveChannel, {
+      guildID,
+      word: clean,
+      authorID,
+      days: safeDays,
+      matchMode: mode,
+      now
+    })
+    if (liveMatches.length > 0) {
+      const byId = new Map()
+      for (const r of dbItems) byId.set(String(r.id), r)
+      let addedFromLive = 0
+      for (const lm of liveMatches) {
+        if (!byId.has(lm.id)) {
+          byId.set(lm.id, lm)
+          addedFromLive++
+        }
+      }
+      total = Math.max(dbTotal + addedFromLive, byId.size)
+      items = [...byId.values()]
+        .sort((a, b) => {
+          const ta = a.ts ? new Date(a.ts).getTime() : (snowflakeToMs(a.id) || 0)
+          const tb = b.ts ? new Date(b.ts).getTime() : (snowflakeToMs(b.id) || 0)
+          return tb - ta
+        })
+        .slice(0, lim)
+    }
+  }
+
+  const summary = summarizeTargets(items, now)
+  return {
+    word: clean,
+    matchMode: mode,
+    total,
+    items,
+    truncated: total > items.length,
+    ...summary,
+    liveScanned
+  }
+}
+
+function encodeAuditReason (reason) {
+  const clean = clamp(String(reason || 'RoboPolice word purge').replace(/[\r\n]+/g, ' ').trim(), MAX_AUDIT_REASON_LEN)
+  return encodeURIComponent(clean || 'RoboPolice word purge')
+}
+
+function isPermissionCode (status, code) {
+  return status === 403 || code === 50013 || code === 50001
+}
+
+function isAlreadyGoneCode (status, code) {
+  return status === 404 || code === 10008 || code === 10003
+}
+
+function isBulkAgeOrInvalidError (status, code) {
+  return status === 400 && (code === 50034 || code === 50035 || code === 10008 || code === 0 || code === null)
+}
+
+async function discordRequest ({ method, path, body = null, reason = '', token, fetchImpl = global.fetch, wait = sleep }) {
+  const headers = {
+    Authorization: `Bot ${token}`
+  }
+  if (reason) headers['X-Audit-Log-Reason'] = encodeAuditReason(reason)
+  const opts = { method, headers }
+  if (body !== null) {
+    headers['Content-Type'] = 'application/json'
+    opts.body = JSON.stringify(body)
+  }
+
+  for (let attempt = 0; attempt <= MAX_429_RETRIES; attempt++) {
+    const res = await fetchImpl(`${DISCORD_API}${path}`, opts)
+    let json = null
+    if (res.status !== 204) {
+      json = await res.json().catch(() => null)
+    }
+
+    if (res.status === 429 && attempt < MAX_429_RETRIES) {
+      const retrySec = Number(json?.retry_after ?? res.headers?.get?.('retry-after') ?? 1)
+      const waitMs = Math.min(MAX_RETRY_WAIT_MS, Math.max(250, Math.ceil((Number.isFinite(retrySec) ? retrySec : 1) * 1000)))
+      await wait(waitMs)
+      continue
+    }
+
+    const remaining = res.headers?.get?.('x-ratelimit-remaining')
+    if (remaining === '0' && res.ok) {
+      const resetAfter = Number(res.headers?.get?.('x-ratelimit-reset-after') || 0)
+      if (Number.isFinite(resetAfter) && resetAfter > 0) {
+        await wait(Math.min(MAX_RESET_WAIT_MS, Math.ceil(resetAfter * 1000)))
+      }
+    }
+
+    return {
+      ok: res.ok,
+      status: res.status,
+      code: typeof json?.code === 'number' ? json.code : null,
+      message: json?.message || (res.ok ? '' : `HTTP ${res.status}`)
+    }
+  }
+
+  return { ok: false, status: 429, code: null, message: 'Rate limited after retries' }
+}
+
+// Creates a unified transport supporting either direct Discord REST API (works in master & worker)
+// or an Eris bot fallback when BOT_TOKEN is not set (e.g. unit tests with a mocked global.bot).
+function createDeleteTransport ({ token = process.env.BOT_TOKEN, bot = null, fetchImpl = global.fetch, wait = sleep } = {}) {
+  if (token && typeof fetchImpl === 'function') {
+    return {
+      available: true,
+      async bulkDelete (channelID, ids, reason) {
+        return discordRequest({
+          method: 'POST',
+          path: `/channels/${channelID}/messages/bulk-delete`,
+          body: { messages: ids },
+          reason,
+          token,
+          fetchImpl,
+          wait
+        })
+      },
+      async deleteOne (channelID, messageID, reason) {
+        return discordRequest({
+          method: 'DELETE',
+          path: `/channels/${channelID}/messages/${messageID}`,
+          reason,
+          token,
+          fetchImpl,
+          wait
+        })
+      }
+    }
+  }
+
+  if (bot && (typeof bot.deleteMessage === 'function' || typeof bot.deleteMessages === 'function')) {
+    return {
+      available: true,
+      async bulkDelete (channelID, ids, reason) {
+        if (typeof bot.deleteMessages !== 'function') {
+          return { ok: false, status: 400, code: 0, message: 'bulkDelete unavailable' }
+        }
+        try {
+          await bot.deleteMessages(channelID, ids, reason)
+          return { ok: true, status: 204, code: null, message: '' }
+        } catch (err) {
+          return {
+            ok: false,
+            status: err?.status || err?.statusCode || err?.res?.statusCode || 500,
+            code: typeof err?.code === 'number' ? err.code : null,
+            message: String(err?.message || 'Unknown error')
+          }
+        }
+      },
+      async deleteOne (channelID, messageID, reason) {
+        try {
+          await bot.deleteMessage(channelID, messageID, reason)
+          return { ok: true, status: 204, code: null, message: '' }
+        } catch (err) {
+          return {
+            ok: false,
+            status: err?.status || err?.statusCode || err?.res?.statusCode || 500,
+            code: typeof err?.code === 'number' ? err.code : null,
+            message: String(err?.message || 'Unknown error')
+          }
+        }
+      }
+    }
+  }
+
+  return { available: false }
+}
+
+// Deletes a bounded list of `{ id, channelID }` (or `{ id, channel_id }`) messages from Discord,
+// snapshots moderator-deleted rows for alt-detection integrity, and cleans up PostgreSQL `messages`.
+async function deleteMessagesFromDiscord ({
+  guildID = null,
+  targets = [],
+  reason = 'RoboPolice word purge',
+  word = '',
+  moderatorID = null,
+  actorLabel = null,
+  bot = null,
+  token = process.env.BOT_TOKEN,
+  fetchImpl = global.fetch,
+  wait = sleep,
+  altDBImpl = altDB,
+  deleteDBImpl = deleteDB,
+  now = Date.now(),
+  onProgress = null
+} = {}) {
+  const deduped = []
+  const seen = new Set()
+  for (const t of Array.isArray(targets) ? targets : []) {
+    const id = String(t?.id || t?.messageID || '').trim()
+    const channelID = String(t?.channelID || t?.channel_id || '').trim()
+    if (!SNOWFLAKE_RE.test(id) || !SNOWFLAKE_RE.test(channelID)) continue
+    if (seen.has(id)) continue
+    seen.add(id)
+    deduped.push({ id, channelID, channelName: t?.channelName || t?.channel_name || null })
+    if (deduped.length >= MAX_DELETE_PER_RUN) break
+  }
+
+  if (deduped.length === 0) {
+    return {
+      requested: 0,
+      deleted: 0,
+      alreadyDeleted: 0,
+      missingPermission: 0,
+      failed: 0,
+      deletedIds: [],
+      alreadyDeletedIds: [],
+      channels: []
+    }
+  }
+
+  const transport = createDeleteTransport({ token, bot, fetchImpl, wait })
+  if (!transport.available) {
+    const err = new Error('Discord API credentials are not available')
+    err.status = 503
+    throw err
+  }
+
+  // Group by channel to maximize bulk-delete efficiency.
+  const byChannel = new Map()
+  for (const item of deduped) {
+    const list = byChannel.get(item.channelID) || []
+    list.push(item)
+    byChannel.set(item.channelID, list)
+  }
+
+  const deletedIds = []
+  const alreadyDeletedIds = []
+  const channelResults = []
+  let missingPermission = 0
+  let failed = 0
+  let processed = 0
+
+  const reportProgress = () => {
+    if (typeof onProgress === 'function') {
+      try { onProgress({ processed, total: deduped.length, deleted: deletedIds.length }) } catch (_) {}
+    }
+  }
+
+  for (const [channelID, items] of byChannel.entries()) {
+    const chStat = {
+      channelID,
+      channelName: items.find(i => i.channelName)?.channelName || null,
+      deleted: 0,
+      alreadyDeleted: 0,
+      missingPermission: 0,
+      failed: 0
+    }
+
+    const recent = []
+    const singleQueue = []
+    for (const item of items) {
+      if (isBulkDeleteEligible(item.id, now)) recent.push(item.id)
+      else singleQueue.push(item.id)
+    }
+    if (recent.length === 1) {
+      singleQueue.unshift(recent.pop())
+    }
+
+    let channelForbidden = false
+
+    // 1. Bulk-delete chunks for recent (< 14 days) messages when >= 2 exist in this channel.
+    for (let i = 0; i < recent.length; i += BULK_DELETE_CHUNK_SIZE) {
+      const chunk = recent.slice(i, i + BULK_DELETE_CHUNK_SIZE)
+      if (channelForbidden) {
+        chStat.missingPermission += chunk.length
+        missingPermission += chunk.length
+        processed += chunk.length
+        continue
+      }
+      if (chunk.length === 1) {
+        singleQueue.push(chunk[0])
+        continue
+      }
+      const res = await transport.bulkDelete(channelID, chunk, reason)
+      if (res.ok) {
+        deletedIds.push(...chunk)
+        chStat.deleted += chunk.length
+        processed += chunk.length
+        reportProgress()
+      } else if (isPermissionCode(res.status, res.code)) {
+        channelForbidden = true
+        chStat.missingPermission += chunk.length
+        missingPermission += chunk.length
+        processed += chunk.length
+      } else if (isAlreadyGoneCode(res.status, res.code)) {
+        // Channel gone (10003) or all messages missing -> mark alreadyDeleted
+        alreadyDeletedIds.push(...chunk)
+        chStat.alreadyDeleted += chunk.length
+        processed += chunk.length
+        if (res.code === 10003) {
+          // Unknown Channel: remaining single items in this channel are gone too
+          for (const rem of singleQueue.splice(0)) {
+            alreadyDeletedIds.push(rem)
+            chStat.alreadyDeleted++
+            processed++
+          }
+          break
+        }
+      } else if (isBulkAgeOrInvalidError(res.status, res.code)) {
+        // One or more messages aged past 14 days or invalid: fall back to individual deletes.
+        singleQueue.unshift(...chunk)
+      } else {
+        chStat.failed += chunk.length
+        failed += chunk.length
+        processed += chunk.length
+        global.logger?.warn?.(`[WORD-PURGE]: Bulk delete failed in ${channelID}: HTTP ${res.status} (${res.code ?? 'no-code'}) ${res.message}`)
+      }
+    }
+
+    // 2. Individual deletes for old (>= 14 days) or single/fallback messages.
+    for (let idx = 0; idx < singleQueue.length; idx++) {
+      const messageID = singleQueue[idx]
+      if (channelForbidden) {
+        chStat.missingPermission++
+        missingPermission++
+        processed++
+        continue
+      }
+      const res = await transport.deleteOne(channelID, messageID, reason)
+      if (res.ok) {
+        deletedIds.push(messageID)
+        chStat.deleted++
+      } else if (isAlreadyGoneCode(res.status, res.code)) {
+        alreadyDeletedIds.push(messageID)
+        chStat.alreadyDeleted++
+        if (res.code === 10003) {
+          const rest = singleQueue.slice(idx + 1)
+          alreadyDeletedIds.push(...rest)
+          chStat.alreadyDeleted += rest.length
+          processed += rest.length + 1
+          break
+        }
+      } else if (isPermissionCode(res.status, res.code)) {
+        channelForbidden = true
+        chStat.missingPermission++
+        missingPermission++
+      } else {
+        chStat.failed++
+        failed++
+        global.logger?.warn?.(`[WORD-PURGE]: Delete failed for ${channelID}/${messageID}: HTTP ${res.status} (${res.code ?? 'no-code'}) ${res.message}`)
+      }
+      processed++
+      reportProgress()
+    }
+
+    channelResults.push(chStat)
+  }
+
+  // Preserve moderator-deleted snapshots before removing from `messages` (idempotent NOT EXISTS).
+  if (deletedIds.length > 0 && typeof altDBImpl?.snapshotMessagesBeforeDelete === 'function') {
+    await altDBImpl.snapshotMessagesBeforeDelete(deletedIds, {
+      deletedBy: 'moderator',
+      moderatorID: moderatorID || null
+    }).catch(e => {
+      global.logger?.warn?.(`[WORD-PURGE]: snapshotMessagesBeforeDelete failed: ${e.message}`)
+    })
+  }
+
+  const cleanupIds = [...deletedIds, ...alreadyDeletedIds]
+  if (cleanupIds.length > 0 && typeof deleteDBImpl?.deleteMessages === 'function') {
+    await deleteDBImpl.deleteMessages(cleanupIds).catch(e => {
+      global.logger?.warn?.(`[WORD-PURGE]: DB deleteMessages failed: ${e.message}`)
+    })
+  }
+
+  if (deletedIds.length > 0 && zenoh.isEnabled()) {
+    const summaryParts = [
+      word ? `検索語: "${clamp(word, 40)}"` : null,
+      `${deletedIds.length}件削除`,
+      alreadyDeletedIds.length ? `既削除 ${alreadyDeletedIds.length}件` : null,
+      missingPermission ? `権限不足 ${missingPermission}件` : null,
+      actorLabel ? `実行: ${actorLabel}` : null
+    ].filter(Boolean)
+    zenoh.publishEvent({
+      guildId: guildID || 'global',
+      kind: 'security',
+      severity: 'warn',
+      title: word ? `単語検索削除を実行 (${deletedIds.length}件)` : `メッセージ一括削除を実行 (${deletedIds.length}件)`,
+      summary: summaryParts.join(' / '),
+      meta: {
+        action: 'word_purge',
+        word: word || null,
+        deleted: deletedIds.length,
+        alreadyDeleted: alreadyDeletedIds.length,
+        missingPermission,
+        failed,
+        moderatorID: moderatorID || null
+      }
+    })
+  }
+
+  return {
+    requested: deduped.length,
+    deleted: deletedIds.length,
+    alreadyDeleted: alreadyDeletedIds.length,
+    missingPermission,
+    failed,
+    deletedIds,
+    alreadyDeletedIds,
+    channels: channelResults
+  }
+}
+
+module.exports = {
+  MATCH_MODES,
+  MAX_WORD_LEN,
+  DEFAULT_LIMIT,
+  MAX_LIMIT,
+  MAX_DAYS,
+  MAX_DELETE_PER_RUN,
+  BULK_DELETE_CHUNK_SIZE,
+  BULK_DELETE_MAX_AGE_MS,
+  LIVE_SCAN_MAX_MESSAGES,
+  cleanWord,
+  normalizeMatchMode,
+  clampLimit,
+  parseDays,
+  escapeLike,
+  escapeRegExp,
+  buildWordRegex,
+  matchesWord,
+  isBulkDeleteEligible,
+  summarizeTargets,
+  scanLiveChannel,
+  searchMatchingMessages,
+  encodeAuditReason,
+  createDeleteTransport,
+  deleteMessagesFromDiscord
+}
