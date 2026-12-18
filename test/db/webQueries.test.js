@@ -170,6 +170,7 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
     assert.equal(await searchIndexes.isBigramIndexReady('messages', { forceRefresh: true }), false)
     const preIndex = await queries.searchMessages({ guildID: gId, q: 'ロリ' })
     assert.equal(preIndex.items.length, 2)
+    assert.equal(preIndex.searchIndex.ready, false)
 
     // 2. Build search indexes concurrently and verify bigram GIN path
     const built = await searchIndexes.ensureSearchIndexes()
@@ -178,6 +179,9 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
 
     // 2-char Japanese contains & count-free pagination (limit=1 -> hasMore=true, totalExact=false)
     const page1 = await queries.searchMessages({ guildID: gId, q: 'ロリ', limit: 1, offset: 0 })
+    assert.equal(page1.searchIndex.ready, true)
+    assert.equal(page1.searchIndex.guildTsReady, true)
+    assert.equal(page1.fallbackDays, null)
     assert.equal(page1.items.length, 1)
     assert.equal(page1.hasMore, true)
     assert.equal(page1.totalExact, false)

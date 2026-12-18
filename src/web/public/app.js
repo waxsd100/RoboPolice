@@ -1112,6 +1112,17 @@
           </div>
         </div>`
 
+    const idxStatus = data.searchIndex || null
+    const progressSuffix = idxStatus?.building
+      ? `（${escapeHtml(idxStatus.buildingIndex || 'messages')}${idxStatus.progressPct != null ? `: ${idxStatus.progressPct}%` : ''}）`
+      : ''
+    let searchNoticeHtml = ''
+    if (!isSnap && data.fallbackDays) {
+      searchNoticeHtml = `<div class="small" style="padding:8px 14px;border-bottom:1px solid var(--border);background:rgba(245,158,11,0.12);color:var(--text)">${badge(`直近 ${data.fallbackDays} 日に自動フォールバック`, 'badge-warn')} 全期間の検索がタイムアウトしたため直近 ${fmtNum(data.fallbackDays)} 日間から表示しています。${idxStatus?.building ? `現在、高速検索インデックスを構築中${progressSuffix}のため、完了後は全期間が高速に検索できます。` : '期間・チャンネルを絞るとさらに高速に検索できます。'}</div>`
+    } else if (!isSnap && idxStatus?.building && !idxStatus.ready) {
+      searchNoticeHtml = `<div class="small muted" style="padding:8px 14px;border-bottom:1px solid var(--border);background:rgba(59,130,246,0.08)">${badge('検索インデックス構築中', 'badge-info')} バックグラウンドで高速検索インデックスを構築しています${progressSuffix}。${idxStatus.trgmReady ? '3文字以上は既に高速検索に対応済みです（2文字用を仕上げ中）。' : '完了すると全期間の検索が大幅に高速化されます。'}</div>`
+    }
+
     root.innerHTML = `${tabsHtml}
       <section class="panel">
         <div class="filter-bar">
@@ -1135,6 +1146,7 @@
           ${hasAnyFilter ? '<button id="msg-reset-btn" class="ghost-btn" type="button">クリア</button>' : ''}
         </div>
         ${actionBarHtml}
+        ${searchNoticeHtml}
         <div class="table-wrap">
           <table class="data-table">
             <thead>

@@ -666,8 +666,8 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
     if (channelID) { params.push(channelID); conds.push(`s.channel_id = $${params.length}`) }
     if (safeDays) { params.push(safeDays); conds.push(`s.event_ts >= now() - ($${params.length}::int * INTERVAL '1 day')`) }
     if (search) {
-      const useBigrams = await searchIndexes.isBigramIndexReady('alt_message_snapshots')
-      conds.push(wordPurge.buildStoredContentPredicate('s.content', search, mode, params, { useBigrams }))
+      const indexMode = await searchIndexes.getTextIndexMode('alt_message_snapshots')
+      conds.push(wordPurge.buildStoredContentPredicate('s.content', search, mode, params, { indexMode }))
     }
     const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
     const buildSnapQuery = limitOffsetClause => `
@@ -707,59 +707,100 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
     return { total: off + items.length, hasMore, totalExact, limit: lim, offset: off, source: 'snapshots', matchMode: mode, items }
   }
 
-  const conds = []
-  const params = []
-  if (guildID) { params.push(guildID); conds.push(`m.guild_id = $${params.length}`) }
-  if (authorID) { params.push(authorID); conds.push(`m.author_id = $${params.length}`) }
-  if (channelID) { params.push(channelID); conds.push(`m.channel_id = $${params.length}`) }
-  if (safeDays) { params.push(safeDays); conds.push(`m.ts >= now() - ($${params.length}::int * INTERVAL '1 day')`) }
-  if (search) {
-    const useBigrams = await searchIndexes.isBigramIndexReady('messages')
-    conds.push(wordPurge.buildStoredContentPredicate('m.content', search, mode, params, { useBigrams }))
-  }
-  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
-  const buildMsgQuery = limitOffsetClause => `
-    WITH matched AS (
-      SELECT m.id, m.guild_id, m.channel_id, m.author_id, m.content, m.ts,
-             COALESCE(m.attachment_urls, '{}') AS attachment_urls
-      FROM messages m
-      ${where}
-      ORDER BY m.ts DESC
-      ${limitOffsetClause}
-    )
-    SELECT m.id, m.guild_id, g.name AS guild_name, m.channel_id, c.name AS channel_name,
-           m.author_id, p.username AS author_username, p.global_name AS author_global_name,
-           m.content, m.ts, m.attachment_urls
-    FROM matched m
-    LEFT JOIN guilds g ON g.id = m.guild_id
-    LEFT JOIN discord_channels c ON c.id = m.channel_id
-    LEFT JOIN member_activity_profiles p ON p.guild_id = m.guild_id AND p.user_id = m.author_id
-    ORDER BY m.ts DESC`
+  const indexMode = search ? await searchIndexes.getTextIndexMode('messages') : 'none'
+  const hasFastIndex = searchIndexes.hasFastTextIndexForTerm(indexMode, search)
 
-  let total = 0
-  let hasMore = false
-  let totalExact = true
-  let items = []
-  if (search && mode === 'word') {
-    const cap = Math.min(Math.max((off + lim) * 6, 300), 2000)
-    const { rows } = await pool.query(buildMsgQuery(`LIMIT $${params.length + 1}`), [...params, cap])
-    const decoded = rows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
-    const filtered = decoded.filter(r => wordPurge.matchesWord(r.content, search, 'word'))
-    hasMore = filtered.length > off + lim || rows.length >= cap
-    totalExact = rows.length < cap
-    total = filtered.length
-    items = filtered.slice(off, off + lim)
-  } else {
-    const { rows } = await pool.query(
+  const executeMsgSearch = async (daysFilter, timeoutMs = null) => {
+    const conds = []
+    const params = []
+    if (guildID) { params.push(guildID); conds.push(`m.guild_id = $${params.length}`) }
+    if (authorID) { params.push(authorID); conds.push(`m.author_id = $${params.length}`) }
+    if (channelID) { params.push(channelID); conds.push(`m.channel_id = $${params.length}`) }
+    if (daysFilter) { params.push(daysFilter); conds.push(`m.ts >= now() - ($${params.length}::int * INTERVAL '1 day')`) }
+    if (search) conds.push(wordPurge.buildStoredContentPredicate('m.content', search, mode, params, { indexMode }))
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+    const buildMsgQuery = limitOffsetClause => `
+      WITH matched AS (
+        SELECT m.id, m.guild_id, m.channel_id, m.author_id, m.content, m.ts,
+               COALESCE(m.attachment_urls, '{}') AS attachment_urls
+        FROM messages m
+        ${where}
+        ORDER BY m.ts DESC
+        ${limitOffsetClause}
+      )
+      SELECT m.id, m.guild_id, g.name AS guild_name, m.channel_id, c.name AS channel_name,
+             m.author_id, p.username AS author_username, p.global_name AS author_global_name,
+             m.content, m.ts, m.attachment_urls
+      FROM matched m
+      LEFT JOIN guilds g ON g.id = m.guild_id
+      LEFT JOIN discord_channels c ON c.id = m.channel_id
+      LEFT JOIN member_activity_profiles p ON p.guild_id = m.guild_id AND p.user_id = m.author_id
+      ORDER BY m.ts DESC`
+
+    const runQuery = (sql, queryParams) => {
+      if (timeoutMs && typeof pool.inTransaction === 'function') {
+        const safeTimeout = Math.max(1000, Math.floor(timeoutMs))
+        return pool.inTransaction(async client => {
+          await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`)
+          return client.query(sql, queryParams)
+        })
+      }
+      return pool.query(sql, queryParams)
+    }
+
+    if (search && mode === 'word') {
+      const cap = Math.min(Math.max((off + lim) * 6, 300), 2000)
+      const { rows } = await runQuery(buildMsgQuery(`LIMIT $${params.length + 1}`), [...params, cap])
+      const decoded = rows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
+      const filtered = decoded.filter(r => wordPurge.matchesWord(r.content, search, 'word'))
+      return {
+        hasMore: filtered.length > off + lim || rows.length >= cap,
+        totalExact: rows.length < cap,
+        total: filtered.length,
+        items: filtered.slice(off, off + lim)
+      }
+    }
+    const { rows } = await runQuery(
       buildMsgQuery(`LIMIT $${params.length + 1} OFFSET $${params.length + 2}`),
       [...params, lim + 1, off]
     )
-    hasMore = rows.length > lim
+    const hasMore = rows.length > lim
     const pageRows = hasMore ? rows.slice(0, lim) : rows
-    items = pageRows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
-    totalExact = !hasMore && (items.length > 0 || off === 0)
-    total = off + items.length
+    const items = pageRows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
+    const totalExact = !hasMore && (items.length > 0 || off === 0)
+    return { total: off + items.length, hasMore, totalExact, items }
   }
+
+  const isPgTimeout = err => err?.code === '57014' || /statement timeout|query read timeout/i.test(String(err?.message || ''))
+  let fallbackDays = null
+  let queryResult
+  // When no backing GIN index covers this query yet (e.g. still building in background or 1-char term)
+  // and the user searched all-time history, cap the full scan at 8s and automatically fall back to
+  // recent indexed time windows (90d -> 30d -> 7d) instead of failing with HTTP 504 after 30s.
+  if (search && !safeDays && !hasFastIndex && off === 0 && typeof pool.inTransaction === 'function') {
+    try {
+      queryResult = await executeMsgSearch(null, 8000)
+    } catch (err) {
+      if (!isPgTimeout(err)) throw err
+      let lastErr = err
+      for (const winDays of [90, 30, 7]) {
+        try {
+          queryResult = await executeMsgSearch(winDays, 8000)
+          fallbackDays = winDays
+          lastErr = null
+          break
+        } catch (winErr) {
+          if (!isPgTimeout(winErr)) throw winErr
+          lastErr = winErr
+        }
+      }
+      if (lastErr) throw lastErr
+    }
+  } else {
+    queryResult = await executeMsgSearch(safeDays)
+  }
+
+  let { total, hasMore, totalExact, items } = queryResult
 
   let liveScanned = false
   if (includeLive && channelID && DISCORD_ID_RE.test(String(channelID)) && off === 0) {
@@ -805,7 +846,20 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
     }
   }
 
-  return { total, hasMore, totalExact, limit: lim, offset: off, source: 'messages', matchMode: mode, liveScanned, items }
+  const searchIndex = await searchIndexes.getSearchIndexStatus().catch(() => null)
+  return {
+    total,
+    hasMore,
+    totalExact,
+    limit: lim,
+    offset: off,
+    source: 'messages',
+    matchMode: mode,
+    liveScanned,
+    fallbackDays,
+    searchIndex,
+    items
+  }
 }
 
 async function deleteMessagesByIds ({ guildID = null, messageIds = [], targets = [], reason = '', fetchImpl = global.fetch, token = process.env.BOT_TOKEN } = {}) {
