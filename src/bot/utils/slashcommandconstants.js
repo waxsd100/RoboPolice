@@ -589,6 +589,66 @@ exports.commands = [
     ]
   },
   {
+    name: 'purgeword',
+    dm_permission: false,
+    ...describe('Search messages containing a specific word and delete them (with preview confirmation)', '特定の単語を含むメッセージを検索し、プレビュー確認のうえで削除する'),
+    options: [
+      {
+        type: STRING,
+        name: 'word',
+        ...describe('Word or phrase to search for (1-100 characters)', '検索する単語・フレーズ（1〜100文字）'),
+        max_length: 100,
+        required: true
+      },
+      {
+        type: CHANNEL,
+        name: 'channel',
+        ...describe('Limit search to one channel or thread (omit for entire server)', '対象チャンネル・スレッド（省略するとサーバー全体）'),
+        channel_types: [0, 2, 5, 10, 11, 12, 13],
+        required: false
+      },
+      {
+        type: USER,
+        name: 'user',
+        ...describe('Limit search to one user (omit for everyone)', '対象ユーザー（省略すると全員）'),
+        required: false
+      },
+      {
+        type: INTEGER,
+        name: 'days',
+        ...describe('Only messages from the last N days (1-365; omit for all stored history)', '直近何日分を対象にするか（1〜365日、省略時は全期間）'),
+        min_value: 1,
+        max_value: 365,
+        required: false
+      },
+      {
+        type: INTEGER,
+        name: 'limit',
+        ...describe('Maximum messages to delete (1-100, default 50)', '最大削除件数（1〜100、初期値 50）'),
+        min_value: 1,
+        max_value: 100,
+        required: false
+      },
+      {
+        type: STRING,
+        name: 'match',
+        ...describe('How to match the word (default: contains)', '一致方式（初期値: 部分一致）'),
+        required: false,
+        choices: [
+          choice('contains', 'Contains (default, case-insensitive)', '部分一致（初期値・日本語対応）'),
+          choice('word', 'Whole word (bounded by spaces/punctuation)', '単語一致（区切り境界で一致）'),
+          choice('exact', 'Exact message (entire message equals word)', '完全一致（本文全体が一致）')
+        ]
+      },
+      {
+        type: BOOLEAN,
+        name: 'dry_run',
+        ...describe('True to only preview matching messages without showing delete buttons', 'True で検索プレビューのみ表示（削除ボタンを出さない）'),
+        required: false
+      }
+    ]
+  },
+  {
     name: 'invite',
     ...describe('Links to invite the bot, by what it is for', '用途別の BOT の招待リンク')
   },

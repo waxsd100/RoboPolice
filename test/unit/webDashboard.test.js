@@ -119,9 +119,26 @@ describe('webDashboard HTTP server & API', () => {
       getProfileDetail: async (gId, uId) => (gId === '100' && uId === '200'
         ? { guildId: gId, userId: uId, profile: { user_id: uId, status: 'banned' }, guildMemberships: [], messages: [], snapshots: [], alerts: [], wickCommands: [] }
         : null),
+      listChannels: async opts => {
+        calls.push(['listChannels', opts])
+        return opts.guildID === '100' ? [{ id: '500', guild_id: '100', name: 'general', ignored: false }] : []
+      },
       searchMessages: async opts => {
         calls.push(['searchMessages', opts])
-        return { total: 1, limit: 50, offset: 0, source: opts.source, items: [{ id: 'm1', content: 'hello' }] }
+        return { total: 1, limit: 50, offset: 0, source: opts.source, matchMode: opts.matchMode, items: [{ id: 'm1', content: 'hello' }] }
+      },
+      deleteMessagesByIds: async opts => {
+        calls.push(['deleteMessagesByIds', opts])
+        if (!Array.isArray(opts.messageIds) || opts.messageIds.length === 0) return { error: 'messageIds required', status: 400 }
+        return { data: { requested: opts.messageIds.length, deleted: opts.messageIds.length, alreadyDeleted: 0, missingPermission: 0, failed: 0, deletedIds: opts.messageIds, alreadyDeletedIds: [], channels: [] } }
+      },
+      purgeMessagesByWord: async opts => {
+        calls.push(['purgeMessagesByWord', opts])
+        if (!opts.guildID || !opts.word) return { error: 'guildId and word required', status: 400 }
+        if (opts.dryRun) {
+          return { data: { dryRun: true, guildId: opts.guildID, word: opts.word, matchMode: opts.matchMode, total: 2, targetCount: 2, truncated: false, channelBreakdown: [{ channelID: '500', channelName: 'general', count: 2 }], bulkEligibleCount: 2, oldMessageCount: 0, preview: [] } }
+        }
+        return { data: { dryRun: false, guildId: opts.guildID, word: opts.word, matchMode: opts.matchMode, totalMatched: 2, requested: 2, deleted: 1, alreadyDeleted: 1, missingPermission: 0, failed: 0, deletedIds: ['1001'], alreadyDeletedIds: ['1002'], channels: [] } }
       },
       listMentions: async opts => {
         calls.push(['listMentions', opts])
@@ -279,9 +296,16 @@ describe('webDashboard HTTP server & API', () => {
     assert.equal((await rawRequest(baseUrl, '/api/profiles/100/200')).status, 200)
     assert.equal((await rawRequest(baseUrl, '/api/profiles/100/999')).status, 404)
 
-    const msgs = await rawRequest(baseUrl, '/api/messages?source=snapshots&q=hello')
+    const chans = await rawRequest(baseUrl, '/api/channels?guildId=100')
+    assert.equal(chans.status, 200)
+    assert.equal(chans.json.items[0].id, '500')
+
+    const msgs = await rawRequest(baseUrl, '/api/messages?source=snapshots&q=hello&days=7&matchMode=word')
     assert.equal(msgs.status, 200)
     assert.equal(msgs.json.source, 'snapshots')
+    assert.equal(msgs.json.matchMode, 'word')
+    assert.equal(calls.at(-1)[1].days, '7')
+    assert.equal(calls.at(-1)[1].matchMode, 'word')
 
     assert.equal((await rawRequest(baseUrl, '/api/mentions?status=done&q=hi')).status, 200)
     assert.equal((await rawRequest(baseUrl, '/api/mentions/stats?days=30')).status, 200)
@@ -295,6 +319,57 @@ describe('webDashboard HTTP server & API', () => {
     assert.equal((await rawRequest(baseUrl, '/api/guilds/100/settings')).status, 200)
     assert.equal((await rawRequest(baseUrl, '/api/guilds/999/settings')).status, 404)
     assert.equal((await rawRequest(baseUrl, '/api/unknown')).status, 404)
+  })
+
+  test('message delete & word purge endpoints validate input, support dryRun preview, and broadcast messagesDeleted', async () => {
+    const badDel = await rawRequest(baseUrl, '/api/messages/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messageIds: [] })
+    })
+    assert.equal(badDel.status, 400)
+    assert.equal(broadcasted.length, 0)
+
+    const okDel = await rawRequest(baseUrl, '/api/messages/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ guildId: '100', messageIds: ['9001', '9002'], reason: 'spam' })
+    })
+    assert.equal(okDel.status, 200)
+    assert.equal(okDel.json.deleted, 2)
+    assert.deepEqual(broadcasted, [{ type: 'messagesDeleted', ids: ['9001', '9002'] }])
+
+    const badPurge = await rawRequest(baseUrl, '/api/messages/purge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ word: 'spam' })
+    })
+    assert.equal(badPurge.status, 400)
+
+    const dryPurge = await rawRequest(baseUrl, '/api/messages/purge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ guildId: '100', word: 'spam', matchMode: 'word', dryRun: true })
+    })
+    assert.equal(dryPurge.status, 200)
+    assert.equal(dryPurge.json.dryRun, true)
+    assert.equal(dryPurge.json.targetCount, 2)
+    assert.equal(broadcasted.length, 1, 'dryRun must not broadcast messagesDeleted')
+
+    const execPurge = await rawRequest(baseUrl, '/api/messages/purge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ guildId: '100', word: 'spam', matchMode: 'word', dryRun: false, reason: 'cleanup' })
+    })
+    assert.equal(execPurge.status, 200)
+    assert.equal(execPurge.json.dryRun, false)
+    assert.equal(execPurge.json.deleted, 1)
+    assert.equal(execPurge.json.alreadyDeleted, 1)
+    assert.deepEqual(broadcasted[1], { type: 'messagesDeleted', ids: ['1001', '1002'] })
+
+    const spaMessages = await rawRequest(baseUrl, '/messages')
+    assert.equal(spaMessages.status, 200)
+    assert.match(spaMessages.text, /nav-messages/)
   })
 
   test('write endpoints update alerts/settings and broadcast guildSettingsUpdated to workers', async () => {
@@ -596,6 +671,7 @@ describe('webDashboard Zenoh SSE & realtime endpoints', () => {
   })
 
   test('settings forms avoid multi-input <label> focus hijacking, define disabled/grid CSS, and support editing existing tag rules', () => {
+    const html = fs.readFileSync(path.join(webServer.PUBLIC_DIR, 'index.html'), 'utf8')
     const appJs = fs.readFileSync(path.join(webServer.PUBLIC_DIR, 'app.js'), 'utf8')
     const css = fs.readFileSync(path.join(webServer.PUBLIC_DIR, 'styles.css'), 'utf8')
 
@@ -604,5 +680,10 @@ describe('webDashboard Zenoh SSE & realtime endpoints', () => {
     assert.ok(appJs.includes('tagrule-edit-banner'), 'editing a Server Tag rule must display edit-mode banner')
     assert.ok(css.includes('.text-input:disabled'), 'disabled inputs must have explicit visual styling')
     assert.ok(css.includes('.field-group') && css.includes('.range-inputs'), 'form grid and range inputs must be styled to avoid column overlap')
+
+    // Message search & word purge UI assertions
+    assert.ok(html.includes('id="nav-messages"') && html.includes('id="confirm-modal"'), 'index.html must expose messages nav item and confirm modal')
+    assert.ok(appJs.includes('function highlightSnippet') && appJs.includes('/api/messages/delete') && appJs.includes('/api/messages/purge'), 'app.js must implement keyword highlighting and message delete/purge flows')
+    assert.ok(css.includes('.confirm-modal') && css.includes('.search-hit') && css.includes('.msg-action-bar'), 'styles.css must style confirm modal, search hits, and action bar')
   })
 })
