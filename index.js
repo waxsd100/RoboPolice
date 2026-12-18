@@ -10,6 +10,7 @@ if (global.cluster.isMaster) {
   // Workers inherit the environment when forked, so only the master reads Secret Manager.
   // Workers start only once the database schema is current.
   loadSecrets().then(async () => {
+    global.logger.startup('[DB]: Checking database migrations...')
     const applied = await require('./src/db/migrate').migrate({ log: m => global.logger.startup(`[DB]: ${m}`) })
     if (applied.length) global.logger.startup(`[DB]: Applied ${applied.length} migration(s)`)
     global.logger.startup('Master node init')
