@@ -400,6 +400,10 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
     assert.equal(built.acquired, true)
     assert.equal(await searchIndexes.isBigramIndexReady('messages', { forceRefresh: true }), true)
     assert.equal(await searchIndexes.isBigramIndexReady('alt_message_snapshots', { forceRefresh: true }), true)
+    const idxStatus = await searchIndexes.getSearchIndexStatus({ forceRefresh: true })
+    assert.equal(idxStatus.ready, true)
+    assert.equal(idxStatus.trgmReady, true)
+    assert.equal(idxStatus.guildTsReady, true)
 
     const indexes = new Set((await q("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'")).map(r => r.indexname))
     assert.ok(!indexes.has('youtube_videos_channel_views'), 'unused view_count index is dropped so stats syncs use HOT updates')
@@ -414,8 +418,10 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       'youtube_videos_orphan_external',
       'messages_unembedded',
       'messages_guild_ts',
+      'messages_content_trgm',
       'messages_content_bigrams',
       'alt_message_snapshots_event_ts',
+      'alt_message_snapshots_content_trgm',
       'alt_message_snapshots_content_bigrams',
       'mention_logs_guild_created',
       'mention_logs_guild_user_created',
