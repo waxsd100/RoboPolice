@@ -1299,8 +1299,8 @@ a:hover { text-decoration: underline; }
   flex-direction: column;
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
   z-index: 61;
   overflow: hidden;
 }

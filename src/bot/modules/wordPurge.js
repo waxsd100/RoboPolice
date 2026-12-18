@@ -10,6 +10,7 @@
 //   - If a channel returns 403 (Missing Access / Missing Permissions), remaining items in that
 //     channel are marked `missing_permission` immediately without wasting API calls.
 const pool = require('../../db/clients/postgres')
+const { fromStoredContent, toStoredContent } = require('../../db/interfaces/postgres/create')
 const deleteDB = require('../../db/interfaces/postgres/delete')
 const altDB = require('../../db/interfaces/postgres/altDetection')
 const messageBatcher = require('../../db/messageBatcher')
@@ -108,24 +109,74 @@ function isBulkDeleteEligible (messageID, now = Date.now()) {
   return (now - ts) < BULK_DELETE_MAX_AGE_MS
 }
 
+function decodeStoredContent (stored) {
+  return fromStoredContent(stored)
+}
+
+function hasBigramSupport (term) {
+  return [...String(term || '').split(String.fromCharCode(1)).join('')].length >= 2
+}
+
+// Builds a SQL predicate matching both raw text and `toStoredContent`-escaped text stored in
+// PostgreSQL `messages` / `alt_message_snapshots` (e.g. URLs `https:\/\/...`, `foo\_bar`).
+// For >=2-character terms, pairs a `robopolice_bigrams(...) @> robopolice_bigrams($p)` GIN
+// prefilter with the exact `ILIKE` / `lower(btrim(...))` check so both 2-char CJK words
+// (e.g. "ロリ") and longer words/URLs use the bigram GIN index instead of scanning the heap.
+function buildStoredContentPredicate (columnSql, search, mode, params) {
+  const stored = toStoredContent(search)
+  const hasDistinctStored = Boolean(stored && stored !== 'None' && stored !== search)
+
+  const branchSql = term => {
+    const useBigram = hasBigramSupport(term)
+    if (mode === 'exact') {
+      params.push(term)
+      const pTerm = `$${params.length}`
+      if (!useBigram) return `lower(btrim(${columnSql})) = lower(${pTerm})`
+      return `(robopolice_bigrams(${columnSql}) @> robopolice_bigrams(${pTerm}) AND lower(btrim(${columnSql})) = lower(${pTerm}))`
+    }
+    params.push(`%${escapeLike(term)}%`)
+    const pLike = `$${params.length}`
+    if (!useBigram) return `${columnSql} ILIKE ${pLike} ESCAPE '\\'`
+    params.push(term)
+    const pTerm = `$${params.length}`
+    return `(robopolice_bigrams(${columnSql}) @> robopolice_bigrams(${pTerm}) AND ${columnSql} ILIKE ${pLike} ESCAPE '\\')`
+  }
+
+  const primary = branchSql(search)
+  if (!hasDistinctStored) return primary
+  const secondary = branchSql(stored)
+  return `(${primary} OR ${secondary})`
+}
+
 function summarizeTargets (items, now = Date.now()) {
   const channelMap = new Map()
+  const guildMap = new Map()
   let bulkEligibleCount = 0
   let oldMessageCount = 0
   for (const item of items) {
     const chID = String(item.channel_id || item.channelID || '')
     if (!chID) continue
     const chName = item.channel_name || item.channelName || null
+    const gID = String(item.guild_id || item.guildID || '')
+    const gName = item.guild_name || item.guildName || null
     const entry = channelMap.get(chID) || { channelID: chID, channelName: chName, count: 0 }
     if (!entry.channelName && chName) entry.channelName = chName
     entry.count++
     channelMap.set(chID, entry)
 
+    if (gID) {
+      const gEntry = guildMap.get(gID) || { guildID: gID, guildName: gName, count: 0 }
+      if (!gEntry.guildName && gName) gEntry.guildName = gName
+      gEntry.count++
+      guildMap.set(gID, gEntry)
+    }
+
     if (isBulkDeleteEligible(item.id, now)) bulkEligibleCount++
     else oldMessageCount++
   }
   const channelBreakdown = [...channelMap.values()].sort((a, b) => b.count - a.count)
-  return { channelBreakdown, bulkEligibleCount, oldMessageCount }
+  const guildBreakdown = [...guildMap.values()].sort((a, b) => b.count - a.count)
+  return { channelBreakdown, guildBreakdown, bulkEligibleCount, oldMessageCount }
 }
 
 // Scans recent messages directly from a Discord channel via Eris `channel.getMessages` so
@@ -169,7 +220,7 @@ async function scanLiveChannel (channel, {
       }
       const msgAuthorId = String(msg.author?.id || '')
       if (authorID && msgAuthorId !== String(authorID)) continue
-      if (!matchesWord(msg.content, word, matchMode)) continue
+      if (word && !matchesWord(msg.content, word, matchMode)) continue
       matches.push({
         id: String(msg.id),
         guild_id: String(guildID || channel.guild?.id || ''),
@@ -191,10 +242,96 @@ async function scanLiveChannel (channel, {
   return matches
 }
 
+// Scans recent messages directly from Discord REST API (works in master Web Console process
+// where `global.bot` is not available) so unlogged or newly sent messages can be found & deleted.
+async function scanLiveChannelRest ({
+  channelID,
+  guildID = null,
+  guildName = null,
+  channelName = null,
+  word = '',
+  authorID = null,
+  days = null,
+  matchMode = 'contains',
+  maxScan = LIVE_SCAN_MAX_MESSAGES,
+  token = process.env.BOT_TOKEN,
+  fetchImpl = global.fetch,
+  wait = sleep,
+  now = Date.now()
+} = {}) {
+  if (!channelID || !SNOWFLAKE_RE.test(String(channelID)) || !token || typeof fetchImpl !== 'function') return []
+  const cutoffMs = days ? now - (days * 24 * 60 * 60 * 1000) : null
+  const matches = []
+  let before = null
+  let scanned = 0
+
+  while (scanned < maxScan) {
+    const batchLimit = Math.min(LIVE_SCAN_PAGE_SIZE, maxScan - scanned)
+    const qs = before ? `limit=${batchLimit}&before=${encodeURIComponent(before)}` : `limit=${batchLimit}`
+    let page = null
+    for (let attempt = 0; attempt <= MAX_429_RETRIES; attempt++) {
+      let res
+      try {
+        res = await fetchImpl(`${DISCORD_API}/channels/${channelID}/messages?${qs}`, {
+          method: 'GET',
+          headers: { Authorization: `Bot ${token}` }
+        })
+      } catch (err) {
+        global.logger?.warn?.(`[WORD-PURGE]: REST live scan network error for ${channelID}: ${err?.message || err}`)
+        return matches
+      }
+      if (res.status === 429 && attempt < MAX_429_RETRIES) {
+        const json = await res.json().catch(() => null)
+        const retrySec = Number(json?.retry_after ?? res.headers?.get?.('retry-after') ?? 1)
+        await wait(Math.min(MAX_RETRY_WAIT_MS, Math.max(250, Math.ceil((Number.isFinite(retrySec) ? retrySec : 1) * 1000))))
+        continue
+      }
+      if (!res.ok) return matches
+      page = await res.json().catch(() => null)
+      break
+    }
+    if (!Array.isArray(page) || page.length === 0) break
+    scanned += page.length
+
+    let hitCutoff = false
+    for (const msg of page) {
+      if (!msg?.id) continue
+      const msgMs = msg.timestamp ? Date.parse(msg.timestamp) : (snowflakeToMs(msg.id) || 0)
+      if (cutoffMs !== null && msgMs > 0 && msgMs < cutoffMs) {
+        hitCutoff = true
+        continue
+      }
+      const msgAuthorId = String(msg.author?.id || '')
+      if (authorID && msgAuthorId !== String(authorID)) continue
+      if (word && !matchesWord(msg.content, word, matchMode)) continue
+      const attachmentUrls = Array.isArray(msg.attachments) ? msg.attachments.map(a => a?.url).filter(Boolean) : []
+      matches.push({
+        id: String(msg.id),
+        guild_id: guildID ? String(guildID) : null,
+        guild_name: guildName || null,
+        channel_id: String(channelID),
+        channel_name: channelName || null,
+        author_id: msgAuthorId || null,
+        author_username: msg.author?.username || null,
+        author_global_name: msg.author?.global_name || msg.author?.globalName || null,
+        content: String(msg.content || ''),
+        attachment_urls: attachmentUrls,
+        ts: msgMs ? new Date(msgMs).toISOString() : null,
+        from_live_scan: true
+      })
+    }
+
+    before = page[page.length - 1].id
+    if (hitCutoff || page.length < batchLimit) break
+  }
+
+  return matches
+}
+
 // Searches stored messages in PostgreSQL (and optionally merges recent live messages from a
 // specific Discord channel). Only returns messages with a valid channel_id (required for deletion).
 async function searchMatchingMessages ({
-  guildID,
+  guildID = null,
   word,
   channelID = null,
   authorID = null,
@@ -203,12 +340,16 @@ async function searchMatchingMessages ({
   limit = DEFAULT_LIMIT,
   offset = 0,
   liveChannel = null,
+  includeLiveRest = false,
+  token = process.env.BOT_TOKEN,
+  fetchImpl = global.fetch,
+  wait = sleep,
   flushBatch = false,
   poolImpl = pool,
   now = Date.now()
 } = {}) {
   const clean = cleanWord(word)
-  if (!guildID || !clean) {
+  if (!clean) {
     return {
       word: clean,
       matchMode: normalizeMatchMode(matchMode),
@@ -216,6 +357,7 @@ async function searchMatchingMessages ({
       items: [],
       truncated: false,
       channelBreakdown: [],
+      guildBreakdown: [],
       bulkEligibleCount: 0,
       oldMessageCount: 0,
       liveScanned: false
@@ -231,9 +373,13 @@ async function searchMatchingMessages ({
     await messageBatcher.submitBatch(Infinity).catch(() => {})
   }
 
-  const conds = ['m.guild_id = $1', 'm.channel_id IS NOT NULL']
-  const params = [String(guildID)]
+  const conds = ['m.channel_id IS NOT NULL']
+  const params = []
 
+  if (guildID) {
+    params.push(String(guildID))
+    conds.push(`m.guild_id = $${params.length}`)
+  }
   if (channelID) {
     params.push(String(channelID))
     conds.push(`m.channel_id = $${params.length}`)
@@ -246,57 +392,83 @@ async function searchMatchingMessages ({
     params.push(safeDays)
     conds.push(`m.ts >= now() - ($${params.length}::int * INTERVAL '1 day')`)
   }
-  if (mode === 'exact') {
-    params.push(clean)
-    conds.push(`lower(btrim(m.content)) = lower($${params.length})`)
-  } else {
-    params.push(`%${escapeLike(clean)}%`)
-    conds.push(`m.content ILIKE $${params.length} ESCAPE '\\'`)
-  }
+  conds.push(buildStoredContentPredicate('m.content', clean, mode, params))
 
   const where = `WHERE ${conds.join(' AND ')}`
-  const baseSelect = `
-    SELECT m.id, m.guild_id, m.channel_id, c.name AS channel_name,
+  const buildEnrichedQuery = limitOffsetClause => `
+    WITH matched AS (
+      SELECT m.id, m.guild_id, m.channel_id, m.author_id, m.content, m.ts
+      FROM messages m
+      ${where}
+      ORDER BY m.ts DESC
+      ${limitOffsetClause}
+    )
+    SELECT m.id, m.guild_id, g.name AS guild_name, m.channel_id, c.name AS channel_name,
            m.author_id, p.username AS author_username, p.global_name AS author_global_name,
            m.content, m.ts
-    FROM messages m
+    FROM matched m
+    LEFT JOIN guilds g ON g.id = m.guild_id
     LEFT JOIN discord_channels c ON c.id = m.channel_id
     LEFT JOIN member_activity_profiles p ON p.guild_id = m.guild_id AND p.user_id = m.author_id
-    ${where}
     ORDER BY m.ts DESC`
 
   let dbTotal = 0
   let dbItems = []
+  let dbHasMore = false
+  let totalExact = true
 
   if (mode === 'word') {
-    const fetchCap = Math.min(Math.max((off + lim) * 8, 500), WORD_FILTER_SCAN_CAP)
-    const { rows } = await poolImpl.query(`${baseSelect} LIMIT $${params.length + 1}`, [...params, fetchCap])
-    const filtered = rows.filter(r => matchesWord(r.content, clean, 'word'))
+    const fetchCap = Math.min(Math.max((off + lim) * 6, 300), WORD_FILTER_SCAN_CAP)
+    const { rows } = await poolImpl.query(
+      buildEnrichedQuery(`LIMIT $${params.length + 1}`),
+      [...params, fetchCap]
+    )
+    const decoded = rows.map(r => ({ ...r, content: decodeStoredContent(r.content) }))
+    const filtered = decoded.filter(r => matchesWord(r.content, clean, 'word'))
+    dbHasMore = filtered.length > off + lim || rows.length >= fetchCap
+    totalExact = rows.length < fetchCap
     dbTotal = filtered.length
     dbItems = filtered.slice(off, off + lim)
   } else {
-    const [countRes, rowsRes] = await Promise.all([
-      poolImpl.query(`SELECT count(*)::int AS total FROM messages m ${where}`, params),
-      poolImpl.query(`${baseSelect} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`, [...params, lim, off])
-    ])
-    dbTotal = countRes.rows[0]?.total || 0
-    dbItems = rowsRes.rows
+    const { rows } = await poolImpl.query(
+      buildEnrichedQuery(`LIMIT $${params.length + 1} OFFSET $${params.length + 2}`),
+      [...params, lim + 1, off]
+    )
+    dbHasMore = rows.length > lim
+    const pageRows = dbHasMore ? rows.slice(0, lim) : rows
+    dbItems = pageRows.map(r => ({ ...r, content: decodeStoredContent(r.content) }))
+    totalExact = !dbHasMore && (dbItems.length > 0 || off === 0)
+    dbTotal = off + dbItems.length
   }
 
   let items = dbItems
   let total = dbTotal
+  let hasMore = dbHasMore
   let liveScanned = false
 
-  if (liveChannel && off === 0) {
+  if ((liveChannel || (includeLiveRest && channelID)) && off === 0) {
     liveScanned = true
-    const liveMatches = await scanLiveChannel(liveChannel, {
-      guildID,
-      word: clean,
-      authorID,
-      days: safeDays,
-      matchMode: mode,
-      now
-    })
+    const liveMatches = liveChannel
+      ? await scanLiveChannel(liveChannel, {
+        guildID,
+        word: clean,
+        authorID,
+        days: safeDays,
+        matchMode: mode,
+        now
+      })
+      : await scanLiveChannelRest({
+        channelID,
+        guildID,
+        word: clean,
+        authorID,
+        days: safeDays,
+        matchMode: mode,
+        token,
+        fetchImpl,
+        wait,
+        now
+      })
     if (liveMatches.length > 0) {
       const byId = new Map()
       for (const r of dbItems) byId.set(String(r.id), r)
@@ -308,6 +480,7 @@ async function searchMatchingMessages ({
         }
       }
       total = Math.max(dbTotal + addedFromLive, byId.size)
+      if (byId.size > lim) hasMore = true
       items = [...byId.values()]
         .sort((a, b) => {
           const ta = a.ts ? new Date(a.ts).getTime() : (snowflakeToMs(a.id) || 0)
@@ -323,8 +496,10 @@ async function searchMatchingMessages ({
     word: clean,
     matchMode: mode,
     total,
+    hasMore,
+    totalExact,
     items,
-    truncated: total > items.length,
+    truncated: hasMore || total > items.length,
     ...summary,
     liveScanned
   }
@@ -714,8 +889,11 @@ module.exports = {
   buildWordRegex,
   matchesWord,
   isBulkDeleteEligible,
+  decodeStoredContent,
+  buildStoredContentPredicate,
   summarizeTargets,
   scanLiveChannel,
+  scanLiveChannelRest,
   searchMatchingMessages,
   encodeAuditReason,
   createDeleteTransport,

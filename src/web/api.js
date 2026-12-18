@@ -175,6 +175,7 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
       // GET /api/messages
       if (pathname === '/api/messages') {
         if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
+        const rawLive = sp.get('includeLive')
         return sendJson(res, 200, await queries.searchMessages({
           guildID,
           authorID: sp.get('authorId') || null,
@@ -183,6 +184,7 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
           days: sp.get('days') || null,
           matchMode: sp.get('matchMode') || 'contains',
           source: sp.get('source') === 'snapshots' ? 'snapshots' : 'messages',
+          includeLive: rawLive === 'true' || rawLive === '1',
           limit: sp.get('limit'),
           offset: sp.get('offset')
         }))
@@ -195,6 +197,7 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
         const result = await queries.deleteMessagesByIds({
           guildID: body.guildId || null,
           messageIds: body.messageIds,
+          targets: body.targets,
           reason: body.reason || ''
         })
         if (result.error) return sendJson(res, result.status || 400, { error: result.error })
@@ -215,6 +218,7 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
           days: body.days ?? null,
           matchMode: body.matchMode ?? 'contains',
           limit: body.limit ?? 50,
+          includeLive: Boolean(body.includeLive),
           dryRun: Boolean(body.dryRun),
           reason: body.reason || ''
         })
@@ -449,6 +453,10 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
       return sendJson(res, 404, { error: 'API route not found' })
     } catch (e) {
       if (e.status) return sendJson(res, e.status, { error: e.message })
+      if (e.code === '57014' || /statement timeout|query read timeout/i.test(String(e.message || ''))) {
+        global.logger?.warn?.(`[WEB-API]: ${method} ${pathname} timed out: ${e.message}`)
+        return sendJson(res, 504, { error: '検索がタイムアウトしました。期間・チャンネル・2文字以上のキーワードで絞り込んで再度お試しください。' })
+      }
       global.logger?.warn?.(`[WEB-API]: ${method} ${pathname} failed: ${e.message}`)
       return sendJson(res, 500, { error: 'Internal server error' })
     }
