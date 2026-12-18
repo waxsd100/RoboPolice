@@ -113,25 +113,39 @@ function decodeStoredContent (stored) {
   return fromStoredContent(stored)
 }
 
+function hasBigramSupport (term) {
+  return [...String(term || '').split(String.fromCharCode(1)).join('')].length >= 2
+}
+
 // Builds a SQL predicate matching both raw text and `toStoredContent`-escaped text stored in
 // PostgreSQL `messages` / `alt_message_snapshots` (e.g. URLs `https:\/\/...`, `foo\_bar`).
+// For >=2-character terms, pairs a `robopolice_bigrams(...) @> robopolice_bigrams($p)` GIN
+// prefilter with the exact `ILIKE` / `lower(btrim(...))` check so both 2-char CJK words
+// (e.g. "ロリ") and longer words/URLs use the bigram GIN index instead of scanning the heap.
 function buildStoredContentPredicate (columnSql, search, mode, params) {
   const stored = toStoredContent(search)
   const hasDistinctStored = Boolean(stored && stored !== 'None' && stored !== search)
-  if (mode === 'exact') {
-    params.push(search)
-    const p1 = `$${params.length}`
-    if (!hasDistinctStored) return `lower(btrim(${columnSql})) = lower(${p1})`
-    params.push(stored)
-    const p2 = `$${params.length}`
-    return `(lower(btrim(${columnSql})) = lower(${p1}) OR lower(btrim(${columnSql})) = lower(${p2}))`
+
+  const branchSql = term => {
+    const useBigram = hasBigramSupport(term)
+    if (mode === 'exact') {
+      params.push(term)
+      const pTerm = `$${params.length}`
+      if (!useBigram) return `lower(btrim(${columnSql})) = lower(${pTerm})`
+      return `(robopolice_bigrams(${columnSql}) @> robopolice_bigrams(${pTerm}) AND lower(btrim(${columnSql})) = lower(${pTerm}))`
+    }
+    params.push(`%${escapeLike(term)}%`)
+    const pLike = `$${params.length}`
+    if (!useBigram) return `${columnSql} ILIKE ${pLike} ESCAPE '\\'`
+    params.push(term)
+    const pTerm = `$${params.length}`
+    return `(robopolice_bigrams(${columnSql}) @> robopolice_bigrams(${pTerm}) AND ${columnSql} ILIKE ${pLike} ESCAPE '\\')`
   }
-  params.push(`%${escapeLike(search)}%`)
-  const p1 = `$${params.length}`
-  if (!hasDistinctStored) return `${columnSql} ILIKE ${p1} ESCAPE '\\'`
-  params.push(`%${escapeLike(stored)}%`)
-  const p2 = `$${params.length}`
-  return `(${columnSql} ILIKE ${p1} ESCAPE '\\' OR ${columnSql} ILIKE ${p2} ESCAPE '\\')`
+
+  const primary = branchSql(search)
+  if (!hasDistinctStored) return primary
+  const secondary = branchSql(stored)
+  return `(${primary} OR ${secondary})`
 }
 
 function summarizeTargets (items, now = Date.now()) {
@@ -381,38 +395,55 @@ async function searchMatchingMessages ({
   conds.push(buildStoredContentPredicate('m.content', clean, mode, params))
 
   const where = `WHERE ${conds.join(' AND ')}`
-  const baseSelect = `
+  const buildEnrichedQuery = limitOffsetClause => `
+    WITH matched AS (
+      SELECT m.id, m.guild_id, m.channel_id, m.author_id, m.content, m.ts
+      FROM messages m
+      ${where}
+      ORDER BY m.ts DESC
+      ${limitOffsetClause}
+    )
     SELECT m.id, m.guild_id, g.name AS guild_name, m.channel_id, c.name AS channel_name,
            m.author_id, p.username AS author_username, p.global_name AS author_global_name,
            m.content, m.ts
-    FROM messages m
+    FROM matched m
     LEFT JOIN guilds g ON g.id = m.guild_id
     LEFT JOIN discord_channels c ON c.id = m.channel_id
     LEFT JOIN member_activity_profiles p ON p.guild_id = m.guild_id AND p.user_id = m.author_id
-    ${where}
     ORDER BY m.ts DESC`
 
   let dbTotal = 0
   let dbItems = []
+  let dbHasMore = false
+  let totalExact = true
 
   if (mode === 'word') {
-    const fetchCap = Math.min(Math.max((off + lim) * 8, 500), WORD_FILTER_SCAN_CAP)
-    const { rows } = await poolImpl.query(`${baseSelect} LIMIT $${params.length + 1}`, [...params, fetchCap])
+    const fetchCap = Math.min(Math.max((off + lim) * 6, 300), WORD_FILTER_SCAN_CAP)
+    const { rows } = await poolImpl.query(
+      buildEnrichedQuery(`LIMIT $${params.length + 1}`),
+      [...params, fetchCap]
+    )
     const decoded = rows.map(r => ({ ...r, content: decodeStoredContent(r.content) }))
     const filtered = decoded.filter(r => matchesWord(r.content, clean, 'word'))
+    dbHasMore = filtered.length > off + lim || rows.length >= fetchCap
+    totalExact = rows.length < fetchCap
     dbTotal = filtered.length
     dbItems = filtered.slice(off, off + lim)
   } else {
-    const [countRes, rowsRes] = await Promise.all([
-      poolImpl.query(`SELECT count(*)::int AS total FROM messages m ${where}`, params),
-      poolImpl.query(`${baseSelect} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`, [...params, lim, off])
-    ])
-    dbTotal = countRes.rows[0]?.total || 0
-    dbItems = rowsRes.rows.map(r => ({ ...r, content: decodeStoredContent(r.content) }))
+    const { rows } = await poolImpl.query(
+      buildEnrichedQuery(`LIMIT $${params.length + 1} OFFSET $${params.length + 2}`),
+      [...params, lim + 1, off]
+    )
+    dbHasMore = rows.length > lim
+    const pageRows = dbHasMore ? rows.slice(0, lim) : rows
+    dbItems = pageRows.map(r => ({ ...r, content: decodeStoredContent(r.content) }))
+    totalExact = !dbHasMore && (dbItems.length > 0 || off === 0)
+    dbTotal = off + dbItems.length
   }
 
   let items = dbItems
   let total = dbTotal
+  let hasMore = dbHasMore
   let liveScanned = false
 
   if ((liveChannel || (includeLiveRest && channelID)) && off === 0) {
@@ -449,6 +480,7 @@ async function searchMatchingMessages ({
         }
       }
       total = Math.max(dbTotal + addedFromLive, byId.size)
+      if (byId.size > lim) hasMore = true
       items = [...byId.values()]
         .sort((a, b) => {
           const ta = a.ts ? new Date(a.ts).getTime() : (snowflakeToMs(a.id) || 0)
@@ -464,8 +496,10 @@ async function searchMatchingMessages ({
     word: clean,
     matchMode: mode,
     total,
+    hasMore,
+    totalExact,
     items,
-    truncated: total > items.length,
+    truncated: hasMore || total > items.length,
     ...summary,
     liveScanned
   }

@@ -103,10 +103,14 @@ function buildPreviewEmbed ({ guild, search, word, channelID, userID, days, limi
 
   const targetCount = search.items.length
   const totalCount = search.total
-  const countLine = totalCount > targetCount
+  const isCapped = Boolean(search.truncated || totalCount > targetCount)
+  const countLabel = search.totalExact === false
+    ? `${totalCount}+`
+    : String(totalCount)
+  const countLine = isCapped
     ? (lang === 'en'
-        ? `Matched **${totalCount}** message(s) — showing and targeting the newest **${targetCount}** (limit: ${limit}).`
-        : `**${totalCount} 件** が一致しました（新しい順の上限 **${targetCount} 件** を削除対象にします）。`)
+        ? `Matched **${countLabel}** message(s) — showing and targeting the newest **${targetCount}** (limit: ${limit}).`
+        : `**${search.totalExact === false ? `${totalCount} 件以上` : `${totalCount} 件`}** が一致しました（新しい順の上限 **${targetCount} 件** を削除対象にします）。`)
     : (lang === 'en'
         ? `Matched **${targetCount}** message(s).`
         : `**${targetCount} 件** のメッセージが一致しました。`)

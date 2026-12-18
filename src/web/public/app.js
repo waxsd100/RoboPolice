@@ -1084,6 +1084,10 @@
         </label>`
       : ''
 
+    const hitLabel = (data.totalExact === false && data.hasMore)
+      ? `${fmtNum(data.total)}+`
+      : fmtNum(data.total)
+
     const actionBarHtml = isSnap
       ? ''
       : `
@@ -1094,7 +1098,7 @@
               <span>表示中を全選択</span>
             </label>
             <button id="msg-delete-selected-btn" class="danger-btn btn-sm" type="button" disabled>選択した 0 件を削除</button>
-            <span class="small muted">ヒット: <strong class="mono">${fmtNum(data.total)}</strong> 件${data.liveScanned ? '（Discord最新履歴含む）' : ''}</span>
+            <span class="small muted">ヒット: <strong class="mono">${hitLabel}</strong> 件${data.liveScanned ? '（Discord最新履歴含む）' : ''}</span>
           </div>
           <div class="msg-action-group">
             ${liveToggleHtml}
@@ -1147,7 +1151,7 @@
             <tbody id="msg-table-body">${rowsHtml}</tbody>
           </table>
         </div>
-        ${renderPagination(data.total, data.limit, data.offset, pageKey)}
+        ${renderPagination(data.total, data.limit, data.offset, pageKey, { hasMore: data.hasMore ?? null, totalExact: data.totalExact !== false })}
       </section>`
 
     onTabClick(root)
@@ -1321,7 +1325,7 @@
             <div class="modal-warning-box">
               <strong>単語「${escapeHtml(preview.word)}」（${escapeHtml(MATCH_MODE_LABEL[preview.matchMode] || preview.matchMode)}）に一致する ${fmtNum(preview.targetCount)}件 を Discord から削除します。</strong>
               この操作は取り消せません（削除前スナップショットはモデレーション用に保持されます）。
-              ${preview.truncated ? `<div style="margin-top:6px">全 <strong>${fmtNum(preview.total)}件</strong> ヒットしましたが、安全上限（${fmtNum(purgeLimit)}件）により新しい順に ${fmtNum(preview.targetCount)}件 のみ削除されます。</div>` : ''}
+              ${preview.truncated ? `<div style="margin-top:6px">${preview.totalExact === false ? `<strong>${fmtNum(preview.total)}件以上</strong>` : `全 <strong>${fmtNum(preview.total)}件</strong>`} ヒットしましたが、安全上限（${fmtNum(purgeLimit)}件）により新しい順に ${fmtNum(preview.targetCount)}件 のみ削除されます。</div>` : ''}
               ${preview.oldMessageCount > 0 ? `<div style="margin-top:6px">※ うち <strong>${fmtNum(preview.oldMessageCount)}件</strong> は14日以上前のため、1件ずつ削除され時間がかかる場合があります。</div>` : ''}
             </div>
             ${guildChips ? `<div><div class="small muted" style="margin-bottom:6px">対象サーバー内訳</div><div style="display:flex;flex-wrap:wrap;gap:6px">${guildChips}</div></div>` : ''}
@@ -1346,7 +1350,7 @@
 
           openConfirmModal({
             title: `「${preview.word}」の一括削除を確認`,
-            subtitle: `対象 ${fmtNum(preview.targetCount)}件 / 全ヒット ${fmtNum(preview.total)}件`,
+            subtitle: `対象 ${fmtNum(preview.targetCount)}件 / 全ヒット ${fmtNum(preview.total)}${preview.totalExact === false ? '+' : ''}件`,
             bodyHtml,
             confirmLabel: `${fmtNum(preview.targetCount)}件を一括削除`,
             onConfirm: async () => {
@@ -2811,14 +2815,17 @@
   }
 
   // ==================== SHARED HELPERS ====================
-  function renderPagination (total, limit, offset, key) {
-    const start = total === 0 ? 0 : offset + 1
-    const end = Math.min(total, offset + limit)
+  function renderPagination (total, limit, offset, key, { hasMore = null, totalExact = true } = {}) {
+    const start = total === 0 || offset >= total ? 0 : offset + 1
+    const end = start === 0 ? 0 : Math.min(total, offset + limit)
     const hasPrev = offset > 0
-    const hasNext = offset + limit < total
+    const hasNext = hasMore !== null ? Boolean(hasMore) : (offset + limit < total)
+    const summaryText = totalExact
+      ? `${fmtNum(start)}–${fmtNum(end)} / 全 ${fmtNum(total)} 件`
+      : (start === 0 ? '0 件' : `${fmtNum(start)}–${fmtNum(end)} 件${hasNext ? '（さらにあり）' : ''}`)
     return `
       <div class="pagination-bar">
-        <span class="mono">${fmtNum(start)}–${fmtNum(end)} / 全 ${fmtNum(total)} 件</span>
+        <span class="mono">${summaryText}</span>
         <div class="pagination-btns">
           <button class="secondary-btn btn-sm" type="button" data-page-prev="${key}" data-offset="${Math.max(0, offset - limit)}"${hasPrev ? '' : ' disabled'}>前へ</button>
           <button class="secondary-btn btn-sm" type="button" data-page-next="${key}" data-offset="${offset + limit}"${hasNext ? '' : ' disabled'}>次へ</button>

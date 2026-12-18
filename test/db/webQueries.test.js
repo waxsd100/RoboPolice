@@ -123,8 +123,12 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
 
     const msgSearch = await queries.searchMessages({ guildID: '100000000000000001', q: 'テスト' })
     assert.equal(msgSearch.total, 1)
+    assert.equal(msgSearch.hasMore, false)
+    assert.equal(msgSearch.totalExact, true)
     const snapSearch = await queries.searchMessages({ guildID: '100000000000000001', source: 'snapshots', q: '削除' })
     assert.equal(snapSearch.total, 1)
+    assert.equal(snapSearch.hasMore, false)
+    assert.equal(snapSearch.totalExact, true)
 
     const mentions = await queries.listMentions({ guildID: '100000000000000001', q: 'こんにちは' })
     assert.equal(mentions.total, 1)
@@ -137,6 +141,65 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
     assert.equal((await queries.listGuildLore({ guildID: '100000000000000001', q: '草' })).total, 1)
     assert.equal((await queries.listYoutubeVideos({ hasSummary: 'true', q: '配信' })).total, 1)
     assert.equal((await queries.listGuildEmojis({ guildID: '100000000000000001', q: 'wave' })).total, 1)
+  })
+
+  test('searchMessages supports 2-char CJK bigrams, markdown-escaped URLs, exact/word modes, and count-free pagination', async () => {
+    const { toStoredContent } = require('../../src/db/interfaces/postgres/create')
+    const gId = '100000000000000001'
+    const chId = '200000000000000001'
+    const uId = '300000000000000001'
+
+    await pool.query(`
+      INSERT INTO messages (id, author_id, content, ts, channel_id, guild_id)
+      VALUES
+        ('400000000000000011', $1, $2, now() - INTERVAL '3 minutes', $3, $4),
+        ('400000000000000012', $1, $5, now() - INTERVAL '2 minutes', $3, $4),
+        ('400000000000000013', $1, $6, now() - INTERVAL '1 minute', $3, $4)
+    `, [
+      uId,
+      toStoredContent('ロリ'),
+      chId,
+      gId,
+      toStoredContent('これはロリコン禁止の注意です'),
+      toStoredContent('確認リンク https://example.com/foo_bar (詳細)')
+    ])
+
+    // 2-char Japanese contains & count-free pagination (limit=1 -> hasMore=true, totalExact=false)
+    const page1 = await queries.searchMessages({ guildID: gId, q: 'ロリ', limit: 1, offset: 0 })
+    assert.equal(page1.items.length, 1)
+    assert.equal(page1.hasMore, true)
+    assert.equal(page1.totalExact, false)
+    assert.equal(page1.items[0].id, '400000000000000012')
+
+    const page2 = await queries.searchMessages({ guildID: gId, q: 'ロリ', limit: 1, offset: 1 })
+    assert.equal(page2.items.length, 1)
+    assert.equal(page2.hasMore, false)
+    assert.equal(page2.totalExact, true)
+    assert.equal(page2.total, 2)
+    assert.equal(page2.items[0].id, '400000000000000011')
+
+    // Exact match on 2-char Japanese via bigram GIN prefilter
+    const exactRes = await queries.searchMessages({ guildID: gId, q: 'ロリ', matchMode: 'exact' })
+    assert.equal(exactRes.items.length, 1)
+    assert.equal(exactRes.items[0].id, '400000000000000011')
+
+    // Markdown-escaped URL search returns decoded plain content
+    const urlRes = await queries.searchMessages({ guildID: gId, q: 'https://example.com/foo_bar' })
+    assert.equal(urlRes.items.length, 1)
+    assert.equal(urlRes.items[0].content, '確認リンク https://example.com/foo_bar (詳細)')
+
+    // 1-char Japanese search (omits bigram predicate, still matches via ILIKE)
+    const oneChar = await queries.searchMessages({ guildID: gId, q: '禁' })
+    assert.equal(oneChar.items.length, 1)
+    assert.equal(oneChar.items[0].id, '400000000000000012')
+
+    // Verify robopolice_bigrams is safe under empty search_path (pg_dump restore compatibility)
+    const bgRes = await pool.inTransaction(async client => {
+      await client.query("SET LOCAL search_path = ''")
+      return client.query("SELECT public.robopolice_bigrams('これはロリコン') AS bg")
+    })
+    assert.ok(bgRes.rows[0].bg.includes('ロリ'))
+    assert.ok(bgRes.rows[0].bg.includes('リコ'))
   })
 
   test('write mutations persist alert reviews, guild settings, AI models, event logs, and ignored channels', async () => {

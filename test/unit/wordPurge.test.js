@@ -117,10 +117,57 @@ describe('wordPurge.searchMatchingMessages', () => {
     })
 
     assert.equal(flushed, 1)
+    assert.equal(sqlCalls.length, 1, 'searchMatchingMessages must avoid separate full-table SELECT count(*)')
+    assert.equal(sqlCalls[0].sql.includes('SELECT count(*)'), false)
+    assert.ok(sqlCalls[0].sql.includes('WITH matched AS'), 'JOINs must be deferred after LIMIT via CTE')
+    assert.ok(sqlCalls[0].sql.includes('robopolice_bigrams(m.content) @> robopolice_bigrams('))
     assert.equal(res.total, 1)
+    assert.equal(res.hasMore, false)
+    assert.equal(res.totalExact, true)
+    assert.equal(res.truncated, false)
     assert.equal(res.items.length, 1)
     assert.ok(sqlCalls[0].params.includes('%50\\%\\_off%'))
     assert.ok(sqlCalls[0].params.includes(7))
+    assert.equal(sqlCalls[0].params[sqlCalls[0].params.length - 2], 26, 'fetches limit + 1 rows to detect hasMore')
+  })
+
+  test('reports hasMore/totalExact=false when limit+1 rows return and omits bigram prefilter for 1-char terms', async () => {
+    const now = Date.UTC(2026, 11, 17, 12, 0, 0)
+    const sqlCalls = []
+    const fakePool = {
+      async query (sql, params) {
+        sqlCalls.push({ sql, params })
+        return {
+          rows: [
+            { id: makeSnowflake(now - 1000, 1n), guild_id: '111111111111111111', channel_id: '222222222222222222', content: '草1', ts: new Date(now - 1000).toISOString() },
+            { id: makeSnowflake(now - 2000, 2n), guild_id: '111111111111111111', channel_id: '222222222222222222', content: '草2', ts: new Date(now - 2000).toISOString() },
+            { id: makeSnowflake(now - 3000, 3n), guild_id: '111111111111111111', channel_id: '222222222222222222', content: '草3', ts: new Date(now - 3000).toISOString() }
+          ]
+        }
+      }
+    }
+
+    const res = await wordPurge.searchMatchingMessages({
+      guildID: '111111111111111111',
+      word: '草',
+      limit: 2,
+      poolImpl: fakePool,
+      now
+    })
+    assert.equal(sqlCalls.length, 1)
+    assert.equal(sqlCalls[0].sql.includes('robopolice_bigrams'), false, '1-char query skips empty bigram array predicate')
+    assert.equal(res.items.length, 2)
+    assert.equal(res.total, 2)
+    assert.equal(res.hasMore, true)
+    assert.equal(res.totalExact, false)
+    assert.equal(res.truncated, true)
+
+    // Verify exact mode uses robopolice_bigrams for >=2-char queries (e.g. 2-char Japanese)
+    const exactParams = []
+    const exactSql = wordPurge.buildStoredContentPredicate('m.content', 'ロリ', 'exact', exactParams)
+    assert.ok(exactSql.includes('robopolice_bigrams(m.content) @> robopolice_bigrams($1)'))
+    assert.ok(exactSql.includes('lower(btrim(m.content)) = lower($1)'))
+    assert.deepEqual(exactParams, ['ロリ'])
   })
 
   test('post-filters whole-word matches and merges deduplicated liveChannel messages', async () => {

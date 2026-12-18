@@ -666,29 +666,41 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
     if (safeDays) { params.push(safeDays); conds.push(`s.event_ts >= now() - ($${params.length}::int * INTERVAL '1 day')`) }
     if (search) conds.push(wordPurge.buildStoredContentPredicate('s.content', search, mode, params))
     const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
-    const selectSql = `SELECT s.id, s.guild_id, g.name AS guild_name, s.message_id, s.author_id,
-                p.username AS author_username, p.global_name AS author_global_name,
-                s.channel_id, c.name AS channel_name, s.event_type, s.deleted_by, s.moderator_id,
-                s.content, s.original_ts, s.event_ts
-         FROM alt_message_snapshots s
-         LEFT JOIN guilds g ON g.id = s.guild_id
-         LEFT JOIN discord_channels c ON c.id = s.channel_id
-         LEFT JOIN member_activity_profiles p ON p.guild_id = s.guild_id AND p.user_id = s.author_id
-         ${where}
-         ORDER BY s.event_ts DESC, s.id DESC`
+    const buildSnapQuery = limitOffsetClause => `
+      WITH matched AS (
+        SELECT s.id, s.guild_id, s.message_id, s.author_id, s.channel_id,
+               s.event_type, s.deleted_by, s.moderator_id, s.content, s.original_ts, s.event_ts
+        FROM alt_message_snapshots s
+        ${where}
+        ORDER BY s.event_ts DESC, s.id DESC
+        ${limitOffsetClause}
+      )
+      SELECT s.id, s.guild_id, g.name AS guild_name, s.message_id, s.author_id,
+             p.username AS author_username, p.global_name AS author_global_name,
+             s.channel_id, c.name AS channel_name, s.event_type, s.deleted_by, s.moderator_id,
+             s.content, s.original_ts, s.event_ts
+      FROM matched s
+      LEFT JOIN guilds g ON g.id = s.guild_id
+      LEFT JOIN discord_channels c ON c.id = s.channel_id
+      LEFT JOIN member_activity_profiles p ON p.guild_id = s.guild_id AND p.user_id = s.author_id
+      ORDER BY s.event_ts DESC, s.id DESC`
     if (search && mode === 'word') {
-      const cap = Math.min(Math.max((off + lim) * 8, 500), 2000)
-      const { rows } = await pool.query(`${selectSql} LIMIT $${params.length + 1}`, [...params, cap])
+      const cap = Math.min(Math.max((off + lim) * 6, 300), 2000)
+      const { rows } = await pool.query(buildSnapQuery(`LIMIT $${params.length + 1}`), [...params, cap])
       const decoded = rows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
       const filtered = decoded.filter(r => wordPurge.matchesWord(r.content, search, 'word'))
-      return { total: filtered.length, limit: lim, offset: off, source: 'snapshots', matchMode: mode, items: filtered.slice(off, off + lim) }
+      const hasMore = filtered.length > off + lim || rows.length >= cap
+      return { total: filtered.length, hasMore, totalExact: rows.length < cap, limit: lim, offset: off, source: 'snapshots', matchMode: mode, items: filtered.slice(off, off + lim) }
     }
-    const [countRes, rowsRes] = await Promise.all([
-      pool.query(`SELECT count(*)::int AS total FROM alt_message_snapshots s ${where}`, params),
-      pool.query(`${selectSql} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`, [...params, lim, off])
-    ])
-    const items = rowsRes.rows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
-    return { total: countRes.rows[0]?.total || 0, limit: lim, offset: off, source: 'snapshots', matchMode: mode, items }
+    const { rows } = await pool.query(
+      buildSnapQuery(`LIMIT $${params.length + 1} OFFSET $${params.length + 2}`),
+      [...params, lim + 1, off]
+    )
+    const hasMore = rows.length > lim
+    const pageRows = hasMore ? rows.slice(0, lim) : rows
+    const items = pageRows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
+    const totalExact = !hasMore && (items.length > 0 || off === 0)
+    return { total: off + items.length, hasMore, totalExact, limit: lim, offset: off, source: 'snapshots', matchMode: mode, items }
   }
 
   const conds = []
@@ -699,33 +711,47 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
   if (safeDays) { params.push(safeDays); conds.push(`m.ts >= now() - ($${params.length}::int * INTERVAL '1 day')`) }
   if (search) conds.push(wordPurge.buildStoredContentPredicate('m.content', search, mode, params))
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
-  const selectSql = `SELECT m.id, m.guild_id, g.name AS guild_name, m.channel_id, c.name AS channel_name,
-              m.author_id, p.username AS author_username, p.global_name AS author_global_name,
-              m.content, m.ts,
-              COALESCE(m.attachment_urls, '{}') AS attachment_urls
-       FROM messages m
-       LEFT JOIN guilds g ON g.id = m.guild_id
-       LEFT JOIN discord_channels c ON c.id = m.channel_id
-       LEFT JOIN member_activity_profiles p ON p.guild_id = m.guild_id AND p.user_id = m.author_id
-       ${where}
-       ORDER BY m.ts DESC`
+  const buildMsgQuery = limitOffsetClause => `
+    WITH matched AS (
+      SELECT m.id, m.guild_id, m.channel_id, m.author_id, m.content, m.ts,
+             COALESCE(m.attachment_urls, '{}') AS attachment_urls
+      FROM messages m
+      ${where}
+      ORDER BY m.ts DESC
+      ${limitOffsetClause}
+    )
+    SELECT m.id, m.guild_id, g.name AS guild_name, m.channel_id, c.name AS channel_name,
+           m.author_id, p.username AS author_username, p.global_name AS author_global_name,
+           m.content, m.ts, m.attachment_urls
+    FROM matched m
+    LEFT JOIN guilds g ON g.id = m.guild_id
+    LEFT JOIN discord_channels c ON c.id = m.channel_id
+    LEFT JOIN member_activity_profiles p ON p.guild_id = m.guild_id AND p.user_id = m.author_id
+    ORDER BY m.ts DESC`
 
   let total = 0
+  let hasMore = false
+  let totalExact = true
   let items = []
   if (search && mode === 'word') {
-    const cap = Math.min(Math.max((off + lim) * 8, 500), 2000)
-    const { rows } = await pool.query(`${selectSql} LIMIT $${params.length + 1}`, [...params, cap])
+    const cap = Math.min(Math.max((off + lim) * 6, 300), 2000)
+    const { rows } = await pool.query(buildMsgQuery(`LIMIT $${params.length + 1}`), [...params, cap])
     const decoded = rows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
     const filtered = decoded.filter(r => wordPurge.matchesWord(r.content, search, 'word'))
+    hasMore = filtered.length > off + lim || rows.length >= cap
+    totalExact = rows.length < cap
     total = filtered.length
     items = filtered.slice(off, off + lim)
   } else {
-    const [countRes, rowsRes] = await Promise.all([
-      pool.query(`SELECT count(*)::int AS total FROM messages m ${where}`, params),
-      pool.query(`${selectSql} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`, [...params, lim, off])
-    ])
-    total = countRes.rows[0]?.total || 0
-    items = rowsRes.rows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
+    const { rows } = await pool.query(
+      buildMsgQuery(`LIMIT $${params.length + 1} OFFSET $${params.length + 2}`),
+      [...params, lim + 1, off]
+    )
+    hasMore = rows.length > lim
+    const pageRows = hasMore ? rows.slice(0, lim) : rows
+    items = pageRows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
+    totalExact = !hasMore && (items.length > 0 || off === 0)
+    total = off + items.length
   }
 
   let liveScanned = false
@@ -764,6 +790,7 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
           }
         }
         total = Math.max(total + added, byId.size)
+        if (byId.size > lim) hasMore = true
         items = [...byId.values()]
           .sort((a, b) => Date.parse(b.ts || 0) - Date.parse(a.ts || 0))
           .slice(0, lim)
@@ -771,7 +798,7 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
     }
   }
 
-  return { total, limit: lim, offset: off, source: 'messages', matchMode: mode, liveScanned, items }
+  return { total, hasMore, totalExact, limit: lim, offset: off, source: 'messages', matchMode: mode, liveScanned, items }
 }
 
 async function deleteMessagesByIds ({ guildID = null, messageIds = [], targets = [], reason = '', fetchImpl = global.fetch, token = process.env.BOT_TOKEN } = {}) {
@@ -928,6 +955,8 @@ async function purgeMessagesByWord ({
         word: clean,
         matchMode: mode,
         total: search.total,
+        hasMore: Boolean(search.hasMore),
+        totalExact: search.totalExact !== false,
         targetCount: search.items.length,
         truncated: search.truncated,
         liveScanned: search.liveScanned,

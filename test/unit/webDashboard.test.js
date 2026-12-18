@@ -697,4 +697,26 @@ describe('webDashboard Zenoh SSE & realtime endpoints', () => {
     assert.equal(css.includes('var(--radius);'), false, 'confirm-modal must not reference undefined --radius custom property')
     assert.equal(css.includes('var(--shadow);'), false, 'confirm-modal must not reference undefined --shadow custom property')
   })
+
+  test('returns HTTP 504 with actionable message when a DB query hits statement_timeout (57014)', async () => {
+    const server = webServer.createServer({
+      apiHandler: createApiHandler({
+        queries: {
+          searchMessages: async () => {
+            const err = new Error('canceling statement due to statement timeout')
+            err.code = '57014'
+            throw err
+          }
+        }
+      })
+    })
+    const baseUrl = await listen(server)
+    try {
+      const res = await rawRequest(baseUrl, '/api/messages?q=%E3%83%AD%E3%83%AA')
+      assert.equal(res.status, 504)
+      assert.match(res.json.error, /タイムアウト/)
+    } finally {
+      await close(server)
+    }
+  })
 })
