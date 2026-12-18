@@ -1146,8 +1146,15 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
   }) => {
     const clean = String(content || '').trim()
     if (!guildID || !messageID || !authorID || !clean) return false
-    if (eventType === 'deleted' && state.snapshots.some(s => s.guildID === guildID && s.messageID === messageID && s.eventType === 'deleted')) {
-      return false
+    if (eventType === 'deleted') {
+      const existing = state.snapshots.find(s => s.guildID === guildID && s.messageID === messageID && s.eventType === 'deleted')
+      if (existing) {
+        if (deletedBy === 'moderator' && (existing.deletedBy !== 'moderator' || (!existing.moderatorID && moderatorID))) {
+          existing.deletedBy = 'moderator'
+          if (moderatorID) existing.moderatorID = moderatorID
+        }
+        return false
+      }
     }
     state.snapshots.push({
       guildID,
@@ -1167,7 +1174,9 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
     let updated = false
     for (const s of state.snapshots) {
       if (s.guildID === guildID && s.messageID === messageID && s.eventType === 'deleted') {
-        s.deletedBy = deletedBy || 'unknown'
+        if (!(s.deletedBy === 'moderator' && deletedBy !== 'moderator')) {
+          s.deletedBy = deletedBy || 'unknown'
+        }
         if (moderatorID) s.moderatorID = moderatorID
         updated = true
       }
@@ -1204,6 +1213,14 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
           moderatorID: moderatorID || null,
           editedBefore: false
         })
+      }
+    }
+    if (deletedBy === 'moderator') {
+      for (const s of state.snapshots) {
+        if (ids.has(s.messageID) && s.eventType === 'deleted') {
+          s.deletedBy = 'moderator'
+          if (moderatorID) s.moderatorID = moderatorID
+        }
       }
     }
     return captured

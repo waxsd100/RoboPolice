@@ -396,6 +396,11 @@ describe('wordPurge.deleteMessagesFromDiscord', () => {
     // Only newly deleted message is snapshotted, while both deleted + alreadyDeleted are cleaned from messages table
     assert.deepEqual(snapIds, [m1])
     assert.deepEqual(cleanedIds, [m1, m2])
+    // Targets that failed with 403 must be unmarked from botDeleteRegistry so future self-deletes aren't misattributed
+    const botDeleteRegistry = require('../../src/bot/utils/botDeleteRegistry')
+    assert.equal(botDeleteRegistry.isBotDeleted(f1), false)
+    assert.equal(botDeleteRegistry.isBotDeleted(f2), false)
+    botDeleteRegistry.reset()
   })
 
   test('throws 503 when neither BOT_TOKEN nor bot transport is available', async () => {

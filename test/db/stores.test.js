@@ -1067,8 +1067,23 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
         content: '編集前の危険な発言',
         originalTs: new Date()
       })
+      // Never downgrade an already-confirmed moderator deletion back to self/unknown (e.g. delayed audit-log race)
+      assert.equal(await altDB.updateSnapshotDeletionActor('g_alt', 'alt_m1', { deletedBy: 'self' }), true)
+      // And snapshotMessagesBeforeDelete(moderator) upgrades an already-inserted unknown/self snapshot row
+      await altDB.recordMessageSnapshot('g_alt', {
+        messageID: 'alt_m_race',
+        authorID: 'u_banned',
+        channelID: 'c1',
+        eventType: 'deleted',
+        deletedBy: 'self',
+        content: 'Bot削除と競合した発言',
+        originalTs: new Date()
+      })
+      await altDB.snapshotMessagesBeforeDelete(['alt_m_race'], { deletedBy: 'moderator', moderatorID: 'bot_mod_1' })
+
       const withDeleted = await altDB.getMemberMessages('g_alt', 'u_banned')
-      assert.ok(withDeleted.some(m => m.deleted && m.deletedBy === 'moderator' && m.moderatorID === 'mod_1' && m.content === 'それマジ草なんだが'), 'mod-deleted message still returned with actor')
+      assert.ok(withDeleted.some(m => m.deleted && m.deletedBy === 'moderator' && m.moderatorID === 'mod_1' && m.content === 'それマジ草なんだが'), 'mod-deleted message still returned with actor and never downgraded to self')
+      assert.ok(withDeleted.some(m => m.deleted && m.deletedBy === 'moderator' && m.moderatorID === 'bot_mod_1' && m.content === 'Bot削除と競合した発言'), 'raced snapshot upgraded to moderator')
       assert.ok(withDeleted.some(m => m.deleted && m.deletedBy === 'self' && m.content === '自己削除のテスト発言'), 'self-deleted message updated with actor')
       assert.ok(withDeleted.some(m => m.editedBefore && m.content === '編集前の危険な発言'), 'pre-edit snapshot returned')
       const withoutDeleted = await altDB.getMemberMessages('g_alt', 'u_banned', { includeDeleted: false })
