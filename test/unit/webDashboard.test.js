@@ -134,9 +134,9 @@ describe('webDashboard HTTP server & API', () => {
       },
       purgeMessagesByWord: async opts => {
         calls.push(['purgeMessagesByWord', opts])
-        if (!opts.guildID || !opts.word) return { error: 'guildId and word required', status: 400 }
+        if (!opts.word) return { error: 'word required', status: 400 }
         if (opts.dryRun) {
-          return { data: { dryRun: true, guildId: opts.guildID, word: opts.word, matchMode: opts.matchMode, total: 2, targetCount: 2, truncated: false, channelBreakdown: [{ channelID: '500', channelName: 'general', count: 2 }], bulkEligibleCount: 2, oldMessageCount: 0, preview: [] } }
+          return { data: { dryRun: true, guildId: opts.guildID, word: opts.word, matchMode: opts.matchMode, total: 2, targetCount: 2, truncated: false, liveScanned: Boolean(opts.includeLive), guildBreakdown: [{ guildID: '100', guildName: 'テスト鯖', count: 2 }], channelBreakdown: [{ channelID: '500', channelName: 'general', count: 2 }], bulkEligibleCount: 2, oldMessageCount: 0, preview: [] } }
         }
         return { data: { dryRun: false, guildId: opts.guildID, word: opts.word, matchMode: opts.matchMode, totalMatched: 2, requested: 2, deleted: 1, alreadyDeleted: 1, missingPermission: 0, failed: 0, deletedIds: ['1001'], alreadyDeletedIds: ['1002'], channels: [] } }
       },
@@ -333,28 +333,35 @@ describe('webDashboard HTTP server & API', () => {
     const okDel = await rawRequest(baseUrl, '/api/messages/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ guildId: '100', messageIds: ['9001', '9002'], reason: 'spam' })
+      body: JSON.stringify({ guildId: '100', messageIds: ['9001', '9002'], targets: [{ id: '9001', channelId: '500' }], reason: 'spam' })
     })
     assert.equal(okDel.status, 200)
     assert.equal(okDel.json.deleted, 2)
     assert.deepEqual(broadcasted, [{ type: 'messagesDeleted', ids: ['9001', '9002'] }])
+    assert.deepEqual(calls.at(-1)[1].targets, [{ id: '9001', channelId: '500' }])
 
     const badPurge = await rawRequest(baseUrl, '/api/messages/purge', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ word: 'spam' })
+      body: JSON.stringify({ word: '' })
     })
     assert.equal(badPurge.status, 400)
 
-    const dryPurge = await rawRequest(baseUrl, '/api/messages/purge', {
+    const crossGuildDry = await rawRequest(baseUrl, '/api/messages/purge', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ guildId: '100', word: 'spam', matchMode: 'word', dryRun: true })
+      body: JSON.stringify({ word: 'spam', matchMode: 'word', includeLive: true, dryRun: true })
     })
-    assert.equal(dryPurge.status, 200)
-    assert.equal(dryPurge.json.dryRun, true)
-    assert.equal(dryPurge.json.targetCount, 2)
+    assert.equal(crossGuildDry.status, 200)
+    assert.equal(crossGuildDry.json.dryRun, true)
+    assert.equal(crossGuildDry.json.guildId, null)
+    assert.equal(crossGuildDry.json.liveScanned, true)
+    assert.equal(crossGuildDry.json.targetCount, 2)
     assert.equal(broadcasted.length, 1, 'dryRun must not broadcast messagesDeleted')
+
+    const liveMsgs = await rawRequest(baseUrl, '/api/messages?channelId=500&includeLive=1&q=hello')
+    assert.equal(liveMsgs.status, 200)
+    assert.equal(calls.at(-1)[1].includeLive, true)
 
     const execPurge = await rawRequest(baseUrl, '/api/messages/purge', {
       method: 'POST',
@@ -684,6 +691,10 @@ describe('webDashboard Zenoh SSE & realtime endpoints', () => {
     // Message search & word purge UI assertions
     assert.ok(html.includes('id="nav-messages"') && html.includes('id="confirm-modal"'), 'index.html must expose messages nav item and confirm modal')
     assert.ok(appJs.includes('function highlightSnippet') && appJs.includes('/api/messages/delete') && appJs.includes('/api/messages/purge'), 'app.js must implement keyword highlighting and message delete/purge flows')
+    assert.ok(appJs.includes('function bindClearableSearch') && appJs.includes('AbortController') && appJs.includes('msg-empty-reset-btn') && appJs.includes('msg-include-live'), 'app.js must auto-reset cleared searches, abort stale requests, and support live history search')
+    assert.ok(appJs.includes('data-drawer-delete-msg=') && appJs.includes('data-profile-delete-msg='), 'alert and profile drawers must expose message delete buttons')
     assert.ok(css.includes('.confirm-modal') && css.includes('.search-hit') && css.includes('.msg-action-bar'), 'styles.css must style confirm modal, search hits, and action bar')
+    assert.equal(css.includes('var(--radius);'), false, 'confirm-modal must not reference undefined --radius custom property')
+    assert.equal(css.includes('var(--shadow);'), false, 'confirm-modal must not reference undefined --shadow custom property')
   })
 })

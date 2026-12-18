@@ -477,8 +477,80 @@ describe('/purgeword slash command handler', () => {
   })
 })
 
-describe('web queries validation for message deletion & word purge', () => {
-  test('validates messageIds, guildId, word, and matchMode before touching DB or Discord', async () => {
+describe('stored content decoding, REST live scan, and web query validations', () => {
+  test('buildStoredContentPredicate matches both raw and markdown-escaped stored messages and decodes returned text', async () => {
+    const now = Date.UTC(2026, 11, 17, 12, 0, 0)
+    const id1 = makeSnowflake(now - 1000, 1n)
+    const sqlCalls = []
+    const fakePool = {
+      async query (sql, params) {
+        sqlCalls.push({ sql, params })
+        if (sql.includes('SELECT count(*)')) return { rows: [{ total: 1 }] }
+        return {
+          rows: [{
+            id: id1,
+            guild_id: '111111111111111111',
+            guild_name: 'メイン鯖',
+            channel_id: '222222222222222222',
+            channel_name: 'general',
+            author_id: '333333333333333333',
+            content: 'check https:\\/\\/example.com\\/foo\\_bar \\(test\\)',
+            ts: new Date(now - 1000).toISOString()
+          }]
+        }
+      }
+    }
+
+    const res = await wordPurge.searchMatchingMessages({
+      guildID: null,
+      word: 'https://example.com/foo_bar',
+      matchMode: 'contains',
+      poolImpl: fakePool,
+      now
+    })
+    assert.equal(res.total, 1)
+    assert.equal(res.items[0].content, 'check https://example.com/foo_bar (test)')
+    assert.deepEqual(res.guildBreakdown, [{ guildID: '111111111111111111', guildName: 'メイン鯖', count: 1 }])
+    assert.ok(sqlCalls[0].sql.includes(' OR '), 'predicate must match both raw and stored escaped form')
+  })
+
+  test('scanLiveChannelRest paginates, handles 429 retry, and filters by word/author/days', async () => {
+    const now = Date.UTC(2026, 11, 17, 12, 0, 0)
+    const recentMatch = makeSnowflake(now - 60000, 1n)
+    const recentOther = makeSnowflake(now - 120000, 2n)
+    const oldMatch = makeSnowflake(now - 10 * 24 * 60 * 60 * 1000, 3n)
+
+    let attempts = 0
+    const waited = []
+    const fetchImpl = async () => {
+      attempts++
+      if (attempts === 1) return makeRes(429, { retry_after: 0.3 })
+      return makeRes(200, [
+        { id: recentMatch, content: 'forbidden word here', timestamp: new Date(now - 60000).toISOString(), author: { id: '333333333333333333', username: 'alice' }, attachments: [] },
+        { id: recentOther, content: 'clean message', timestamp: new Date(now - 120000).toISOString(), author: { id: '333333333333333333', username: 'alice' }, attachments: [] },
+        { id: oldMatch, content: 'forbidden word old', timestamp: new Date(now - 10 * 24 * 60 * 60 * 1000).toISOString(), author: { id: '333333333333333333', username: 'alice' }, attachments: [] }
+      ])
+    }
+
+    const matches = await wordPurge.scanLiveChannelRest({
+      channelID: '222222222222222222',
+      guildID: '111111111111111111',
+      word: 'forbidden',
+      days: 7,
+      token: 'fake-bot-token',
+      fetchImpl,
+      wait: async ms => { waited.push(ms) },
+      now
+    })
+
+    assert.equal(attempts, 2)
+    assert.deepEqual(waited, [300])
+    assert.equal(matches.length, 1)
+    assert.equal(matches[0].id, recentMatch)
+    assert.equal(matches[0].from_live_scan, true)
+  })
+
+  test('validates messageIds, guildId, word, and matchMode, and allows cross-guild dryRun purge', async (t) => {
     const emptyIds = await queries.deleteMessagesByIds({ messageIds: [] })
     assert.equal(emptyIds.status, 400)
 
@@ -490,10 +562,34 @@ describe('web queries validation for message deletion & word purge', () => {
     })
     assert.equal(tooMany.status, 400)
 
-    const noGuild = await queries.purgeMessagesByWord({ word: 'spam' })
-    assert.equal(noGuild.status, 400)
+    const noWord = await queries.purgeMessagesByWord({ guildID: null, word: '   ' })
+    assert.equal(noWord.status, 400)
 
     const badGuild = await queries.purgeMessagesByWord({ guildID: 'abc', word: 'spam' })
     assert.equal(badGuild.status, 400)
+
+    const badMode = await queries.purgeMessagesByWord({ guildID: null, word: 'spam', matchMode: 'regex' })
+    assert.equal(badMode.status, 400)
+
+    t.mock.method(wordPurge, 'searchMatchingMessages', async opts => {
+      assert.equal(opts.guildID, null)
+      return {
+        word: 'spam',
+        matchMode: 'contains',
+        total: 1,
+        items: [{ id: '900000000000000001', guild_id: '111111111111111111', guild_name: 'メイン鯖', channel_id: '222222222222222222', channel_name: 'general', content: 'spam', ts: new Date().toISOString() }],
+        truncated: false,
+        guildBreakdown: [{ guildID: '111111111111111111', guildName: 'メイン鯖', count: 1 }],
+        channelBreakdown: [{ channelID: '222222222222222222', channelName: 'general', count: 1 }],
+        bulkEligibleCount: 1,
+        oldMessageCount: 0,
+        liveScanned: false
+      }
+    })
+    const crossGuildDry = await queries.purgeMessagesByWord({ guildID: null, word: 'spam', dryRun: true })
+    assert.equal(crossGuildDry.data.dryRun, true)
+    assert.equal(crossGuildDry.data.guildId, null)
+    assert.equal(crossGuildDry.data.targetCount, 1)
+    assert.equal(crossGuildDry.data.guildBreakdown.length, 1)
   })
 })
