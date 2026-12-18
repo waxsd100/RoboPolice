@@ -168,6 +168,57 @@ describe('wordPurge.searchMatchingMessages', () => {
     assert.ok(exactSql.includes('robopolice_bigrams(m.content) @> robopolice_bigrams($1)'))
     assert.ok(exactSql.includes('lower(btrim(m.content)) = lower($1)'))
     assert.deepEqual(exactParams, ['ロリ'])
+
+    // While the GIN index is still building in the background, useBigrams=false falls back cleanly
+    const plainParams = []
+    const plainSql = wordPurge.buildStoredContentPredicate('m.content', 'ロリ', 'contains', plainParams, { useBigrams: false })
+    assert.equal(plainSql.includes('robopolice_bigrams'), false)
+    assert.ok(plainSql.includes('ILIKE $1'))
+    assert.deepEqual(plainParams, ['%ロリ%'])
+  })
+
+  test('searchIndexes builds concurrently outside transactions, drops invalid indexes, and caches readiness', async () => {
+    const searchIndexes = require('../../src/db/searchIndexes')
+    searchIndexes.resetCacheForTest()
+
+    const executed = []
+    const fakeClient = {
+      connectionParameters: { query_timeout: 45000 },
+      async query (sql, params) {
+        executed.push({ sql, params })
+        if (sql.includes('pg_try_advisory_lock')) return { rows: [{ acquired: true }] }
+        if (sql.includes('FROM pg_class c')) {
+          const idx = params[0]
+          if (idx === 'alt_message_snapshots_event_ts') return { rows: [{ indisvalid: true, indisready: true }] }
+          if (idx === 'messages_content_bigrams') return { rows: [{ indisvalid: false, indisready: false }] }
+          return { rows: [] }
+        }
+        return { rows: [] }
+      },
+      release () {}
+    }
+    const fakePool = {
+      async getPostgresClient () { return fakeClient },
+      async query () { return { rows: [{ indisvalid: false, indisready: false }] } }
+    }
+
+    const res = await searchIndexes.ensureSearchIndexes({ poolImpl: fakePool })
+    assert.equal(res.acquired, true)
+    assert.deepEqual(res.skipped, ['alt_message_snapshots_event_ts'])
+    assert.deepEqual(res.built, [
+      'alt_message_snapshots_content_bigrams',
+      'messages_guild_ts',
+      'messages_content_bigrams'
+    ])
+    assert.equal(executed.some(e => e.sql === 'BEGIN'), false, 'CONCURRENTLY must never run inside BEGIN/COMMIT')
+    assert.ok(executed.some(e => e.sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "messages_content_bigrams"')))
+    assert.ok(executed.some(e => e.sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS messages_content_bigrams')))
+    assert.ok(executed.some(e => e.sql === 'ANALYZE messages'))
+    assert.equal(fakeClient.connectionParameters.query_timeout, 45000, 'restores query_timeout on release')
+
+    // Readiness cache is now true without hitting DB again
+    assert.equal(await searchIndexes.isBigramIndexReady('messages', { poolImpl: fakePool }), true)
+    searchIndexes.resetCacheForTest()
   })
 
   test('post-filters whole-word matches and merges deduplicated liveChannel messages', async () => {

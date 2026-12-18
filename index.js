@@ -16,6 +16,11 @@ if (global.cluster.isMaster) {
     require('./primary')
     // Web dashboard + YouTube WebSub share the master HTTP server (Cloudflare Access guards `/` and `/api/*`).
     require('./src/web/server').start()
+    // Build heavy message search indexes asynchronously (CREATE INDEX CONCURRENTLY) so startup never blocks HTTP/Discord.
+    require('./src/db/searchIndexes').ensureSearchIndexesInBackground({
+      log: m => global.logger.startup(`[DB-INDEX]: ${m}`),
+      warn: m => global.logger.warn(`[DB-INDEX]: ${m}`)
+    })
   }).catch(e => {
     console.error(`[STARTUP]: ${e.message}`)
     process.exit(1)

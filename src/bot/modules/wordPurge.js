@@ -10,6 +10,7 @@
 //   - If a channel returns 403 (Missing Access / Missing Permissions), remaining items in that
 //     channel are marked `missing_permission` immediately without wasting API calls.
 const pool = require('../../db/clients/postgres')
+const searchIndexes = require('../../db/searchIndexes')
 const { fromStoredContent, toStoredContent } = require('../../db/interfaces/postgres/create')
 const deleteDB = require('../../db/interfaces/postgres/delete')
 const altDB = require('../../db/interfaces/postgres/altDetection')
@@ -119,15 +120,17 @@ function hasBigramSupport (term) {
 
 // Builds a SQL predicate matching both raw text and `toStoredContent`-escaped text stored in
 // PostgreSQL `messages` / `alt_message_snapshots` (e.g. URLs `https:\/\/...`, `foo\_bar`).
-// For >=2-character terms, pairs a `robopolice_bigrams(...) @> robopolice_bigrams($p)` GIN
-// prefilter with the exact `ILIKE` / `lower(btrim(...))` check so both 2-char CJK words
-// (e.g. "ロリ") and longer words/URLs use the bigram GIN index instead of scanning the heap.
-function buildStoredContentPredicate (columnSql, search, mode, params) {
+// For >=2-character terms when the backing bigram GIN index is ready (`useBigrams: true`),
+// pairs `robopolice_bigrams(...) @> robopolice_bigrams($p)` with the exact `ILIKE` /
+// `lower(btrim(...))` check so 2-char CJK words (e.g. "ロリ") and longer words/URLs use
+// the GIN index instead of scanning the heap. While the index is still building in the
+// background (`useBigrams: false`), omits the bigram expression to avoid unindexed per-row work.
+function buildStoredContentPredicate (columnSql, search, mode, params, { useBigrams = true } = {}) {
   const stored = toStoredContent(search)
   const hasDistinctStored = Boolean(stored && stored !== 'None' && stored !== search)
 
   const branchSql = term => {
-    const useBigram = hasBigramSupport(term)
+    const useBigram = useBigrams && hasBigramSupport(term)
     if (mode === 'exact') {
       params.push(term)
       const pTerm = `$${params.length}`
@@ -346,6 +349,7 @@ async function searchMatchingMessages ({
   wait = sleep,
   flushBatch = false,
   poolImpl = pool,
+  useBigrams = undefined,
   now = Date.now()
 } = {}) {
   const clean = cleanWord(word)
@@ -392,7 +396,10 @@ async function searchMatchingMessages ({
     params.push(safeDays)
     conds.push(`m.ts >= now() - ($${params.length}::int * INTERVAL '1 day')`)
   }
-  conds.push(buildStoredContentPredicate('m.content', clean, mode, params))
+  const bigramReady = useBigrams !== undefined
+    ? Boolean(useBigrams)
+    : (poolImpl === pool ? await searchIndexes.isBigramIndexReady('messages') : true)
+  conds.push(buildStoredContentPredicate('m.content', clean, mode, params, { useBigrams: bigramReady }))
 
   const where = `WHERE ${conds.join(' AND ')}`
   const buildEnrichedQuery = limitOffsetClause => `
