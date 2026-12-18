@@ -502,4 +502,26 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       assert.equal(dbDefault, expected, `${f.column} default`)
     }
   })
+
+  test('migrate recovers automatically when a stale session holds the migration advisory lock', async () => {
+    const { LOCK_ID } = require('../../src/db/migrate')
+    const holder = await pool.getPostgresClient()
+    let holderError = null
+    holder.on('error', err => { holderError = err })
+    try {
+      await holder.query('BEGIN')
+      await holder.query('SELECT pg_advisory_lock($1)', [LOCK_ID])
+      const logs = []
+      const res = await migrate({
+        log: m => logs.push(m),
+        staleLockAgeSec: 0,
+        lockRetryWaitMs: 50
+      })
+      assert.deepEqual(res, [])
+      assert.ok(logs.some(m => m.includes('Terminating stale migration lock holder')))
+      assert.ok(logs.some(m => m.includes('Acquired migration lock after clearing stale session')))
+    } finally {
+      holder.release(holderError || new Error('terminated stale holder'))
+    }
+  })
 })
