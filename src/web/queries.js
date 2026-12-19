@@ -1431,6 +1431,7 @@ async function getGuildSettingsDetail (guildID) {
       replyLength: replyCfg.replyLength,
       streamerPersona: replyCfg.streamerPersona,
       debugFooter: replyCfg.debugFooter,
+      congestionFastReply: replyCfg.congestionFastReply !== false,
       safety: replyCfg.safety,
       safetyFilterEffective: replyCfg.safetyFilter,
       uncensoredR18Effective: replyCfg.uncensoredR18,
@@ -1477,6 +1478,10 @@ async function updateGuildSettings (guildID, patch = {}) {
   if ('debugFooter' in patch) {
     if (typeof patch.debugFooter !== 'boolean') return { error: 'debugFooter must be boolean', status: 400 }
     await replySettings.setDebugFooter(guildID, patch.debugFooter)
+  }
+  if ('congestionFastReply' in patch) {
+    if (typeof patch.congestionFastReply !== 'boolean') return { error: 'congestionFastReply must be boolean', status: 400 }
+    await replySettings.setCongestionFastReply(guildID, patch.congestionFastReply)
   }
   if ('safetyFilter' in patch) {
     if (patch.safetyFilter !== null && typeof patch.safetyFilter !== 'boolean') {

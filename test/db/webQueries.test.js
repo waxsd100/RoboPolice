@@ -233,6 +233,7 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
       replyLength: 'short',
       streamerPersona: false,
       debugFooter: true,
+      congestionFastReply: false,
       safetyFilter: true,
       uncensoredR18: false,
       embedMessages: true,
@@ -244,6 +245,7 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
     })
     assert.equal(updatedSettings.data.settings.replyLength, 'short')
     assert.equal(updatedSettings.data.settings.streamerPersona, false)
+    assert.equal(updatedSettings.data.settings.congestionFastReply, false)
     assert.equal(updatedSettings.data.settings.logBots, true)
     assert.equal(updatedSettings.data.settings.altDetection, false)
     assert.equal(updatedSettings.data.settings.tokenLimits.unlimited, true)

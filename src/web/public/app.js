@@ -2165,6 +2165,7 @@
             ${switchRow('set-log-bots', 'Botの操作を監査ログに記録', '他Botのメッセージ削除や操作もログ出力対象にする', s.logBots)}
             ${switchRow('set-yt-events', 'YouTube配信イベント自動作成', 'フォロー中チャンネルの配信予定をDiscordイベントに自動登録', s.youtubeLiveEvents)}
             ${switchRow('set-debug-footer', '応答デバッグフッター', 'メンション返信の末尾にモデル名・トークン数を表示', s.debugFooter)}
+            ${switchRow('set-congestion-fast-reply', '混雑時にFlex・深い思考を解除して即答', 'AI混雑（429/503）で再試行待ちが発生したとき、Flex推論と深い思考をやめて通常モード・最小思考ですぐ返答します', s.congestionFastReply !== false)}
             ${switchRow('set-token-unlimited', 'トークン上限を無制限にする', 'メンバーごとの5時間/週間トークン制限を免除', s.tokenLimits.unlimited)}
 
             <div class="setting-row">
@@ -2557,6 +2558,7 @@
         logBots: $('set-log-bots').checked,
         youtubeLiveEvents: $('set-yt-events').checked,
         debugFooter: $('set-debug-footer').checked,
+        congestionFastReply: $('set-congestion-fast-reply').checked,
         replyLength: $('set-reply-length').value || null,
         safetyFilter: parseTri('set-safety-filter'),
         uncensoredR18: parseTri('set-uncensored-r18'),

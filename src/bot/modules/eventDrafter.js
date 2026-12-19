@@ -460,7 +460,26 @@ class StandardTier {
   }
 }
 
-async function geminiAttempts (path, body, { timeoutMs = GEMINI_TIMEOUT_MS, purpose = 'other', model = '', flex = false, stream = false, standard = false, flexFallback = null, flexMaxRetries = null, standardMaxRetries = null, maxRetries = null } = {}, sent = {}) {
+// Lowers thinkingLevel to the lowest level supported by `model` (minimal, or low when minimal is unsupported).
+function withFastThinking (model, body) {
+  const current = body?.generationConfig?.thinkingConfig?.thinkingLevel
+  if (!current) return { body, changed: false, level: null }
+  const next = normalizeThinkingLevel(model, 'minimal')
+  if (!next || String(current).toLowerCase() === next) return { body, changed: false, level: next }
+  return {
+    body: {
+      ...body,
+      generationConfig: {
+        ...body.generationConfig,
+        thinkingConfig: { ...body.generationConfig.thinkingConfig, thinkingLevel: next }
+      }
+    },
+    changed: true,
+    level: next
+  }
+}
+
+async function geminiAttempts (path, body, { timeoutMs = GEMINI_TIMEOUT_MS, purpose = 'other', model = '', flex = false, stream = false, standard = false, flexFallback = null, flexMaxRetries = null, standardMaxRetries = null, maxRetries = null, fastOnCongestion = false, onFastFallback = null } = {}, sent = {}) {
   const usage = currentUsage()
   // A user near their limits has every generation of their mention on Flex (mentionQuota.js), and
   // when the bot as a whole is busy every generation is, in the background too (geminiLoad.js);
@@ -523,7 +542,20 @@ async function geminiAttempts (path, body, { timeoutMs = GEMINI_TIMEOUT_MS, purp
       }
       break
     }
-    if ((res.status !== 429 && !(flex && res.status === 503)) || attempt === retries) break
+    const congested = res.status === 429 || (flex && res.status === 503)
+    // When fast-reply-on-congestion is enabled for interactive mentions, do not sleep through
+    // 2s/4s/8s retry backoffs on Flex or on the slow deep model: drop Flex & heavy thinking right away.
+    if (fastOnCongestion && ((flex && [429, 503, 524].includes(res.status)) || (purpose === 'mention-deep' && res.status === 429))) break
+    if (!congested || attempt === retries) break
+    if (fastOnCongestion && !flex && res.status === 429) {
+      const lowered = withFastThinking(model, body)
+      if (lowered.changed) {
+        body = lowered.body
+        sent.body = body
+        onFastFallback?.()
+        if (purpose.startsWith('mention')) addFallback(`${model}: congested (HTTP 429) → fast thinking (${lowered.level})`)
+      }
+    }
     const wait = retryDelayMs(res.headers?.get?.('retry-after'), attempt)
     await res.text().catch(() => {}) // let the connection be reused
     if (usage) {
@@ -532,14 +564,25 @@ async function geminiAttempts (path, body, { timeoutMs = GEMINI_TIMEOUT_MS, purp
     }
     await retryTimer.sleep(wait)
   }
-  const allowStandardFallback = flexFallback !== null ? Boolean(flexFallback) : process.env.GEMINI_DEEP_FLEX_FALLBACK === 'true'
+  const allowStandardFallback = flexFallback !== null
+    ? Boolean(flexFallback)
+    : (process.env.GEMINI_DEEP_FLEX_FALLBACK === 'true' || (fastOnCongestion && purpose === 'mention'))
   if (!res.ok && flex && [429, 503, 524].includes(res.status) && allowStandardFallback) {
     await res.text().catch(() => {})
     const why = res.status === 524 ? 'timed out' : 'full'
-    global.logger?.info(`[GEMINI]: Flex ${why} for ${model} (HTTP ${res.status}); asking at the standard tier`)
-    if (purpose.startsWith('mention')) addFallback(`${model}: Flex ${why} → standard tier`)
     const { serviceTier, ...standardBody } = body
-    return new StandardTier(standardBody, `Flex ${why} (HTTP ${res.status}); asked again at the standard tier`)
+    const fast = fastOnCongestion ? withFastThinking(model, standardBody) : { body: standardBody, changed: false, level: null }
+    if (fastOnCongestion) {
+      onFastFallback?.()
+      if (purpose.startsWith('mention') && usage?.onFastFallback) {
+        await Promise.resolve(usage.onFastFallback()).catch(() => {})
+      }
+    }
+    global.logger?.info(`[GEMINI]: Flex ${why} for ${model} (HTTP ${res.status}); asking at the standard tier${fast.changed ? ` (thinking: ${fast.level})` : ''}`)
+    if (purpose.startsWith('mention')) {
+      addFallback(`${model}: Flex ${why} → standard tier${fast.changed ? ` / ${fast.level}` : ''}`)
+    }
+    return new StandardTier(fast.body, `Flex ${why} (HTTP ${res.status}); asked again at the standard tier`)
   }
   if (!res.ok) {
     const text = errorText !== null ? errorText : (await res.text()).slice(0, 1000)
@@ -2302,16 +2345,21 @@ async function generate (contents, declarations, allowed = null, { deep = false,
     }
   }
   // The busier the bot as a whole, the less a reply thinks (geminiLoad.js).
+  // Once congestion fast-reply trips, drop thinking to the model's floor and stay off Flex.
   if (generationConfig.thinkingConfig) {
+    const level = contents.fastReply
+      ? 'minimal'
+      : geminiLoad.cappedThinking(generationConfig.thinkingConfig.thinkingLevel)
     generationConfig.thinkingConfig = {
       ...generationConfig.thinkingConfig,
-      thinkingLevel: normalizeThinkingLevel(model, geminiLoad.cappedThinking(generationConfig.thinkingConfig.thinkingLevel))
+      thinkingLevel: normalizeThinkingLevel(model, level)
     }
   }
+  const fastOnCongestion = contents.congestionFastReply !== false
   const wireContents = compactContentsForWire(contents)
   const callOptions = deep
-    ? { purpose: 'mention-deep', timeoutMs: DEEP_TIMEOUT_MS, flex: process.env.GEMINI_DEEP_FLEX !== 'false', stream: true, strictSafety }
-    : { purpose: 'mention', timeoutMs: replyTimeoutMs(), flex: contents.tier === 'flex', stream: true, strictSafety }
+    ? { purpose: 'mention-deep', timeoutMs: DEEP_TIMEOUT_MS, flex: !contents.fastReply && process.env.GEMINI_DEEP_FLEX !== 'false', standard: !!contents.fastReply, stream: true, strictSafety, fastOnCongestion, onFastFallback: () => { contents.fastReply = true } }
+    : { purpose: 'mention', timeoutMs: replyTimeoutMs(), flex: !contents.fastReply && contents.tier === 'flex', standard: !!contents.fastReply, stream: true, strictSafety, fastOnCongestion, onFastFallback: () => { contents.fastReply = true } }
   // The last step, limited to submitting (allowed), has its own toolConfig: sent in full, since a
   // request that uses a cache cannot set one.
   callOptions.transcript = { system: prefix.systemInstruction.parts[0].text, tools: prefix.tools }
@@ -2517,14 +2565,21 @@ async function runAgent (contents, tools, submits = SUBMIT_DECLARATIONS) {
         // The stronger model refused (its safety filters or policy), or had no Flex capacity: the
         // usual model answers instead, from the request again, and the line under the reply says so.
         const fallback = replyModel(contents)
+        const fastDrop = unavailable && contents.congestionFastReply !== false
         const why = e.blocked ? `refused (${e.blocked})` : `Flex unavailable (HTTP ${e.status})`
-        global.logger?.info(`[GEMINI]: ${deepModel()} ${why}; ${fallback} answers instead`)
-        addFallback(`${deepModel()} ${why} → ${fallback}`)
+        global.logger?.info(`[GEMINI]: ${deepModel()} ${why}; ${fallback} answers instead${fastDrop ? ' (standard/fast)' : ''}`)
+        addFallback(`${deepModel()} ${why} → ${fallback}${fastDrop ? ' (standard/fast)' : ''}`)
         contents.splice(start)
         for (let i = 0; i < contents.length; i++) contents[i] = stripModelTurnThoughts(contents[i])
         if (e.blocked) stripMature()
         contents.deep = false
         contents.deepRefused = true
+        if (fastDrop) {
+          contents.fastReply = true
+          const usage = currentUsage()
+          if (usage?.onFastFallback) await Promise.resolve(usage.onFastFallback()).catch(() => {})
+          else await tools.progress?.('AI が混み合っているため、低速モード（Flex）・深い思考をやめてすぐ返答します…')
+        }
         offered.length = 0
         step = -1
         continue
@@ -2688,7 +2743,7 @@ const eventTools = () => require('./eventTools')
 
 // model, thinking, tier: the server's own model, thinking level and tier (%replymodel); null for the default.
 
-async function draft ({ request, referenced, recent = [], channelName, channelID, server, forum = null, images = [], pictures = [], edit = null, replyLength = null, streamerPersona = true, safetyFilter = false, uncensoredR18 = true, model = null, thinking = null, tier = null, decision, guild, member, tools, now = new Date() }) {
+async function draft ({ request, referenced, recent = [], channelName, channelID, server, forum = null, images = [], pictures = [], edit = null, replyLength = null, streamerPersona = true, safetyFilter = false, uncensoredR18 = true, congestionFastReply, model = null, thinking = null, tier = null, decision, guild, member, tools, now = new Date() }) {
   const parsed = parseModelDirective(request)
   const attachedPics = pictures.filter(p => p.attachment)
   if (parsed.directive) {
@@ -2744,6 +2799,9 @@ async function draft ({ request, referenced, recent = [], channelName, channelID
   conversation.contents.streamerPersona = streamerPersona !== false
   conversation.contents.replyLength = replyLength
   conversation.contents.uncensoredR18 = uncensoredR18 !== false && !safetyFilter
+  conversation.contents.congestionFastReply = typeof congestionFastReply === 'boolean'
+    ? congestionFastReply
+    : process.env.GEMINI_CONGESTION_FAST_REPLY !== 'false'
   conversation.contents.onProgress = tools?.progress || null
   conversation.contents.requestText = request
   conversation.contents.isEdit = !!edit
