@@ -376,6 +376,22 @@ async function fetchGuildBansSnapshot (otherGuild, { pageLimit = 1000, maxPages 
   return { succeeded: true, authoritative, profiles, unbanned }
 }
 
+function trustedCrossGuildSet () {
+  const raw = String(process.env.CROSS_GUILD_TRUSTED_IDS || '').trim()
+  if (!raw) return null
+  const ids = raw.split(',').map(s => s.trim()).filter(Boolean)
+  return ids.length ? new Set(ids) : null
+}
+
+function isTrustedCrossGuild (sourceGuildID, targetGuildID) {
+  if (!sourceGuildID || !targetGuildID || String(sourceGuildID) === String(targetGuildID)) return false
+  const trusted = trustedCrossGuildSet()
+  if (!trusted) return true
+  const s = String(sourceGuildID)
+  const t = String(targetGuildID)
+  return (trusted.has(s) && trusted.has(t)) || (isOwnerGuild(s) && isOwnerGuild(t))
+}
+
 // Finds active/recorded BANs for `userID` across all guilds other than `excludeGuildID`.
 // Combines Postgres member_activity_profiles with live Discord REST checks (/bans/:userId when bot
 // has Ban Members, and cached Audit Log action_type=22/23 when bot only has View Audit Log).
@@ -386,6 +402,7 @@ async function findOtherGuildBans (userID, excludeGuildID, { includeLiveCheck = 
   const dbBans = await altDB.getCrossGuildBans(userID, excludeGuildID).catch(() => [])
   for (const row of dbBans || []) {
     if (!row?.guildID || row.guildID === excludeGuildID) continue
+    if (excludeGuildID && !isTrustedCrossGuild(row.guildID, excludeGuildID)) continue
     const cachedGuild = global.bot?.guilds?.get?.(row.guildID)
     byGuild.set(row.guildID, {
       guildID: row.guildID,
@@ -405,6 +422,7 @@ async function findOtherGuildBans (userID, excludeGuildID, { includeLiveCheck = 
     const gID = key.slice(0, sep)
     const uID = key.slice(sep + 1)
     if (uID !== userID || gID === excludeGuildID) continue
+    if (excludeGuildID && !isTrustedCrossGuild(gID, excludeGuildID)) continue
     const cachedGuild = global.bot?.guilds?.get?.(gID)
     const prev = byGuild.get(gID)
     byGuild.set(gID, {
@@ -421,7 +439,7 @@ async function findOtherGuildBans (userID, excludeGuildID, { includeLiveCheck = 
   const maxLive = includeLiveCheck ? maxLiveGuildChecks() : 0
   if (maxLive > 0 && global.bot?.guilds && typeof global.bot.guilds.values === 'function') {
     const otherGuilds = ownerFirst(
-      [...global.bot.guilds.values()].filter(g => g && g.id !== excludeGuildID && (canCheckGuildBans(g) || canViewAuditLog(g))),
+      [...global.bot.guilds.values()].filter(g => g && g.id !== excludeGuildID && (!excludeGuildID || isTrustedCrossGuild(g.id, excludeGuildID)) && (canCheckGuildBans(g) || canViewAuditLog(g))),
       g => g.id
     ).slice(0, maxLive)
 
@@ -1130,6 +1148,7 @@ module.exports = {
   resetRuntimeState,
   stopBanSync,
   isEnabled,
+  isTrustedCrossGuild,
   cooldownHours,
   maxLiveGuildChecks,
   maxBanListPages,

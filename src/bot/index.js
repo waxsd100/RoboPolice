@@ -73,6 +73,18 @@ async function init () {
       require('../db/interfaces/postgres/serverTagRules').resetCache(msg.guildID)
       // tokenBombSettings and securityShieldSettings share one guild_security_settings row cache.
       require('../db/interfaces/postgres/securityShieldSettings').resetCache(msg.guildID)
+    } else if (msg?.type === 'messagesDeleted' && Array.isArray(msg.ids)) {
+      const { removeMessage } = require('../db/messageBatcher')
+      for (const id of msg.ids) removeMessage(id)
+    } else if (msg?.type === 'botDeletingMessages' && Array.isArray(msg.ids)) {
+      const botDeleteRegistry = require('./utils/botDeleteRegistry')
+      botDeleteRegistry.markBotDeleted(msg.ids, {
+        deletedBy: msg.deletedBy || 'bot',
+        moderatorID: msg.moderatorID || global.bot?.user?.id || null
+      })
+    } else if (msg?.type === 'botUnmarkDeletingMessages' && Array.isArray(msg.ids)) {
+      const botDeleteRegistry = require('./utils/botDeleteRegistry')
+      botDeleteRegistry.unmarkBotDeleted(msg.ids)
     }
   })
 

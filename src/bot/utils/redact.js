@@ -3,7 +3,7 @@
 // patterns for secrets that never were in our environment (keys echoed back by an API, URLs with
 // credentials).
 
-const SECRET_ENV_NAME = /TOKEN|KEY|SECRET|PASSWORD|PASS$|WEBHOOK|DSN|_URI$|CREDENTIAL|ACCOUNT_ID/i
+const SECRET_ENV_NAME = /TOKEN|KEY|SECRET|PASSWORD|PASS$|WEBHOOK|DSN|_(?:URI|URL)$|CREDENTIAL|(?:ACCOUNT|CLIENT|GATEWAY)_ID/i
 // Shorter values are too likely to also be ordinary words or numbers in the log.
 const MIN_SECRET_LENGTH = 6
 
@@ -42,6 +42,10 @@ function redact (text, env = process.env) {
   let out = String(text)
   for (const [name, value] of secretEnvValues(env)) {
     out = out.split(value).join(`[REDACTED:${name}]`)
+    const encoded = encodeURIComponent(value)
+    if (encoded !== value && encoded.length >= MIN_SECRET_LENGTH) {
+      out = out.split(encoded).join(`[REDACTED:${name}]`)
+    }
   }
   for (const [pattern, replacement] of PATTERNS) {
     out = out.replace(pattern, replacement)

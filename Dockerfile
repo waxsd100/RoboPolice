@@ -6,7 +6,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 # package-lock の eris は git+ssh 指定なので HTTPS で取得させる
 RUN git config --global url."https://github.com/".insteadOf ssh://git@github.com/ \
- && npm ci --omit=dev --no-audit --no-fund
+ && npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 
 FROM node:22-bookworm-slim
 ENV NODE_ENV=production

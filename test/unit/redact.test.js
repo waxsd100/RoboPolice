@@ -59,4 +59,17 @@ describe('redact', () => {
     const body = 'Gemini request failed: HTTP 400 {"error":[{"code":2040,"message":"Provider \'google-ai-studio\' has no BYOK credential named \'default\'. Configured aliases: \'Gemini_API_Key\'"}]}'
     assert.equal(redact(body, env), body)
   })
+
+  test('masks *_URL, *_CLIENT_ID, and URL-encoded secrets in error payloads (SEC-12)', () => {
+    const extEnv = {
+      UNCENSORED_API_URL: 'https://gpu-box.internal.example:8443/v1',
+      CF_ACCESS_CLIENT_ID: 'cf-client-id-123456.access',
+      API_SECRET: 'sec/ret+val=123'
+    }
+    const encoded = encodeURIComponent(extEnv.API_SECRET)
+    const out = redact(`upstream ${extEnv.UNCENSORED_API_URL} id=${extEnv.CF_ACCESS_CLIENT_ID} q=${encoded}`, extEnv)
+    assert.doesNotMatch(out, /gpu-box\.internal\.example/)
+    assert.doesNotMatch(out, /cf-client-id-123456/)
+    assert.doesNotMatch(out, /sec%2Fret%2Bval%3D123/)
+  })
 })

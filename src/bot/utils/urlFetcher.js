@@ -168,10 +168,13 @@ function htmlToText (html) {
 }
 
 // Follows redirects itself so every hop goes through the same address checks.
-async function fetchChecked (rawUrl, kind, isBlocked) {
+async function fetchChecked (rawUrl, kind, isBlocked, { allowCustomPort = false } = {}) {
   let url = new URL(rawUrl)
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
     if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('http/https 以外の URL は取得できません')
+    if (!allowCustomPort && url.port !== '' && url.port !== '80' && url.port !== '443') {
+      throw new Error(`Blocked port: ${url.port}`)
+    }
     // An IP literal is connected to directly without calling `lookup`, so check it here.
     const host = url.hostname.replace(/^\[|\]$/g, '')
     const family = net.isIP(host)
@@ -201,8 +204,8 @@ function decodeBody (buffer, contentType) {
 }
 
 // `isBlocked` exists so tests can reach a local server; production callers never pass it.
-async function fetchPageText (rawUrl, { isBlocked = isBlockedAddress } = {}) {
-  const res = await fetchChecked(rawUrl, KINDS.page, isBlocked)
+async function fetchPageText (rawUrl, { isBlocked = isBlockedAddress, _allowCustomPort = isBlocked !== isBlockedAddress } = {}) {
+  const res = await fetchChecked(rawUrl, KINDS.page, isBlocked, { allowCustomPort: _allowCustomPort })
   const body = decodeBody(res.body, res.contentType)
   if (/html/i.test(res.contentType)) {
     if (body.length >= 4096) {
@@ -224,13 +227,13 @@ async function fetchPageText (rawUrl, { isBlocked = isBlockedAddress } = {}) {
 }
 
 // The page's HTML, decoded, for readers that need its structure (wikiKnowledge.js).
-async function fetchPageHtml (rawUrl, { isBlocked = isBlockedAddress } = {}) {
-  const res = await fetchChecked(rawUrl, KINDS.page, isBlocked)
+async function fetchPageHtml (rawUrl, { isBlocked = isBlockedAddress, _allowCustomPort = isBlocked !== isBlockedAddress } = {}) {
+  const res = await fetchChecked(rawUrl, KINDS.page, isBlocked, { allowCustomPort: _allowCustomPort })
   return { url: res.url, html: decodeBody(res.body, res.contentType), contentType: res.contentType }
 }
 
-async function fetchImage (rawUrl, { isBlocked = isBlockedAddress } = {}) {
-  const res = await fetchChecked(rawUrl, KINDS.image, isBlocked)
+async function fetchImage (rawUrl, { isBlocked = isBlockedAddress, _allowCustomPort = isBlocked !== isBlockedAddress } = {}) {
+  const res = await fetchChecked(rawUrl, KINDS.image, isBlocked, { allowCustomPort: _allowCustomPort })
   return { url: res.url, buffer: res.body, contentType: res.contentType }
 }
 

@@ -1,14 +1,19 @@
-use image::{imageops::FilterType, GenericImageView};
+use image::{imageops::FilterType, DynamicImage, ImageDecoder, ImageReader, Limits};
 use indexmap::IndexMap;
 use reqwest::{redirect::Policy, Client};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use url::Url;
 
 const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
+const MIN_AVATAR_DIMENSION: u32 = 4;
+const MAX_AVATAR_DIMENSION: u32 = 2048;
+const MAX_AVATAR_DECODE_ALLOC: u64 = 16 * 1024 * 1024;
+const MAX_AVATAR_CANDIDATES: usize = 64;
 const MAX_CACHE_ENTRIES: usize = 4096;
 const MAX_CONCURRENT_FETCHES: usize = 8;
 
@@ -71,11 +76,24 @@ pub fn compute_avatar_hash(bytes: &[u8]) -> Option<AvatarHash> {
     if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
         return None;
     }
-    let img = image::load_from_memory(bytes).ok()?;
-    let (w, h) = img.dimensions();
-    if w < 4 || h < 4 {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.format()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_AVATAR_DIMENSION);
+    limits.max_image_height = Some(MAX_AVATAR_DIMENSION);
+    limits.max_alloc = Some(MAX_AVATAR_DECODE_ALLOC);
+    reader.limits(limits);
+
+    let decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    if !(MIN_AVATAR_DIMENSION..=MAX_AVATAR_DIMENSION).contains(&w)
+        || !(MIN_AVATAR_DIMENSION..=MAX_AVATAR_DIMENSION).contains(&h)
+    {
         return None;
     }
+    let img = DynamicImage::from_decoder(decoder).ok()?;
 
     // 32x32 grayscale for pHash + flat/solid-color guard
     let gray32 = img.resize_exact(32, 32, FilterType::Triangle).to_luma8();
@@ -177,6 +195,11 @@ pub struct AvatarEngine {
     fetch_sem: Arc<Semaphore>,
 }
 
+fn is_valid_discord_avatar_hash(s: &str) -> bool {
+    let hex = s.strip_prefix("a_").unwrap_or(s);
+    (16..=64).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl AvatarEngine {
     pub fn new() -> Result<Self, reqwest::Error> {
         let client = Client::builder()
@@ -192,10 +215,16 @@ impl AvatarEngine {
     }
 
     fn cache_key(url: &str, hash: Option<&str>) -> String {
-        if let Some(h) = hash.map(str::trim).filter(|s| !s.is_empty()) {
-            format!("hash:{h}")
+        let canonical_url = Url::parse(url.trim())
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| url.trim().to_string());
+        if let Some(h) = hash
+            .map(str::trim)
+            .filter(|s| is_valid_discord_avatar_hash(s))
+        {
+            format!("url:{canonical_url}|hash:{}", h.to_ascii_lowercase())
         } else {
-            format!("url:{url}")
+            format!("url:{canonical_url}")
         }
     }
 
@@ -266,8 +295,13 @@ impl AvatarEngine {
             return AvatarSimilarityResponse::default();
         };
 
-        let mut handles = Vec::with_capacity(req.candidates.len());
-        for cand in req.candidates.iter().take(25) {
+        let candidates = if req.candidates.len() > MAX_AVATAR_CANDIDATES {
+            &req.candidates[..MAX_AVATAR_CANDIDATES]
+        } else {
+            &req.candidates
+        };
+        let mut handles = Vec::with_capacity(candidates.len());
+        for cand in candidates {
             let cid = cand.id.clone();
             let curl = cand.avatar_url.clone();
             let chash = cand.avatar_hash.clone();
@@ -306,7 +340,36 @@ impl AvatarEngine {
 mod tests {
     use super::*;
     use image::{ImageFormat, Rgb, RgbImage};
-    use std::io::Cursor;
+
+    fn synthesize_png_header(width: u32, height: u32) -> Vec<u8> {
+        // Minimal PNG signature + IHDR chunk (no pixel buffer needed to test header rejection).
+        // Compute CRC32 (IEEE) over "IHDR" + 13-byte IHDR payload so png crate accepts the header.
+        let mut ihdr_type_and_data = Vec::with_capacity(17);
+        ihdr_type_and_data.extend_from_slice(b"IHDR");
+        ihdr_type_and_data.extend_from_slice(&width.to_be_bytes());
+        ihdr_type_and_data.extend_from_slice(&height.to_be_bytes());
+        ihdr_type_and_data.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in &ihdr_type_and_data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc = !crc;
+
+        let mut out = Vec::with_capacity(33);
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr_type_and_data);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
+    }
 
     #[test]
     fn ssrf_validator_only_allows_https_discord_cdn() {
@@ -402,5 +465,55 @@ mod tests {
         }
         let bytes = encode_image(&solid, ImageFormat::Png);
         assert!(compute_avatar_hash(&bytes).is_none());
+    }
+
+    #[test]
+    fn oversized_and_undersized_avatar_dimensions_are_rejected() {
+        // Synthesized 20_000 x 20_000 PNG bomb header must fail before pixel buffer allocation.
+        let bomb_hdr = synthesize_png_header(20_000, 20_000);
+        assert!(compute_avatar_hash(&bomb_hdr).is_none());
+
+        // Real valid PNG exceeding 2048px on one axis (2049 x 16) must also be rejected cleanly.
+        let wide = RgbImage::from_fn(2049, 16, |x, y| Rgb([(x % 251) as u8, (y * 13) as u8, 90]));
+        let wide_png = encode_image(&wide, ImageFormat::Png);
+        assert!(compute_avatar_hash(&wide_png).is_none());
+
+        // Undersized (< 4x4) avatar must be rejected.
+        let tiny = RgbImage::from_fn(3, 3, |x, y| Rgb([(x * 80) as u8, (y * 80) as u8, 0]));
+        let tiny_png = encode_image(&tiny, ImageFormat::Png);
+        assert!(compute_avatar_hash(&tiny_png).is_none());
+    }
+
+    #[test]
+    fn cache_key_isolates_urls_and_rejects_invalid_hash_hints() {
+        let url_a = "https://cdn.discordapp.com/avatars/111111111111111111/aaaa.png?size=256";
+        let url_b = "https://cdn.discordapp.com/avatars/222222222222222222/bbbb.png?size=256";
+        let valid_hash = "0123456789abcdef0123456789abcdef";
+        let valid_anim = "a_0123456789ABCDEF0123456789abcdef";
+
+        // Fake short/malformed hash hint ("deadbeef") is ignored and cannot collide across URLs.
+        assert_eq!(
+            AvatarEngine::cache_key(url_a, Some("deadbeef")),
+            AvatarEngine::cache_key(url_a, None)
+        );
+        assert_ne!(
+            AvatarEngine::cache_key(url_a, Some("deadbeef")),
+            AvatarEngine::cache_key(url_b, Some("deadbeef"))
+        );
+
+        // Even with an identical valid 32-hex Discord hash hint, distinct URLs never share a cache key.
+        assert_ne!(
+            AvatarEngine::cache_key(url_a, Some(valid_hash)),
+            AvatarEngine::cache_key(url_b, Some(valid_hash))
+        );
+
+        // Valid animated Discord avatar hashes are accepted and hex case-normalized.
+        let key_anim = AvatarEngine::cache_key(url_a, Some(valid_anim));
+        assert!(key_anim.contains("|hash:a_0123456789abcdef0123456789abcdef"));
+        assert!(!is_valid_discord_avatar_hash("deadbeef"));
+        assert!(!is_valid_discord_avatar_hash("a_1234567890abcdef_extra"));
+        assert!(!is_valid_discord_avatar_hash(&"f".repeat(65)));
+        assert!(is_valid_discord_avatar_hash(valid_hash));
+        assert!(is_valid_discord_avatar_hash(valid_anim));
     }
 }

@@ -25,6 +25,7 @@ const TEXT = {
         '・`/setup via_presets` / `via_individual_event` — ログ出力の設定',
         '・`/setup assistant` — AI の話し方・返事の長さ・配信イベント登録',
         '・`/altcheck` — AI サブ垢候補の探索（`find`/`scan`）・2アカウント比較（`compare`）・自動検知設定',
+        '・`/purgeword` — 特定の単語を含むメッセージを検索・プレビュー確認して一括削除',
         '・`/invite` — 用途別の招待リンク（推奨権限つき）'
       ].join('\n')
     ],
@@ -79,6 +80,7 @@ const TEXT = {
         '・`/setup via_presets` / `via_individual_event` — Choose logged events',
         '・`/setup assistant` — Configure AI persona, reply length, and stream events',
         '・`/altcheck` — AI alt-account search (`find`/`scan`), account comparison (`compare`), and auto-alerts',
+        '・`/purgeword` — Search messages containing a specific word and bulk-delete after preview',
         '・`/invite` — Invite links with recommended permissions'
       ].join('\n')
     ],

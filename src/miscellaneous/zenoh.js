@@ -9,10 +9,18 @@ const KEY_EXPR_RE = /^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/
 
 const RING_SLOTS = 100
 const MAX_LOCAL_FEED = 100
+const MAX_SSE_CLIENTS = 32
 const PUBLISH_CB_THRESHOLD = 5
 const PUBLISH_CB_COOLDOWN_MS = 10 * 1000
 const WORKER_CB_THRESHOLD = 3
 const WORKER_CB_COOLDOWN_MS = 15 * 1000
+
+const SSE_SECURITY_HEADERS = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'same-origin',
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains'
+})
 
 let slotSeq = 0
 let publishBreaker = { failures: 0, openUntil: 0 }
@@ -22,6 +30,43 @@ function resetRuntimeState () {
   slotSeq = 0
   publishBreaker = { failures: 0, openUntil: 0 }
   workerBreaker = { failures: 0, openUntil: 0 }
+}
+
+function zenohAuthHeaders (extra = {}) {
+  const user = process.env.ZENOH_USER
+  const pass = process.env.ZENOH_PASSWORD
+  if (user && pass) {
+    const token = Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')
+    return { ...extra, Authorization: `Basic ${token}` }
+  }
+  return { ...extra }
+}
+
+function canonicalizeForHmac (value) {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return JSON.stringify(value ?? null)
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalizeForHmac).join(',')}]`
+  }
+  const keys = Object.keys(value).filter(k => value[k] !== undefined).sort()
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalizeForHmac(value[k])}`).join(',')}}`
+}
+
+function signEvent (event, secret = process.env.ZENOH_HMAC_SECRET) {
+  if (!secret || !event || typeof event !== 'object') return null
+  const { sig: _omit, ...unsigned } = event
+  return crypto.createHmac('sha256', secret).update(canonicalizeForHmac(unsigned)).digest('hex')
+}
+
+function verifyEventSignature (event, secret = process.env.ZENOH_HMAC_SECRET) {
+  if (!secret) return true
+  if (!event || typeof event !== 'object' || typeof event.sig !== 'string' || !event.sig) return false
+  const expectedHex = signEvent(event, secret)
+  if (!expectedHex) return false
+  const expected = Buffer.from(expectedHex, 'utf8')
+  const actual = Buffer.from(event.sig, 'utf8')
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual)
 }
 
 function restBaseUrl () {
@@ -81,7 +126,7 @@ function sanitizeMeta (meta) {
 async function putJson (base, keyExpr, data, { fetchImpl = fetch, timeoutMs = publishTimeoutMs() } = {}) {
   const res = await fetchImpl(`${base}/${keyExpr}`, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: zenohAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(data),
     signal: AbortSignal.timeout(timeoutMs)
   })
@@ -107,6 +152,9 @@ async function publishEvent ({ guildId, kind, severity = 'info', title, summary 
     title: String(title || safeKind).slice(0, 200),
     summary: String(summary || '').slice(0, 600),
     meta: sanitizeMeta(meta)
+  }
+  if (process.env.ZENOH_HMAC_SECRET) {
+    event.sig = signEvent(event, process.env.ZENOH_HMAC_SECRET)
   }
 
   try {
@@ -192,10 +240,10 @@ async function queryWorker (keyExpr, payload, { timeoutMs, fetchImpl = fetch, al
   try {
     const res = await fetchImpl(`${base}/${keyExpr}`, {
       method: 'POST',
-      headers: {
+      headers: zenohAuthHeaders({
         'Content-Type': 'application/json',
         Accept: 'application/json'
-      },
+      }),
       body: JSON.stringify(payload ?? {}),
       signal: AbortSignal.timeout(effectiveTimeout)
     })
@@ -250,7 +298,7 @@ async function fetchSnapshot ({ restUrl = restBaseUrl(), fetchImpl = fetch } = {
     try {
       const res = await fetchImpl(`${base}/${pathExpr}`, {
         method: 'GET',
-        headers: { Accept: 'application/json' },
+        headers: zenohAuthHeaders({ Accept: 'application/json' }),
         signal: AbortSignal.timeout(queryTimeoutMs())
       })
       if (!res || !res.ok) return []
@@ -278,7 +326,7 @@ async function fetchSnapshot ({ restUrl = restBaseUrl(), fetchImpl = fetch } = {
   const rawFeed = []
   for (const s of feedSamples) {
     const val = normalizeSampleValue(s)
-    if (val && typeof val === 'object' && val.kind) rawFeed.push(val)
+    if (val && typeof val === 'object' && val.kind && verifyEventSignature(val)) rawFeed.push(val)
   }
   return { statuses, feed: dedupeAndSortFeed(rawFeed) }
 }
@@ -397,6 +445,7 @@ function createEventHub ({ restUrl = restBaseUrl(), fetchImpl = fetch, pingInter
     if (!val || typeof val !== 'object') return
 
     if (key.startsWith('robopolice/events/')) {
+      if (!verifyEventSignature(val)) return
       if (!val.id) val.id = `${Date.now()}-${++slotSeq}`
       if (!val.ts) val.ts = new Date().toISOString()
       broadcastEvent(val)
@@ -428,7 +477,7 @@ function createEventHub ({ restUrl = restBaseUrl(), fetchImpl = fetch, pingInter
       try {
         const res = await fetchImpl(`${base}/${pathExpr}`, {
           method: 'GET',
-          headers: { Accept: 'text/event-stream' },
+          headers: zenohAuthHeaders({ Accept: 'text/event-stream' }),
           signal: controller.signal
         })
         if (!res || !res.ok || !res.body) {
@@ -523,8 +572,18 @@ function createEventHub ({ restUrl = restBaseUrl(), fetchImpl = fetch, pingInter
   }
 
   function attachClient (req, res, { guildId = null } = {}) {
+    if (clients.size >= MAX_SSE_CLIENTS) {
+      res.writeHead(503, {
+        ...SSE_SECURITY_HEADERS,
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store'
+      })
+      res.end(JSON.stringify({ error: 'Too many SSE clients' }))
+      return null
+    }
     const safeGuildFilter = guildId ? sanitizeSegment(guildId, '') : null
     res.writeHead(200, {
+      ...SSE_SECURITY_HEADERS,
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
@@ -555,6 +614,8 @@ module.exports = {
   isWorkerEnabled,
   restBaseUrl,
   sanitizeSegment,
+  signEvent,
+  verifyEventSignature,
   publishEvent,
   publishBotStatus,
   queryTimeoutMs,

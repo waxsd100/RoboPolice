@@ -9,6 +9,7 @@ const { AI_TASKS } = require('../../../bot/utils/replyOptions')
 const { isOwnerGuild } = require('../../../bot/utils/priority')
 
 // { replyLength: 'long' | 'normal' | 'short' | null, streamerPersona: boolean, debugFooter: boolean,
+// congestionFastReply: boolean,
 // tokenLimits: { '5h', week, flexAt, unlimited }, replyModel and replyThinking (null for the
 // default), aiModels: { [task]: { model, thinking, tier } },
 // embeddings: { messages: boolean | null, emojis: boolean | null }, embedMessages: boolean,
@@ -16,7 +17,7 @@ const { isOwnerGuild } = require('../../../bot/utils/priority')
 // safetyFilter: boolean, uncensoredR18: boolean }.
 async function getReplySettings (guildID) {
   const [rows, taskRows] = await Promise.all([
-    pool.query('SELECT reply_length, streamer_persona, debug_footer, token_limit_5h, token_limit_week, token_flex_at, token_unlimited, embed_messages, embed_emojis, safety_filter, uncensored_r18 FROM guilds WHERE id = $1', [guildID]),
+    pool.query('SELECT reply_length, streamer_persona, debug_footer, congestion_fast_reply, token_limit_5h, token_limit_week, token_flex_at, token_unlimited, embed_messages, embed_emojis, safety_filter, uncensored_r18 FROM guilds WHERE id = $1', [guildID]),
     pool.query('SELECT task, model, thinking, tier FROM guild_ai_models WHERE guild_id = $1', [guildID])
   ])
   const row = rows.rows[0]
@@ -29,6 +30,7 @@ async function getReplySettings (guildID) {
     replyLength: row?.reply_length || null,
     streamerPersona: row ? row.streamer_persona !== false : true,
     debugFooter: row?.debug_footer === true,
+    congestionFastReply: row ? row.congestion_fast_reply !== false : true,
     tokenLimits: { '5h': row?.token_limit_5h ?? null, week: row?.token_limit_week ?? null, flexAt: row?.token_flex_at ?? null, unlimited: row?.token_unlimited === true },
     replyModel: aiModels.reply?.model || null,
     replyThinking: aiModels.reply?.thinking || null,
@@ -92,6 +94,11 @@ async function setStreamerPersona (guildID, enabled) {
 async function setDebugFooter (guildID, enabled) {
   await ensureGuild(guildID)
   await pool.query('UPDATE guilds SET debug_footer = $2 WHERE id = $1', [guildID, enabled])
+}
+
+async function setCongestionFastReply (guildID, enabled) {
+  await ensureGuild(guildID)
+  await pool.query('UPDATE guilds SET congestion_fast_reply = $2 WHERE id = $1', [guildID, Boolean(enabled)])
 }
 
 const EMBED_COLUMNS = { messages: 'embed_messages', emojis: 'embed_emojis' }
@@ -158,4 +165,4 @@ async function setReplyModel (guildID, which, value) {
   return setTaskModel(guildID, 'reply', which, value)
 }
 
-module.exports = { setReplyModel, setTaskModel, getTaskModel, setTokenLimit, getReplySettings, getReplyLength, setReplyLength, setStreamerPersona, setDebugFooter, setEmbedding, isEmbedMessagesEnabled, isEmbedEmojisEnabled, setSafety }
+module.exports = { setReplyModel, setTaskModel, getTaskModel, setTokenLimit, getReplySettings, getReplyLength, setReplyLength, setStreamerPersona, setDebugFooter, setCongestionFastReply, setEmbedding, isEmbedMessagesEnabled, isEmbedEmojisEnabled, setSafety }

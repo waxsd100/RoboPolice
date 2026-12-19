@@ -4,6 +4,7 @@ const cacheGuild = require('../utils/cacheGuild')
 const enqueue = require('./bulkqueue')
 const setEventsByChannelID = require('../../db/interfaces/postgres/update').setEventsLogId
 const { clamp: clampStr } = require('../utils/textClean')
+const { redact } = require('../utils/redact')
 
 function sanitizeEmbeds (embeds) {
   if (!Array.isArray(embeds)) return []
@@ -30,7 +31,8 @@ module.exports = async pkg => {
   if (!pkg.embeds[0].color) pkg.embeds[0].color = 3553599 // todo: make a function to check all the following logic for EACH embed, not just the first
   const guild = global.bot.guilds.get(pkg.guildID)
   if (!guild) {
-    console.error('Invalid guild ID sent in package!', pkg.guildID, pkg, pkg.embeds)
+    const { webhookToken: _omit, ...safePkg } = pkg || {}
+    console.error('Invalid guild ID sent in package!', pkg.guildID, safePkg, safePkg.embeds)
     // global.webhook.warn(`Invalid guild ID sent in package! ${pkg.guildID} (I am not a member anymore!)`)
     return
   }
@@ -102,7 +104,12 @@ module.exports = async pkg => {
           await webhookCache.deleteWebhook(evChannelID)
           return await guildWebhookCacher(pkg.guildID, evChannelID)
         } else {
-          global.logger.error('Error while sending a message over webhook!', e, pkg, pkg.embeds[0]?.fields)
+          const { webhookToken: _omit, ...safePkg } = pkg || {}
+          const safeErr = redact(e?.stack || e?.message || String(e), {
+            ...process.env,
+            ...(webhookToken ? { WEBHOOK_TOKEN: String(webhookToken) } : {})
+          })
+          global.logger.error('Error while sending a message over webhook!', safeErr, safePkg, safePkg.embeds?.[0]?.fields)
         }
       })
     } else {

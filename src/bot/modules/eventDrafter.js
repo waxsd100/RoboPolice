@@ -460,7 +460,26 @@ class StandardTier {
   }
 }
 
-async function geminiAttempts (path, body, { timeoutMs = GEMINI_TIMEOUT_MS, purpose = 'other', model = '', flex = false, stream = false, standard = false, flexFallback = null, flexMaxRetries = null, standardMaxRetries = null, maxRetries = null } = {}, sent = {}) {
+// Lowers thinkingLevel to the lowest level supported by `model` (minimal, or low when minimal is unsupported).
+function withFastThinking (model, body) {
+  const current = body?.generationConfig?.thinkingConfig?.thinkingLevel
+  if (!current) return { body, changed: false, level: null }
+  const next = normalizeThinkingLevel(model, 'minimal')
+  if (!next || String(current).toLowerCase() === next) return { body, changed: false, level: next }
+  return {
+    body: {
+      ...body,
+      generationConfig: {
+        ...body.generationConfig,
+        thinkingConfig: { ...body.generationConfig.thinkingConfig, thinkingLevel: next }
+      }
+    },
+    changed: true,
+    level: next
+  }
+}
+
+async function geminiAttempts (path, body, { timeoutMs = GEMINI_TIMEOUT_MS, purpose = 'other', model = '', flex = false, stream = false, standard = false, flexFallback = null, flexMaxRetries = null, standardMaxRetries = null, maxRetries = null, fastOnCongestion = false, onFastFallback = null } = {}, sent = {}) {
   const usage = currentUsage()
   // A user near their limits has every generation of their mention on Flex (mentionQuota.js), and
   // when the bot as a whole is busy every generation is, in the background too (geminiLoad.js);
@@ -523,7 +542,20 @@ async function geminiAttempts (path, body, { timeoutMs = GEMINI_TIMEOUT_MS, purp
       }
       break
     }
-    if ((res.status !== 429 && !(flex && res.status === 503)) || attempt === retries) break
+    const congested = res.status === 429 || (flex && res.status === 503)
+    // When fast-reply-on-congestion is enabled for interactive mentions, do not sleep through
+    // 2s/4s/8s retry backoffs on Flex or on the slow deep model: drop Flex & heavy thinking right away.
+    if (fastOnCongestion && ((flex && [429, 503, 524].includes(res.status)) || (purpose === 'mention-deep' && res.status === 429))) break
+    if (!congested || attempt === retries) break
+    if (fastOnCongestion && !flex && res.status === 429) {
+      const lowered = withFastThinking(model, body)
+      if (lowered.changed) {
+        body = lowered.body
+        sent.body = body
+        onFastFallback?.()
+        if (purpose.startsWith('mention')) addFallback(`${model}: congested (HTTP 429) → fast thinking (${lowered.level})`)
+      }
+    }
     const wait = retryDelayMs(res.headers?.get?.('retry-after'), attempt)
     await res.text().catch(() => {}) // let the connection be reused
     if (usage) {
@@ -532,14 +564,25 @@ async function geminiAttempts (path, body, { timeoutMs = GEMINI_TIMEOUT_MS, purp
     }
     await retryTimer.sleep(wait)
   }
-  const allowStandardFallback = flexFallback !== null ? Boolean(flexFallback) : process.env.GEMINI_DEEP_FLEX_FALLBACK === 'true'
+  const allowStandardFallback = flexFallback !== null
+    ? Boolean(flexFallback)
+    : (process.env.GEMINI_DEEP_FLEX_FALLBACK === 'true' || (fastOnCongestion && purpose === 'mention'))
   if (!res.ok && flex && [429, 503, 524].includes(res.status) && allowStandardFallback) {
     await res.text().catch(() => {})
     const why = res.status === 524 ? 'timed out' : 'full'
-    global.logger?.info(`[GEMINI]: Flex ${why} for ${model} (HTTP ${res.status}); asking at the standard tier`)
-    if (purpose.startsWith('mention')) addFallback(`${model}: Flex ${why} → standard tier`)
     const { serviceTier, ...standardBody } = body
-    return new StandardTier(standardBody, `Flex ${why} (HTTP ${res.status}); asked again at the standard tier`)
+    const fast = fastOnCongestion ? withFastThinking(model, standardBody) : { body: standardBody, changed: false, level: null }
+    if (fastOnCongestion) {
+      onFastFallback?.()
+      if (purpose.startsWith('mention') && usage?.onFastFallback) {
+        await Promise.resolve(usage.onFastFallback()).catch(() => {})
+      }
+    }
+    global.logger?.info(`[GEMINI]: Flex ${why} for ${model} (HTTP ${res.status}); asking at the standard tier${fast.changed ? ` (thinking: ${fast.level})` : ''}`)
+    if (purpose.startsWith('mention')) {
+      addFallback(`${model}: Flex ${why} → standard tier${fast.changed ? ` / ${fast.level}` : ''}`)
+    }
+    return new StandardTier(fast.body, `Flex ${why} (HTTP ${res.status}); asked again at the standard tier`)
   }
   if (!res.ok) {
     const text = errorText !== null ? errorText : (await res.text()).slice(0, 1000)
@@ -1037,6 +1080,29 @@ function extractReferencedDirectiveInfo (referenced) {
   return null
 }
 
+const MODEL_OVERRIDE_PERMS = ['administrator', 'manageGuild', 'manageMessages', 'moderateMembers', 'banMembers', 'manageEvents']
+
+function canOverrideModelDirective (member, guild) {
+  if (!member || !guild) return true
+  const actorId = member.id || member.user?.id
+  if (!actorId) return false
+  const { isCreator } = require('../utils/creatorIds')
+  const { hasStaffAccess } = require('../utils/staffAccess')
+  if (isCreator(actorId) || (guild.ownerID && String(guild.ownerID) === String(actorId))) return true
+  if (hasStaffAccess(member.roles, guild)) return true
+  const perms = member.permissions
+  if (!perms) return false
+  for (const p of MODEL_OVERRIDE_PERMS) {
+    if (perms.json?.[p]) return true
+    if (typeof perms.has === 'function') {
+      try {
+        if (perms.has(p)) return true
+      } catch (_) {}
+    }
+  }
+  return false
+}
+
 function uncensoredEnvModel () {
   const m = String(process.env.UNCENSORED_MODEL || '').trim()
   return m && m.toLowerCase() !== 'auto' ? m : null
@@ -1047,27 +1113,39 @@ function uncensoredR18EnvModel () {
   return m && m.toLowerCase() !== 'auto' ? m : null
 }
 
-function isAllowedUncensoredModelName (directive) {
-  const normalized = normalizeDirectiveValue(directive)
-  if (!normalized) return false
-  const custom = normalizeLocalModelId(normalized)
-  const rawLower = normalized.toLowerCase()
-  const customLower = custom.toLowerCase()
-  const known = [
+function configuredLoadableUncensoredModels () {
+  const extra = String(process.env.UNCENSORED_ALLOWED_MODELS || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean)
+  return [
     uncensoredBaseModel(),
     uncensoredR18Model(),
     uncensoredEnvModel(),
     uncensoredR18EnvModel(),
     uncensoredState.detectedModel,
-    uncensoredState.detectedR18Model
+    uncensoredState.detectedR18Model,
+    ...extra
   ].filter(Boolean)
-  if (known.some(m => {
+}
+
+function isLoadableUncensoredModel (target) {
+  const normalized = normalizeDirectiveValue(target)
+  if (!normalized) return false
+  const customLower = normalizeLocalModelId(normalized).toLowerCase()
+  const rawLower = normalized.toLowerCase()
+  return configuredLoadableUncensoredModels().some(m => {
     const ml = String(m).trim().toLowerCase()
     const nl = normalizeLocalModelId(m).toLowerCase()
     return rawLower === ml || customLower === ml || customLower === nl
-  })) {
-    return true
-  }
+  })
+}
+
+function isAllowedUncensoredModelName (directive) {
+  const normalized = normalizeDirectiveValue(directive)
+  if (!normalized) return false
+  if (isLoadableUncensoredModel(normalized)) return true
+  const custom = normalizeLocalModelId(normalized)
   const endpoint = uncensoredEndpoint()
   if (!endpoint || endpoint.gateway || !isLocalUncensoredUrl(endpoint.url)) return false
   return /^[a-z0-9][a-z0-9._:/-]*$/i.test(custom) && /(?:[-_./:]|gguf|heretic|deckard|uncensored|llama|gemma|qwen|mistral|deepseek)/i.test(custom)
@@ -1401,7 +1479,7 @@ function compactUncensoredText (text, { story = null } = {}) {
       body.length > MAX_UNCENSORED_RECENT_CHARS ? `${open}${body.slice(-MAX_UNCENSORED_RECENT_CHARS)}${close}` : whole
     )
   }
-  out = out.replace(/<\/?untrusted(?:\s+source="[^"]*")?>\n?/g, '').replace(/^\n+/, '')
+  out = out.replace(/^\n+/, '')
   if (storyMode) {
     out += `\n\n${prompts.render('chat/uncensored/story-note')}`
   }
@@ -1903,6 +1981,9 @@ async function ensureUncensoredModelLoaded (endpoint, model, headers, { r18Mode 
     const state = entry.status?.value
     if (!state || state === 'loaded') return resolvedModel
     if (state !== 'unloaded' && state !== 'loading') return resolvedModel
+    if (state === 'unloaded' && !isLoadableUncensoredModel(resolvedModel)) {
+      return resolvedModel
+    }
     if (!notified && typeof onProgress === 'function') {
       notified = true
       await Promise.resolve(onProgress('無検閲モデルを GPU にロードしています…（初回やモデル切替時は 1〜2 分ほどかかります）')).catch(() => {})
@@ -2302,16 +2383,21 @@ async function generate (contents, declarations, allowed = null, { deep = false,
     }
   }
   // The busier the bot as a whole, the less a reply thinks (geminiLoad.js).
+  // Once congestion fast-reply trips, drop thinking to the model's floor and stay off Flex.
   if (generationConfig.thinkingConfig) {
+    const level = contents.fastReply
+      ? 'minimal'
+      : geminiLoad.cappedThinking(generationConfig.thinkingConfig.thinkingLevel)
     generationConfig.thinkingConfig = {
       ...generationConfig.thinkingConfig,
-      thinkingLevel: normalizeThinkingLevel(model, geminiLoad.cappedThinking(generationConfig.thinkingConfig.thinkingLevel))
+      thinkingLevel: normalizeThinkingLevel(model, level)
     }
   }
+  const fastOnCongestion = contents.congestionFastReply !== false
   const wireContents = compactContentsForWire(contents)
   const callOptions = deep
-    ? { purpose: 'mention-deep', timeoutMs: DEEP_TIMEOUT_MS, flex: process.env.GEMINI_DEEP_FLEX !== 'false', stream: true, strictSafety }
-    : { purpose: 'mention', timeoutMs: replyTimeoutMs(), flex: contents.tier === 'flex', stream: true, strictSafety }
+    ? { purpose: 'mention-deep', timeoutMs: DEEP_TIMEOUT_MS, flex: !contents.fastReply && process.env.GEMINI_DEEP_FLEX !== 'false', standard: !!contents.fastReply, stream: true, strictSafety, fastOnCongestion, onFastFallback: () => { contents.fastReply = true } }
+    : { purpose: 'mention', timeoutMs: replyTimeoutMs(), flex: !contents.fastReply && contents.tier === 'flex', standard: !!contents.fastReply, stream: true, strictSafety, fastOnCongestion, onFastFallback: () => { contents.fastReply = true } }
   // The last step, limited to submitting (allowed), has its own toolConfig: sent in full, since a
   // request that uses a cache cannot set one.
   callOptions.transcript = { system: prefix.systemInstruction.parts[0].text, tools: prefix.tools }
@@ -2517,14 +2603,21 @@ async function runAgent (contents, tools, submits = SUBMIT_DECLARATIONS) {
         // The stronger model refused (its safety filters or policy), or had no Flex capacity: the
         // usual model answers instead, from the request again, and the line under the reply says so.
         const fallback = replyModel(contents)
+        const fastDrop = unavailable && contents.congestionFastReply !== false
         const why = e.blocked ? `refused (${e.blocked})` : `Flex unavailable (HTTP ${e.status})`
-        global.logger?.info(`[GEMINI]: ${deepModel()} ${why}; ${fallback} answers instead`)
-        addFallback(`${deepModel()} ${why} → ${fallback}`)
+        global.logger?.info(`[GEMINI]: ${deepModel()} ${why}; ${fallback} answers instead${fastDrop ? ' (standard/fast)' : ''}`)
+        addFallback(`${deepModel()} ${why} → ${fallback}${fastDrop ? ' (standard/fast)' : ''}`)
         contents.splice(start)
         for (let i = 0; i < contents.length; i++) contents[i] = stripModelTurnThoughts(contents[i])
         if (e.blocked) stripMature()
         contents.deep = false
         contents.deepRefused = true
+        if (fastDrop) {
+          contents.fastReply = true
+          const usage = currentUsage()
+          if (usage?.onFastFallback) await Promise.resolve(usage.onFastFallback()).catch(() => {})
+          else await tools.progress?.('AI が混み合っているため、低速モード（Flex）・深い思考をやめてすぐ返答します…')
+        }
         offered.length = 0
         step = -1
         continue
@@ -2688,7 +2781,7 @@ const eventTools = () => require('./eventTools')
 
 // model, thinking, tier: the server's own model, thinking level and tier (%replymodel); null for the default.
 
-async function draft ({ request, referenced, recent = [], channelName, channelID, server, forum = null, images = [], pictures = [], edit = null, replyLength = null, streamerPersona = true, safetyFilter = false, uncensoredR18 = true, model = null, thinking = null, tier = null, decision, guild, member, tools, now = new Date() }) {
+async function draft ({ request, referenced, recent = [], channelName, channelID, server, forum = null, images = [], pictures = [], edit = null, replyLength = null, streamerPersona = true, safetyFilter = false, uncensoredR18 = true, congestionFastReply, model = null, thinking = null, tier = null, decision, guild, member, tools, now = new Date() }) {
   const parsed = parseModelDirective(request)
   const attachedPics = pictures.filter(p => p.attachment)
   if (parsed.directive) {
@@ -2744,6 +2837,9 @@ async function draft ({ request, referenced, recent = [], channelName, channelID
   conversation.contents.streamerPersona = streamerPersona !== false
   conversation.contents.replyLength = replyLength
   conversation.contents.uncensoredR18 = uncensoredR18 !== false && !safetyFilter
+  conversation.contents.congestionFastReply = typeof congestionFastReply === 'boolean'
+    ? congestionFastReply
+    : process.env.GEMINI_CONGESTION_FAST_REPLY !== 'false'
   conversation.contents.onProgress = tools?.progress || null
   conversation.contents.requestText = request
   conversation.contents.isEdit = !!edit
@@ -2764,11 +2860,15 @@ async function draft ({ request, referenced, recent = [], channelName, channelID
       : null
   }
   if (decision) conversation.contents.sokudanDecision = decision
-  const threadDirective = !parsed.directive ? resolveReferencedDirective(request, rawReferenced, decision) : null
+  const allowDirectiveOverride = canOverrideModelDirective(member, guild)
+  const threadDirective = (!parsed.directive && allowDirectiveOverride) ? resolveReferencedDirective(request, rawReferenced, decision) : null
   const r18 = r18Route({ request, referenced, decision })
   conversation.contents.r18Maybe = minorTerm ? false : r18.maybe
   conversation.contents.disallowUncensoredHandover = !!(minorTerm || r18.disallowHandover)
-  if (parsed.directive && applyModelDirective(conversation.contents, parsed.directive)) {
+  if (parsed.directive && !allowDirectiveOverride) {
+    global.logger?.info(`[GEMINI]: Ignored model directive "${parsed.directive}" from unprivileged user ${member?.id || 'unknown'}`)
+  }
+  if (parsed.directive && allowDirectiveOverride && applyModelDirective(conversation.contents, parsed.directive)) {
     const chosen = conversation.contents.uncensored
       ? uncensoredModel(conversation.contents)
       : (conversation.contents.deep ? deepModel() : replyModel(conversation.contents))
@@ -2826,7 +2926,8 @@ async function revise (conversation, correction) {
     }))
   })
   const allowUncensored = conversation.contents.uncensoredR18 !== false && !conversation.contents.safetyFilter
-  if (parsed.directive && applyModelDirective(conversation.contents, parsed.directive)) {
+  const allowDirectiveOverride = canOverrideModelDirective(conversation.member, conversation.guild)
+  if (parsed.directive && allowDirectiveOverride && applyModelDirective(conversation.contents, parsed.directive)) {
     const chosen = conversation.contents.uncensored
       ? uncensoredModel(conversation.contents)
       : (conversation.contents.deep ? deepModel() : replyModel(conversation.contents))
@@ -2857,4 +2958,4 @@ async function revise (conversation, correction) {
   return check(conversation, await runAgent(conversation.contents, conversation.tools, conversation.submits))
 }
 
-module.exports = { THINKING_LEVELS, SERVICE_TIERS, defaultTaskConfig, resolveTaskConfig, replyTimeoutMs, flexUsable, SAFETY_SETTINGS, STRICT_SAFETY_SETTINGS, withSafetySettings, THINK_DEEPER_DECLARATION, HAND_OVER_R18_DECLARATION, isR18Text, isExplicitR18Text, r18Route, isRefusalReply, isRefusalReplyAsync, refusalKind, STORY_REQUEST_PATTERN, adaptiveThinkingLevel, supportsMinimalThinking, normalizeThinkingLevel, minimalUnsupportedModels, compactContentsForWire, deepModel, DEFAULT_UNCENSORED_MODEL, normalizeLocalModelId, uncensoredModel, uncensoredR18Model, parseModelDirective, resolveReferencedDirective, rememberThreadModel, isUncensoredDirective, applyModelDirective, isLocalUncensoredUrl, uncensoredEndpoint, isUncensoredConfigured, isUncensoredUsable, checkUncensoredConnection, startUncensoredCheck, uncensoredState, ensureUncensoredModelLoaded, cleanUncensoredContent, compactUncensoredText, extractUncensoredAnswer, UNCENSORED_SAMPLING_PARAMS, readUncensoredResponse, callUncensored, REPLY_LENGTHS, DEFAULT_REPLY_LENGTH, PERSONAS, thinkingConfig, cachedPrefix, flushCachePurge, caches, purgedFor, promptVersion, lightModel, extractModel, DEFAULT_EXTRACT_MODEL, draft, revise, MAX_STEPS, isConfigured, toScheduledEvent, callGemini, geminiRequest, geminiSend, geminiStream, retryTimer, DEFAULT_GEMINI_MODEL, ENTITY_TYPES, GeminiError }
+module.exports = { THINKING_LEVELS, SERVICE_TIERS, defaultTaskConfig, resolveTaskConfig, replyTimeoutMs, flexUsable, SAFETY_SETTINGS, STRICT_SAFETY_SETTINGS, withSafetySettings, THINK_DEEPER_DECLARATION, HAND_OVER_R18_DECLARATION, isR18Text, isExplicitR18Text, r18Route, isRefusalReply, isRefusalReplyAsync, refusalKind, STORY_REQUEST_PATTERN, adaptiveThinkingLevel, supportsMinimalThinking, normalizeThinkingLevel, minimalUnsupportedModels, compactContentsForWire, deepModel, DEFAULT_UNCENSORED_MODEL, normalizeLocalModelId, uncensoredModel, uncensoredR18Model, canOverrideModelDirective, isLoadableUncensoredModel, parseModelDirective, resolveReferencedDirective, rememberThreadModel, isUncensoredDirective, applyModelDirective, isLocalUncensoredUrl, uncensoredEndpoint, isUncensoredConfigured, isUncensoredUsable, checkUncensoredConnection, startUncensoredCheck, uncensoredState, ensureUncensoredModelLoaded, cleanUncensoredContent, compactUncensoredText, extractUncensoredAnswer, UNCENSORED_SAMPLING_PARAMS, readUncensoredResponse, callUncensored, REPLY_LENGTHS, DEFAULT_REPLY_LENGTH, PERSONAS, thinkingConfig, cachedPrefix, flushCachePurge, caches, purgedFor, promptVersion, lightModel, extractModel, DEFAULT_EXTRACT_MODEL, draft, revise, MAX_STEPS, isConfigured, toScheduledEvent, callGemini, geminiRequest, geminiSend, geminiStream, retryTimer, DEFAULT_GEMINI_MODEL, ENTITY_TYPES, GeminiError }

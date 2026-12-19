@@ -14,9 +14,10 @@ function request (method, path, { body = '', headers = {} } = {}) {
   return req
 }
 function response () {
-  const res = { status: null, body: null, headersSent: false }
-  res.writeHead = status => {
+  const res = { status: null, body: null, headers: {}, headersSent: false }
+  res.writeHead = (status, headers) => {
     res.status = status
+    res.headers = headers || {}
     res.headersSent = true
     return res
   }
@@ -41,19 +42,36 @@ describe('websub', () => {
     delete process.env.YOUTUBE_WEBSUB_URL
   })
 
-  test('confirms a subscription for a channel it follows, and records when it runs out', async () => {
-    const res = response()
+  test('confirms a subscription for a channel it follows with valid vt, and rejects unverified or malformed challenges', async () => {
     const topic = encodeURIComponent(websub.topicOf(UC))
-    await websub.handle(request('GET', `/youtube/websub?hub.mode=subscribe&hub.topic=${topic}&hub.challenge=abc&hub.lease_seconds=3600`), res, { store })
+    const vt = websub.verifyTokenOf(UC, SECRET)
+
+    // Spoofed GET without verify token must not poison websub_expires_at
+    const spoofed = response()
+    await websub.handle(request('GET', `/youtube/websub?hub.mode=subscribe&hub.topic=${topic}&hub.challenge=abc&hub.lease_seconds=864000`), spoofed, { store })
+    assert.equal(spoofed.status, 404)
+    assert.equal(saved.length, 0)
+
+    // HTML challenge reflection attempt must be rejected with 400 + nosniff
+    const badChallenge = response()
+    await websub.handle(request('GET', `/youtube/websub?hub.mode=subscribe&hub.topic=${topic}&hub.challenge=%3Cscript%3E&vt=${vt}`), badChallenge, { store })
+    assert.equal(badChallenge.status, 400)
+    assert.equal(badChallenge.headers['X-Content-Type-Options'], 'nosniff')
+
+    const res = response()
+    await websub.handle(request('GET', `/youtube/websub?hub.mode=subscribe&hub.topic=${topic}&hub.challenge=abc&hub.lease_seconds=3600&vt=${vt}`), res, { store })
     assert.deepEqual([res.status, res.body], [200, 'abc'])
+    assert.equal(res.headers['X-Content-Type-Options'], 'nosniff')
     assert.equal(saved[0][0], UC)
     assert.ok(Math.abs(saved[0][1] - Date.now() - 3600 * 1000) < 5000)
   })
 
   test('refuses to confirm a channel it does not follow', async () => {
+    const unknown = 'UC' + 'x'.repeat(22)
     const res = response()
-    const topic = encodeURIComponent(websub.topicOf('UC' + 'x'.repeat(22)))
-    await websub.handle(request('GET', `/youtube/websub?hub.mode=subscribe&hub.topic=${topic}&hub.challenge=abc`), res, { store })
+    const topic = encodeURIComponent(websub.topicOf(unknown))
+    const vt = websub.verifyTokenOf(unknown, SECRET)
+    await websub.handle(request('GET', `/youtube/websub?hub.mode=subscribe&hub.topic=${topic}&hub.challenge=abc&vt=${vt}`), res, { store })
     assert.equal(res.status, 404)
   })
 
@@ -75,7 +93,7 @@ describe('websub', () => {
     assert.equal(res.status, 404)
   })
 
-  test('subscribes channels that have no subscription or one running out, with the secret', async () => {
+  test('subscribes channels that have no subscription or one running out, with the secret and vt', async () => {
     const posts = []
     const fetchImpl = async (url, init) => {
       posts.push({ url, params: Object.fromEntries(new URLSearchParams(init.body)) })
@@ -84,7 +102,7 @@ describe('websub', () => {
     await websub.renew({ websubDue: async () => [UC] }, fetchImpl)
     assert.equal(posts[0].url, 'https://pubsubhubbub.appspot.com/subscribe')
     assert.deepEqual(posts[0].params, {
-      'hub.callback': 'https://robo.up.railway.app/youtube/websub',
+      'hub.callback': `https://robo.up.railway.app/youtube/websub?vt=${websub.verifyTokenOf(UC, SECRET)}`,
       'hub.topic': websub.topicOf(UC),
       'hub.verify': 'async',
       'hub.mode': 'subscribe',

@@ -45,6 +45,9 @@ test('%replymodel shows, sets and resets the server\'s model, thinking level and
     assert.match(await run('tier batch'), /`standard`・`flex` か `default`/)
     assert.match(await run('model default'), /- モデル: gemini-3\.8-flash（既定）/)
     assert.equal(models.g1.model, null)
+    assert.match(await run('fast off'), /- 混雑時の即答切替（Flex・深い思考解除）: オフ/)
+    assert.match(await run('fast on'), /- 混雑時の即答切替（Flex・深い思考解除）: オン/)
+    assert.match(await run('fast maybe'), /`on`・`off` か `default` を指定してください/)
     assert.match(await run('speed fast'), /`model` か `thinking` を指定してください/)
   } finally {
     installReplyLengthStore()
