@@ -28,14 +28,88 @@ async function apply (client, migration) {
 
 const TRANSIENT_MIGRATE_ERROR = /Connection terminated|ETIMEDOUT|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|timeout exceeded|starting up|recovery mode|57P03/i
 const MAX_MIGRATE_ATTEMPTS = 6
+const STALE_LOCK_AGE_SEC = 600
+const IDLE_IN_TX_LOCK_AGE_SEC = 60
+const LOCK_RETRY_WAIT_MS = 2000
+
+async function acquireMigrationLock (client, {
+  log = () => {},
+  staleLockAgeSec = STALE_LOCK_AGE_SEC,
+  idleInTxLockAgeSec = IDLE_IN_TX_LOCK_AGE_SEC,
+  lockRetryWaitMs = LOCK_RETRY_WAIT_MS
+} = {}) {
+  const tryLock = async () => {
+    const res = await client.query('SELECT pg_try_advisory_lock($1) AS acquired', [LOCK_ID])
+    return Boolean(res.rows[0]?.acquired)
+  }
+
+  if (await tryLock()) return
+
+  log(`Migration lock (${LOCK_ID}) is held; waiting ${lockRetryWaitMs}ms before inspecting lock holder...`)
+  await new Promise(resolve => setTimeout(resolve, lockRetryWaitMs))
+  if (await tryLock()) return
+
+  // If a previous pod was terminated mid-migration (e.g. an orphaned idle-in-transaction session),
+  // its orphaned PostgreSQL backend can stay alive holding LOCK_ID and block every new pod
+  // before the HTTP server starts. Only terminate active queries after 600s (or idle-in-transaction
+  // after 60s) so legitimate running index migrations are never killed mid-flight.
+  try {
+    const { rows } = await client.query(
+      `SELECT a.pid, a.usename, current_user AS me, a.state,
+              EXTRACT(EPOCH FROM (now() - COALESCE(a.xact_start, a.query_start, a.backend_start)))::int AS age_sec,
+              left(COALESCE(a.query, ''), 200) AS query
+       FROM pg_locks l
+       JOIN pg_stat_activity a ON a.pid = l.pid
+       WHERE l.locktype = 'advisory'
+         AND l.objsubid = 1
+         AND l.classid = (($1::bigint >> 32) & 4294967295)::oid
+         AND l.objid = ($1::bigint & 4294967295)::oid
+         AND l.granted = true
+         AND a.pid <> pg_backend_pid()`,
+      [LOCK_ID]
+    )
+    for (const h of rows) {
+      log(`Migration lock holder: pid=${h.pid} user=${h.usename} state=${h.state} age=${h.age_sec}s query=${JSON.stringify(h.query)}`)
+      const sameUser = h.usename === h.me
+      const ageSec = Number(h.age_sec) || 0
+      const isStale = ageSec >= staleLockAgeSec ||
+        (h.state === 'idle in transaction' && ageSec >= idleInTxLockAgeSec)
+      if (sameUser && isStale) {
+        log(`Terminating stale migration lock holder pid=${h.pid}...`)
+        await client.query('SELECT pg_terminate_backend($1)', [h.pid])
+      }
+    }
+  } catch (err) {
+    log(`Could not inspect/terminate migration lock holder: ${err.message}`)
+  }
+
+  for (let i = 0; i < 20; i++) {
+    await new Promise(resolve => setTimeout(resolve, 500))
+    if (await tryLock()) {
+      log('Acquired migration lock after clearing stale session')
+      return
+    }
+  }
+
+  log('Still waiting for migration lock...')
+  await client.query('SELECT pg_advisory_lock($1)', [LOCK_ID])
+}
 
 // Applies what has not been applied yet. Resolves to the migrations applied.
-async function migrate ({ pool = require('./clients/postgres'), dir = DIR, log = () => {}, retryDelayMs = 3000 } = {}) {
+async function migrate ({
+  pool = require('./clients/postgres'),
+  dir = DIR,
+  log = () => {},
+  retryDelayMs = 3000,
+  staleLockAgeSec = STALE_LOCK_AGE_SEC,
+  lockRetryWaitMs = LOCK_RETRY_WAIT_MS
+} = {}) {
   const allApplied = []
   for (let attempt = 1; attempt <= MAX_MIGRATE_ATTEMPTS; attempt++) {
     let client
     let clientBroken = false
     let prevQueryTimeout
+    let lockHeld = false
     try {
       client = await pool.getPostgresClient()
       if (client.connectionParameters && 'query_timeout' in client.connectionParameters) {
@@ -47,7 +121,8 @@ async function migrate ({ pool = require('./clients/postgres'), dir = DIR, log =
         client.on('error', () => { clientBroken = true })
       }
       await client.query('SET statement_timeout = 0')
-      await client.query('SELECT pg_advisory_lock($1)', [LOCK_ID])
+      await acquireMigrationLock(client, { log, staleLockAgeSec, lockRetryWaitMs })
+      lockHeld = true
       // Index builds one process at a time and within 32 MB of maintenance memory: a parallel build
       // shares its memory through /dev/shm (64 MB on Railway), and an unbounded HNSW build can
       // exceed the Postgres container's RAM and trigger the OOM killer.
@@ -59,7 +134,8 @@ async function migrate ({ pool = require('./clients/postgres'), dir = DIR, log =
         applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
       )`)
       const applied = new Set((await client.query('SELECT version FROM schema_migrations')).rows.map(r => r.version))
-      for (const migration of migrationFiles(dir).filter(m => !applied.has(m.version))) {
+      const pending = migrationFiles(dir).filter(m => !applied.has(m.version))
+      for (const migration of pending) {
         log(`Applying migration ${migration.version} ${migration.name}`)
         try {
           await client.query('BEGIN')
@@ -72,6 +148,7 @@ async function migrate ({ pool = require('./clients/postgres'), dir = DIR, log =
         }
         allApplied.push(migration)
       }
+      if (pending.length === 0) log(`Schema up to date (${applied.size} migrations)`)
       return allApplied
     } catch (e) {
       clientBroken = true
@@ -90,7 +167,9 @@ async function migrate ({ pool = require('./clients/postgres'), dir = DIR, log =
         if (!clientBroken) {
           await client.query('RESET maintenance_work_mem').catch(() => { clientBroken = true })
           await client.query('RESET max_parallel_maintenance_workers').catch(() => { clientBroken = true })
-          await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]).catch(() => { clientBroken = true })
+          if (lockHeld) {
+            await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]).catch(() => { clientBroken = true })
+          }
           await client.query('RESET statement_timeout').catch(() => { clientBroken = true })
         }
         client.release(clientBroken ? new Error('Migration client closed after error') : undefined)
@@ -100,7 +179,7 @@ async function migrate ({ pool = require('./clients/postgres'), dir = DIR, log =
   return allApplied
 }
 
-module.exports = { migrate, migrationFiles }
+module.exports = { migrate, migrationFiles, LOCK_ID, acquireMigrationLock, STALE_LOCK_AGE_SEC, IDLE_IN_TX_LOCK_AGE_SEC }
 
 if (require.main === module) {
   require('dotenv').config()

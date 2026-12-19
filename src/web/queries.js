@@ -1,6 +1,7 @@
 // PostgreSQL queries and mutations backing the RoboPolice Web console.
 // Every query uses bound parameters ($1, $2, ...) and human-readable views / tables.
 const pool = require('../db/clients/postgres')
+const searchIndexes = require('../db/searchIndexes')
 const replySettings = require('../db/interfaces/postgres/replySettings')
 const altDB = require('../db/interfaces/postgres/altDetection')
 const serverTagRules = require('../db/interfaces/postgres/serverTagRules')
@@ -9,6 +10,8 @@ const securityShieldSettings = require('../db/interfaces/postgres/securityShield
 const dbUpdate = require('../db/interfaces/postgres/update')
 const youtubeDB = require('../db/interfaces/postgres/youtube')
 const mentionLogsDB = require('../db/interfaces/postgres/mentionLogs')
+const wordPurge = require('../bot/modules/wordPurge')
+const { hasDangerousRolePermissions } = require('../bot/utils/moderationActions')
 const { defaultTaskConfig, supportsMinimalThinking } = require('../bot/modules/eventDrafter')
 const { formatWickSlashCommand } = require('../bot/modules/wickModeration')
 const { usdOf } = require('../bot/utils/geminiPrices')
@@ -26,7 +29,27 @@ const REVIEW_STATUSES = Object.freeze(['open', 'confirmed', 'false_positive', 'r
 const PROFILE_STATUSES = Object.freeze(['active', 'restricted', 'left', 'kicked', 'banned'])
 const ALERT_VERDICTS = Object.freeze(['likely_alt', 'possible_alt', 'unlikely', 'insufficient'])
 const ALERT_TRIGGERS = Object.freeze(['join', 'messages', 'manual'])
-const DISCORD_ID_RE = /^\d{15,22}$/
+const DISCORD_ID_RE = /^\d{15,25}$/
+const MAX_OFFSET = 10000
+const MAX_MENTION_STATS_ROWS = 20000
+const MAX_CONCURRENT_LIVE_OPS = 2
+
+let activeLiveOps = 0
+const liveOpWaiters = []
+
+async function withLiveOpLimit (fn) {
+  if (activeLiveOps >= MAX_CONCURRENT_LIVE_OPS) {
+    await new Promise(resolve => liveOpWaiters.push(resolve))
+  }
+  activeLiveOps++
+  try {
+    return await fn()
+  } finally {
+    activeLiveOps--
+    const next = liveOpWaiters.shift()
+    if (next) next()
+  }
+}
 
 function clampLimit (raw, fallback = 50, max = 200) {
   const n = Number(raw)
@@ -37,7 +60,7 @@ function clampLimit (raw, fallback = 50, max = 200) {
 function clampOffset (raw) {
   const n = Number(raw)
   if (!Number.isFinite(n) || n < 0) return 0
-  return Math.floor(n)
+  return Math.min(Math.floor(n), MAX_OFFSET)
 }
 
 function cleanQueryText (raw, maxLen = 120) {
@@ -184,7 +207,9 @@ async function getOverview ({ guildID = null } = {}) {
          output_tokens,
          thinking_tokens
        FROM v_mention_logs
-       WHERE created_at >= now() - INTERVAL '14 days' ${guildAnd}`,
+       WHERE created_at >= now() - INTERVAL '14 days' ${guildAnd}
+       ORDER BY created_at DESC
+       LIMIT ${MAX_MENTION_STATS_ROWS}`,
       params
     ),
     pool.query(
@@ -461,21 +486,23 @@ async function getAlertDetail (id) {
   const candName = candidateProfile.rows[0]?.username || alert.candidate_user_id
   const reason = `別垢/BAN回避の疑い (候補: ${candName} / Alert #${alert.id})`
 
+  const decodeList = rows => rows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
+
   return {
     alert,
     suspect: {
       userId: alert.suspect_user_id,
       profile: suspectProfile.rows[0] || null,
       moderationHistory: suspectCrossBans.rows,
-      messages: suspectMessages.rows,
-      snapshots: suspectSnapshots.rows
+      messages: decodeList(suspectMessages.rows),
+      snapshots: decodeList(suspectSnapshots.rows)
     },
     candidate: {
       userId: alert.candidate_user_id,
       profile: candidateProfile.rows[0] || null,
       moderationHistory: candidateCrossBans.rows,
-      messages: candidateMessages.rows,
-      snapshots: candidateSnapshots.rows
+      messages: decodeList(candidateMessages.rows),
+      snapshots: decodeList(candidateSnapshots.rows)
     },
     relatedAlerts: relatedAlerts.rows,
     wickCommands: buildWickCommands(alert.suspect_user_id, { reason })
@@ -621,23 +648,41 @@ async function getProfileDetail (guildID, userID) {
     ? `他サーバー(${otherBans[0].guild_name || otherBans[0].guild_id})でBAN履歴あり`
     : (profile?.moderation_reason || 'ルール違反・要注意対応')
 
+  const decodeList = rows => rows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
+
   return {
     guildId: guildID,
     userId: userID,
     profile: currentRes.rows[0] || null,
     guildMemberships: allGuildsRes.rows,
-    messages: messagesRes.rows,
-    snapshots: snapshotsRes.rows,
+    messages: decodeList(messagesRes.rows),
+    snapshots: decodeList(snapshotsRes.rows),
     alerts: alertsRes.rows,
     wickCommands: buildWickCommands(userID, { reason })
   }
 }
 
-async function searchMessages ({ guildID = null, authorID = null, channelID = null, q = '', source = 'messages', limit = 50, offset = 0 } = {}) {
+async function listChannels ({ guildID = null } = {}) {
+  if (!guildID) return []
+  const { rows } = await pool.query(
+    `SELECT id, guild_id, name, ignored
+     FROM discord_channels
+     WHERE guild_id = $1
+     ORDER BY ignored ASC, name ASC NULLS LAST, id ASC`,
+    [String(guildID)]
+  )
+  return rows
+}
+
+async function searchMessages ({ guildID = null, authorID = null, channelID = null, q = '', days = null, matchMode = 'contains', source = 'messages', includeLive = false, limit = 50, offset = 0, fetchImpl = global.fetch, token = process.env.BOT_TOKEN } = {}) {
   const lim = clampLimit(limit, 50, 200)
   const off = clampOffset(offset)
-  const search = cleanQueryText(q)
-  const likeParam = search ? `%${escapeLike(search)}%` : null
+  const search = cleanQueryText(q, wordPurge.MAX_WORD_LEN)
+  const mode = wordPurge.normalizeMatchMode(matchMode)
+  let safeDays = wordPurge.parseDays(days)
+  if (search && mode === 'contains' && [...search].length === 1 && !authorID && !channelID && (!safeDays || safeDays > 7)) {
+    safeDays = 7
+  }
 
   if (source === 'snapshots') {
     const conds = []
@@ -645,54 +690,411 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
     if (guildID) { params.push(guildID); conds.push(`s.guild_id = $${params.length}`) }
     if (authorID) { params.push(authorID); conds.push(`s.author_id = $${params.length}`) }
     if (channelID) { params.push(channelID); conds.push(`s.channel_id = $${params.length}`) }
-    if (likeParam) { params.push(likeParam); conds.push(`s.content ILIKE $${params.length} ESCAPE '\\'`) }
+    if (safeDays) { params.push(safeDays); conds.push(`s.event_ts >= now() - ($${params.length}::int * INTERVAL '1 day')`) }
+    if (search) {
+      const indexMode = await searchIndexes.getTextIndexMode('alt_message_snapshots')
+      conds.push(wordPurge.buildStoredContentPredicate('s.content', search, mode, params, { indexMode }))
+    }
     const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
-    const [countRes, rowsRes] = await Promise.all([
-      pool.query(`SELECT count(*)::int AS total FROM alt_message_snapshots s ${where}`, params),
-      pool.query(
-        `SELECT s.id, s.guild_id, g.name AS guild_name, s.message_id, s.author_id,
-                p.username AS author_username, p.global_name AS author_global_name,
-                s.channel_id, c.name AS channel_name, s.event_type, s.deleted_by, s.moderator_id,
-                s.content, s.original_ts, s.event_ts
-         FROM alt_message_snapshots s
-         LEFT JOIN guilds g ON g.id = s.guild_id
-         LEFT JOIN discord_channels c ON c.id = s.channel_id
-         LEFT JOIN member_activity_profiles p ON p.guild_id = s.guild_id AND p.user_id = s.author_id
-         ${where}
-         ORDER BY s.event_ts DESC, s.id DESC
-         LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
-        [...params, lim, off]
+    const buildSnapQuery = limitOffsetClause => `
+      WITH matched AS (
+        SELECT s.id, s.guild_id, s.message_id, s.author_id, s.channel_id,
+               s.event_type, s.deleted_by, s.moderator_id, s.content, s.original_ts, s.event_ts
+        FROM alt_message_snapshots s
+        ${where}
+        ORDER BY s.event_ts DESC, s.id DESC
+        ${limitOffsetClause}
       )
-    ])
-    return { total: countRes.rows[0]?.total || 0, limit: lim, offset: off, source: 'snapshots', items: rowsRes.rows }
+      SELECT s.id, s.guild_id, g.name AS guild_name, s.message_id, s.author_id,
+             p.username AS author_username, p.global_name AS author_global_name,
+             s.channel_id, c.name AS channel_name, s.event_type, s.deleted_by, s.moderator_id,
+             s.content, s.original_ts, s.event_ts
+      FROM matched s
+      LEFT JOIN guilds g ON g.id = s.guild_id
+      LEFT JOIN discord_channels c ON c.id = s.channel_id
+      LEFT JOIN member_activity_profiles p ON p.guild_id = s.guild_id AND p.user_id = s.author_id
+      ORDER BY s.event_ts DESC, s.id DESC`
+    if (search && mode === 'word') {
+      const cap = Math.min(Math.max((off + lim) * 6, 300), 2000)
+      const { rows } = await pool.query(buildSnapQuery(`LIMIT $${params.length + 1}`), [...params, cap])
+      const decoded = rows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
+      const filtered = decoded.filter(r => wordPurge.matchesWord(r.content, search, 'word'))
+      const hasMore = filtered.length > off + lim || rows.length >= cap
+      return { total: filtered.length, hasMore, totalExact: rows.length < cap, limit: lim, offset: off, source: 'snapshots', matchMode: mode, items: filtered.slice(off, off + lim) }
+    }
+    const { rows } = await pool.query(
+      buildSnapQuery(`LIMIT $${params.length + 1} OFFSET $${params.length + 2}`),
+      [...params, lim + 1, off]
+    )
+    const hasMore = rows.length > lim
+    const pageRows = hasMore ? rows.slice(0, lim) : rows
+    const items = pageRows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
+    const totalExact = !hasMore && (items.length > 0 || off === 0)
+    return { total: off + items.length, hasMore, totalExact, limit: lim, offset: off, source: 'snapshots', matchMode: mode, items }
   }
 
-  const conds = []
-  const params = []
-  if (guildID) { params.push(guildID); conds.push(`m.guild_id = $${params.length}`) }
-  if (authorID) { params.push(authorID); conds.push(`m.author_id = $${params.length}`) }
-  if (channelID) { params.push(channelID); conds.push(`m.channel_id = $${params.length}`) }
-  if (likeParam) { params.push(likeParam); conds.push(`m.content ILIKE $${params.length} ESCAPE '\\'`) }
-  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+  const indexMode = search ? await searchIndexes.getTextIndexMode('messages') : 'none'
+  const hasFastIndex = searchIndexes.hasFastTextIndexForTerm(indexMode, search)
 
-  const [countRes, rowsRes] = await Promise.all([
-    pool.query(`SELECT count(*)::int AS total FROM messages m ${where}`, params),
-    pool.query(
-      `SELECT m.id, m.guild_id, g.name AS guild_name, m.channel_id, c.name AS channel_name,
-              m.author_id, p.username AS author_username, p.global_name AS author_global_name,
-              m.content, m.ts,
-              COALESCE(m.attachment_urls, '{}') AS attachment_urls
-       FROM messages m
-       LEFT JOIN guilds g ON g.id = m.guild_id
-       LEFT JOIN discord_channels c ON c.id = m.channel_id
-       LEFT JOIN member_activity_profiles p ON p.guild_id = m.guild_id AND p.user_id = m.author_id
-       ${where}
-       ORDER BY m.ts DESC
-       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
-      [...params, lim, off]
+  const executeMsgSearch = async (daysFilter, timeoutMs = null) => {
+    const conds = []
+    const params = []
+    if (guildID) { params.push(guildID); conds.push(`m.guild_id = $${params.length}`) }
+    if (authorID) { params.push(authorID); conds.push(`m.author_id = $${params.length}`) }
+    if (channelID) { params.push(channelID); conds.push(`m.channel_id = $${params.length}`) }
+    if (daysFilter) { params.push(daysFilter); conds.push(`m.ts >= now() - ($${params.length}::int * INTERVAL '1 day')`) }
+    if (search) conds.push(wordPurge.buildStoredContentPredicate('m.content', search, mode, params, { indexMode }))
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+    const buildMsgQuery = limitOffsetClause => `
+      WITH matched AS (
+        SELECT m.id, m.guild_id, m.channel_id, m.author_id, m.content, m.ts,
+               COALESCE(m.attachment_urls, '{}') AS attachment_urls
+        FROM messages m
+        ${where}
+        ORDER BY m.ts DESC
+        ${limitOffsetClause}
+      )
+      SELECT m.id, m.guild_id, g.name AS guild_name, m.channel_id, c.name AS channel_name,
+             m.author_id, p.username AS author_username, p.global_name AS author_global_name,
+             m.content, m.ts, m.attachment_urls
+      FROM matched m
+      LEFT JOIN guilds g ON g.id = m.guild_id
+      LEFT JOIN discord_channels c ON c.id = m.channel_id
+      LEFT JOIN member_activity_profiles p ON p.guild_id = m.guild_id AND p.user_id = m.author_id
+      ORDER BY m.ts DESC`
+
+    const runQuery = (sql, queryParams) => {
+      if (timeoutMs && typeof pool.inTransaction === 'function') {
+        const safeTimeout = Math.max(1000, Math.floor(timeoutMs))
+        return pool.inTransaction(async client => {
+          await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`)
+          return client.query(sql, queryParams)
+        })
+      }
+      return pool.query(sql, queryParams)
+    }
+
+    if (search && mode === 'word') {
+      const cap = Math.min(Math.max((off + lim) * 6, 300), 2000)
+      const { rows } = await runQuery(buildMsgQuery(`LIMIT $${params.length + 1}`), [...params, cap])
+      const decoded = rows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
+      const filtered = decoded.filter(r => wordPurge.matchesWord(r.content, search, 'word'))
+      return {
+        hasMore: filtered.length > off + lim || rows.length >= cap,
+        totalExact: rows.length < cap,
+        total: filtered.length,
+        items: filtered.slice(off, off + lim)
+      }
+    }
+    const { rows } = await runQuery(
+      buildMsgQuery(`LIMIT $${params.length + 1} OFFSET $${params.length + 2}`),
+      [...params, lim + 1, off]
     )
-  ])
-  return { total: countRes.rows[0]?.total || 0, limit: lim, offset: off, source: 'messages', items: rowsRes.rows }
+    const hasMore = rows.length > lim
+    const pageRows = hasMore ? rows.slice(0, lim) : rows
+    const items = pageRows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
+    const totalExact = !hasMore && (items.length > 0 || off === 0)
+    return { total: off + items.length, hasMore, totalExact, items }
+  }
+
+  const isPgTimeout = err => err?.code === '57014' || /statement timeout|query read timeout/i.test(String(err?.message || ''))
+  let fallbackDays = null
+  let queryResult
+  // When no backing GIN index covers this query yet (e.g. still building in background or 1-char term)
+  // and the user searched all-time history, cap the full scan at 8s and automatically fall back to
+  // recent indexed time windows (90d -> 30d -> 7d) instead of failing with HTTP 504 after 30s.
+  if (search && !safeDays && !hasFastIndex && off === 0 && typeof pool.inTransaction === 'function') {
+    try {
+      queryResult = await executeMsgSearch(null, 8000)
+    } catch (err) {
+      if (!isPgTimeout(err)) throw err
+      let lastErr = err
+      for (const winDays of [90, 30, 7]) {
+        try {
+          queryResult = await executeMsgSearch(winDays, 8000)
+          fallbackDays = winDays
+          lastErr = null
+          break
+        } catch (winErr) {
+          if (!isPgTimeout(winErr)) throw winErr
+          lastErr = winErr
+        }
+      }
+      if (lastErr) throw lastErr
+    }
+  } else {
+    queryResult = await executeMsgSearch(safeDays)
+  }
+
+  let { total, hasMore, totalExact, items } = queryResult
+
+  let liveScanned = false
+  if (includeLive && channelID && DISCORD_ID_RE.test(String(channelID)) && off === 0) {
+    const chRes = await pool.query(
+      `SELECT c.id, c.guild_id, c.name, g.name AS guild_name
+       FROM discord_channels c
+       LEFT JOIN guilds g ON g.id = c.guild_id
+       WHERE c.id = $1`,
+      [String(channelID)]
+    )
+    const chInfo = chRes.rows[0] || null
+    const guildMatches = !guildID || !chInfo || chInfo.guild_id === String(guildID)
+    const liveGuildID = chInfo?.guild_id || guildID || null
+    if (guildMatches && (chInfo || (guildID && await ensureGuildExists(String(guildID))))) {
+      liveScanned = true
+      const liveMatches = await withLiveOpLimit(() => wordPurge.scanLiveChannelRest({
+        channelID: String(channelID),
+        guildID: liveGuildID,
+        guildName: chInfo?.guild_name || null,
+        channelName: chInfo?.name || null,
+        word: search,
+        authorID,
+        days: safeDays,
+        matchMode: mode,
+        fetchImpl,
+        token
+      }))
+      if (liveMatches.length > 0) {
+        const byId = new Map()
+        for (const r of items) byId.set(String(r.id), r)
+        let added = 0
+        for (const lm of liveMatches) {
+          if (!byId.has(lm.id)) {
+            byId.set(lm.id, lm)
+            added++
+          }
+        }
+        total = Math.max(total + added, byId.size)
+        if (byId.size > lim) hasMore = true
+        items = [...byId.values()]
+          .sort((a, b) => Date.parse(b.ts || 0) - Date.parse(a.ts || 0))
+          .slice(0, lim)
+      }
+    }
+  }
+
+  const searchIndex = await searchIndexes.getSearchIndexStatus().catch(() => null)
+  return {
+    total,
+    hasMore,
+    totalExact,
+    limit: lim,
+    offset: off,
+    source: 'messages',
+    matchMode: mode,
+    liveScanned,
+    fallbackDays,
+    searchIndex,
+    items
+  }
+}
+
+function formatWebActorLabel (operator) {
+  const op = String(operator || '').trim()
+  return op && op !== 'web-console' ? `Web Console (${op})` : 'Web Console'
+}
+
+async function deleteMessagesByIds ({ guildID = null, messageIds = [], targets = [], reason = '', operator = 'web-console', fetchImpl = global.fetch, token = process.env.BOT_TOKEN } = {}) {
+  if (!guildID || !DISCORD_ID_RE.test(String(guildID))) {
+    return { error: 'Valid guildId is required', status: 400 }
+  }
+  const cleanGuildID = String(guildID)
+  const rawIds = [
+    ...(Array.isArray(messageIds) ? messageIds : []),
+    ...(Array.isArray(targets) ? targets.map(t => t?.id) : [])
+  ]
+  const cleanIds = [...new Set(rawIds.map(id => String(id || '').trim()).filter(id => DISCORD_ID_RE.test(id)))]
+  if (cleanIds.length === 0) {
+    return { error: '削除対象の有効なメッセージIDを指定してください', status: 400 }
+  }
+  if (cleanIds.length > wordPurge.MAX_DELETE_PER_RUN) {
+    return { error: `1回の操作で削除できる上限は最大 ${wordPurge.MAX_DELETE_PER_RUN} 件です`, status: 400 }
+  }
+
+  const { rows } = await pool.query(
+    `SELECT m.id, m.guild_id, m.channel_id, c.name AS channel_name
+     FROM messages m
+     LEFT JOIN discord_channels c ON c.id = m.channel_id
+     WHERE m.id = ANY($1::text[]) AND m.channel_id IS NOT NULL AND m.guild_id = $2`,
+    [cleanIds, cleanGuildID]
+  )
+
+  const resolvedById = new Map()
+  for (const r of rows) resolvedById.set(String(r.id), r)
+
+  // Allow deleting live-scanned Discord messages not yet stored in `messages` only when their
+  // channel belongs to a known `discord_channels` row of the requested guildID.
+  const liveCandidates = (Array.isArray(targets) ? targets : [])
+    .filter(t => t && DISCORD_ID_RE.test(String(t.id || '')) && DISCORD_ID_RE.test(String(t.channelId || t.channel_id || '')))
+    .filter(t => !resolvedById.has(String(t.id)))
+
+  if (liveCandidates.length > 0) {
+    const chIds = [...new Set(liveCandidates.map(t => String(t.channelId || t.channel_id)))]
+    const chRes = await pool.query(
+      'SELECT id, guild_id, name FROM discord_channels WHERE id = ANY($1::text[]) AND guild_id = $2',
+      [chIds, cleanGuildID]
+    )
+    const knownChannels = new Map(chRes.rows.map(c => [String(c.id), c]))
+    for (const t of liveCandidates) {
+      const chID = String(t.channelId || t.channel_id)
+      const known = knownChannels.get(chID)
+      if (!known) continue
+      resolvedById.set(String(t.id), {
+        id: String(t.id),
+        guild_id: known.guild_id,
+        channel_id: chID,
+        channel_name: known.name || null
+      })
+    }
+  }
+
+  const finalTargets = [...resolvedById.values()]
+  if (finalTargets.length === 0) {
+    return { error: '削除可能な対象メッセージが見つかりませんでした（既に削除済みかチャンネルID不明です）', status: 404 }
+  }
+
+  const safeReason = String(reason || '').trim().slice(0, 300) || 'RoboPolice Web Console message delete'
+  try {
+    const result = await withLiveOpLimit(() => wordPurge.deleteMessagesFromDiscord({
+      guildID: cleanGuildID,
+      targets: finalTargets,
+      reason: safeReason,
+      actorLabel: formatWebActorLabel(operator),
+      fetchImpl,
+      token
+    }))
+    return { data: result }
+  } catch (err) {
+    return { error: err.message || 'Failed to delete messages', status: err.status || 500 }
+  }
+}
+
+async function purgeMessagesByWord ({
+  guildID = null,
+  word = '',
+  channelID = null,
+  authorID = null,
+  days = null,
+  matchMode = 'contains',
+  limit = 50,
+  includeLive = false,
+  dryRun = false,
+  reason = '',
+  operator = 'web-console',
+  fetchImpl = global.fetch,
+  token = process.env.BOT_TOKEN
+} = {}) {
+  if (!guildID || !DISCORD_ID_RE.test(String(guildID))) {
+    return { error: 'Valid guildId is required', status: 400 }
+  }
+  const cleanGuildID = String(guildID)
+  const clean = wordPurge.cleanWord(word)
+  if (!clean) {
+    return { error: '検索する単語（word）を指定してください', status: 400 }
+  }
+  if (channelID && !DISCORD_ID_RE.test(String(channelID))) {
+    return { error: 'channelId must be a valid Discord channel ID (15-22 digits)', status: 400 }
+  }
+  if (authorID && !DISCORD_ID_RE.test(String(authorID))) {
+    return { error: 'authorId must be a valid Discord user ID (15-22 digits)', status: 400 }
+  }
+  if (matchMode !== undefined && matchMode !== null && !wordPurge.MATCH_MODES.includes(String(matchMode))) {
+    return { error: `matchMode must be one of ${wordPurge.MATCH_MODES.join(', ')}`, status: 400 }
+  }
+  if (!(await ensureGuildExists(cleanGuildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+
+  const mode = wordPurge.normalizeMatchMode(matchMode)
+  const safeDays = wordPurge.parseDays(days)
+  const lim = wordPurge.clampLimit(limit, wordPurge.DEFAULT_LIMIT, wordPurge.MAX_DELETE_PER_RUN)
+
+  let allowLiveRest = false
+  if (includeLive && channelID) {
+    const chRes = await pool.query('SELECT id, guild_id FROM discord_channels WHERE id = $1 AND guild_id = $2', [String(channelID), cleanGuildID])
+    allowLiveRest = chRes.rows.length > 0
+  }
+
+  const runSearch = () => wordPurge.searchMatchingMessages({
+    guildID: cleanGuildID,
+    word: clean,
+    channelID: channelID ? String(channelID) : null,
+    authorID: authorID ? String(authorID) : null,
+    days: safeDays,
+    matchMode: mode,
+    limit: lim,
+    includeLiveRest: allowLiveRest,
+    fetchImpl,
+    token
+  })
+  const search = allowLiveRest ? await withLiveOpLimit(runSearch) : await runSearch()
+
+  if (dryRun) {
+    return {
+      data: {
+        dryRun: true,
+        guildId: cleanGuildID,
+        word: clean,
+        matchMode: mode,
+        total: search.total,
+        hasMore: Boolean(search.hasMore),
+        totalExact: search.totalExact !== false,
+        targetCount: search.items.length,
+        truncated: search.truncated,
+        liveScanned: search.liveScanned,
+        guildBreakdown: search.guildBreakdown,
+        channelBreakdown: search.channelBreakdown,
+        bulkEligibleCount: search.bulkEligibleCount,
+        oldMessageCount: search.oldMessageCount,
+        preview: search.items.slice(0, 10)
+      }
+    }
+  }
+
+  if (search.items.length === 0) {
+    return {
+      data: {
+        dryRun: false,
+        guildId: cleanGuildID,
+        word: clean,
+        matchMode: mode,
+        totalMatched: 0,
+        requested: 0,
+        deleted: 0,
+        alreadyDeleted: 0,
+        missingPermission: 0,
+        failed: 0,
+        deletedIds: [],
+        alreadyDeletedIds: [],
+        channels: []
+      }
+    }
+  }
+
+  const safeReason = String(reason || '').trim().slice(0, 300) || `RoboPolice Web Console word purge: "${clean}"`
+  try {
+    const result = await withLiveOpLimit(() => wordPurge.deleteMessagesFromDiscord({
+      guildID: cleanGuildID,
+      targets: search.items,
+      word: clean,
+      reason: safeReason,
+      actorLabel: formatWebActorLabel(operator),
+      fetchImpl,
+      token
+    }))
+    return {
+      data: {
+        dryRun: false,
+        guildId: cleanGuildID,
+        word: clean,
+        matchMode: mode,
+        totalMatched: search.total,
+        ...result
+      }
+    }
+  } catch (err) {
+    return { error: err.message || 'Failed to purge messages', status: err.status || 500 }
+  }
 }
 
 async function listMentions ({ guildID = null, status = null, kind = null, model = null, userID = null, q = '', limit = 50, offset = 0 } = {}) {
@@ -757,7 +1159,8 @@ async function getMentionStats ({ guildID = null, days = 14 } = {}) {
             gemini_calls, seconds, created_at
      FROM v_mention_logs
      WHERE created_at >= now() - ($1::int || ' days')::interval ${guildClause}
-     ORDER BY created_at ASC`,
+     ORDER BY created_at DESC
+     LIMIT ${MAX_MENTION_STATS_ROWS}`,
     params
   )
 
@@ -834,7 +1237,7 @@ async function getMentionStats ({ guildID = null, days = 14 } = {}) {
       cacheHitRate: promptTokens > 0 ? Math.round((cachedTokens / promptTokens) * 1000) / 10 : 0,
       usd: Number(totalUsd.toFixed(4))
     },
-    daily: [...byDay.values()].map(d => ({ ...d, usd: Number(d.usd.toFixed(4)) })),
+    daily: [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day)).map(d => ({ ...d, usd: Number(d.usd.toFixed(4)) })),
     models: [...byModel.values()].sort((a, b) => b.usd - a.usd).map(m => ({ ...m, usd: Number(m.usd.toFixed(4)) })),
     kinds: [...byKind.entries()].map(([kind, count]) => ({ kind, count })).sort((a, b) => b.count - a.count),
     topUsers: [...byUser.values()].sort((a, b) => b.tokens - a.tokens).slice(0, 10).map(u => ({ ...u, usd: Number(u.usd.toFixed(4)) }))
@@ -1050,6 +1453,7 @@ async function getGuildSettingsDetail (guildID) {
       replyLength: replyCfg.replyLength,
       streamerPersona: replyCfg.streamerPersona,
       debugFooter: replyCfg.debugFooter,
+      congestionFastReply: replyCfg.congestionFastReply !== false,
       safety: replyCfg.safety,
       safetyFilterEffective: replyCfg.safetyFilter,
       uncensoredR18Effective: replyCfg.uncensoredR18,
@@ -1096,6 +1500,10 @@ async function updateGuildSettings (guildID, patch = {}) {
   if ('debugFooter' in patch) {
     if (typeof patch.debugFooter !== 'boolean') return { error: 'debugFooter must be boolean', status: 400 }
     await replySettings.setDebugFooter(guildID, patch.debugFooter)
+  }
+  if ('congestionFastReply' in patch) {
+    if (typeof patch.congestionFastReply !== 'boolean') return { error: 'congestionFastReply must be boolean', status: 400 }
+    await replySettings.setCongestionFastReply(guildID, patch.congestionFastReply)
   }
   if ('safetyFilter' in patch) {
     if (patch.safetyFilter !== null && typeof patch.safetyFilter !== 'boolean') {
@@ -1252,16 +1660,46 @@ async function listGuildTagRules (guildID) {
   return { items }
 }
 
-async function createGuildTagRule (guildID, payload = {}) {
+function stripClientAuditFields (input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {}
+  const clean = { ...input }
+  delete clean.updatedBy
+  delete clean.updated_by
+  delete clean.automodRuleId
+  delete clean.automod_rule_id
+  delete clean.token_automod_rule_id
+  return clean
+}
+
+function validateWebPunishmentRole (guildID, roleID) {
+  if (!roleID) return null
+  const guild = global.bot?.guilds?.get?.(String(guildID))
+  const role = guild?.roles?.get?.(String(roleID))
+  if (!role) return null
+  if (role.managed) {
+    return '連携（Bot / インテグレーション管理）ロールは処罰ロールに設定できません'
+  }
+  if (hasDangerousRolePermissions(role)) {
+    return '管理系権限（管理者・サーバー管理・ロール管理・BAN 等）を持つロールは自動処罰ロールに設定できません'
+  }
+  return null
+}
+
+async function createGuildTagRule (guildID, payload = {}, { operator = 'web-console' } = {}) {
   if (!guildID || !(await ensureGuildExists(guildID))) {
     return { error: 'Guild not found', status: 404 }
   }
+  const cleanPayload = stripClientAuditFields(payload)
   const validated = serverTagRules.validateRuleInput({
-    ...payload,
-    updatedBy: payload?.updatedBy || 'web-console'
+    ...cleanPayload,
+    updatedBy: operator || 'web-console'
   })
   if (validated.error) {
     return { error: validated.error, status: 400 }
+  }
+  if (validated.value.action === 'role' && validated.value.roleId) {
+    const roleErr = validateWebPunishmentRole(guildID, validated.value.roleId)
+    if (roleErr) return { error: roleErr, status: 400 }
   }
   try {
     const rule = await serverTagRules.upsertRule(guildID, validated.value)
@@ -1271,7 +1709,7 @@ async function createGuildTagRule (guildID, payload = {}) {
   }
 }
 
-async function updateGuildTagRule (guildID, ruleId, patch = {}) {
+async function updateGuildTagRule (guildID, ruleId, patch = {}, { operator = 'web-console' } = {}) {
   if (!guildID || !(await ensureGuildExists(guildID))) {
     return { error: 'Guild not found', status: 404 }
   }
@@ -1279,8 +1717,18 @@ async function updateGuildTagRule (guildID, ruleId, patch = {}) {
   if (!Number.isInteger(id) || id <= 0) {
     return { error: 'Invalid rule ID', status: 400 }
   }
+  const cleanPatch = stripClientAuditFields(patch)
+  const rawRoleId = cleanPatch.roleId ?? cleanPatch.role_id
+  if (rawRoleId) {
+    const parsedRole = serverTagRules.parseRoleId(rawRoleId)
+    const roleErr = parsedRole ? validateWebPunishmentRole(guildID, parsedRole) : null
+    if (roleErr) return { error: roleErr, status: 400 }
+  }
   try {
-    const rule = await serverTagRules.updateRule(guildID, id, patch)
+    const rule = await serverTagRules.updateRule(guildID, id, {
+      ...cleanPatch,
+      updatedBy: operator || 'web-console'
+    })
     if (!rule) return { error: 'Rule not found', status: 404 }
     return { rule, data: await getGuildSettingsDetail(guildID) }
   } catch (err) {
@@ -1308,14 +1756,21 @@ async function getGuildTokenBombSettings (guildID) {
   return { settings: await tokenBombSettings.getSettings(guildID) }
 }
 
-async function updateGuildTokenBombSettings (guildID, patch = {}) {
+async function updateGuildTokenBombSettings (guildID, patch = {}, { operator = 'web-console' } = {}) {
   if (!guildID || !(await ensureGuildExists(guildID))) {
     return { error: 'Guild not found', status: 404 }
   }
+  const cleanPatch = stripClientAuditFields(patch)
+  const rawRoleId = cleanPatch.roleId ?? cleanPatch.role_id
+  if (rawRoleId) {
+    const parsedRole = tokenBombSettings.parseRoleId(rawRoleId)
+    const roleErr = parsedRole ? validateWebPunishmentRole(guildID, parsedRole) : null
+    if (roleErr) return { error: roleErr, status: 400 }
+  }
   try {
     const settings = await tokenBombSettings.upsertSettings(guildID, {
-      ...patch,
-      updatedBy: patch?.updatedBy || 'web-console'
+      ...cleanPatch,
+      updatedBy: operator || 'web-console'
     })
     return { settings, data: await getGuildSettingsDetail(guildID) }
   } catch (err) {
@@ -1330,14 +1785,15 @@ async function getGuildSecurityShieldSettings (guildID) {
   return { settings: await securityShieldSettings.getSettings(guildID) }
 }
 
-async function updateGuildSecurityShieldSettings (guildID, patch = {}) {
+async function updateGuildSecurityShieldSettings (guildID, patch = {}, { operator = 'web-console' } = {}) {
   if (!guildID || !(await ensureGuildExists(guildID))) {
     return { error: 'Guild not found', status: 404 }
   }
+  const cleanPatch = stripClientAuditFields(patch)
   try {
     const settings = await securityShieldSettings.upsertSettings(guildID, {
-      ...patch,
-      updatedBy: patch?.updatedBy || 'web-console'
+      ...cleanPatch,
+      updatedBy: operator || 'web-console'
     })
     return { settings, data: await getGuildSettingsDetail(guildID) }
   } catch (err) {
@@ -1361,7 +1817,10 @@ module.exports = {
   updateAlertReview,
   listProfiles,
   getProfileDetail,
+  listChannels,
   searchMessages,
+  deleteMessagesByIds,
+  purgeMessagesByWord,
   listMentions,
   getMentionStats,
   getMentionDetail,

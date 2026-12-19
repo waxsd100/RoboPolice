@@ -1,12 +1,12 @@
 const Eris = require('eris')
 const { randomUUID: uuidv4 } = require('crypto')
-const { draft, revise, isConfigured, isUncensoredUsable, isUncensoredDirective, rememberThreadModel, r18Route, STORY_REQUEST_PATTERN, ENTITY_TYPES, parseModelDirective } = require('./eventDrafter')
-const { createTools, describeServer, worthSearching, withServerEmojis, sharedOwnerEmojis, withServerChannels, channelTheme, SHORT_TOPIC_PROMPT, StopDrafting } = require('./eventTools')
+const { draft, revise, isConfigured, isUncensoredUsable, isUncensoredDirective, rememberThreadModel, r18Route, STORY_REQUEST_PATTERN, ENTITY_TYPES, parseModelDirective, canOverrideModelDirective } = require('./eventDrafter')
+const { createTools, canRead, describeServer, worthSearching, withServerEmojis, sharedOwnerEmojis, withServerChannels, channelTheme, SHORT_TOPIC_PROMPT, StopDrafting } = require('./eventTools')
 const { embedQuery } = require('../utils/embeddings')
 const sokudan = require('../utils/sokudan')
 const aiTranscript = require('../utils/aiTranscript')
 const { withLinkCards } = require('../utils/linkCards')
-const { safeLinks } = require('../utils/linkSafety')
+const { safeLinks, isKnownUrl } = require('../utils/linkSafety')
 const { reportInjection } = require('../utils/untrusted')
 const { picturesFor, attachedPictures } = require('../utils/foreignEmojis')
 const { EMBED_COLORS } = require('../utils/constants')
@@ -158,37 +158,60 @@ function checkedLinks (result, guild) {
   return checkedText(result.text, result, guild)
 }
 
+const LOCAL_FIXTURE_IMAGE_RE = /^http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9._-]+$/
+
+function checkedImageUrls (imageUrls, result, guild) {
+  if (!Array.isArray(imageUrls) || imageUrls.length === 0) return imageUrls
+  const contents = result.conversation?.contents
+  const hasToolCalls = Array.isArray(contents) && contents.length > 1
+  const kept = []
+  const removed = []
+  for (const u of imageUrls) {
+    if (isKnownUrl(u, contents) || (!hasToolCalls && LOCAL_FIXTURE_IMAGE_RE.test(String(u || '')))) {
+      kept.push(u)
+    } else {
+      removed.push(u)
+    }
+  }
+  if (removed.length) {
+    global.logger?.warn?.(`[INJECTION]: Left out unknown imageUrl(s) in a draft in ${guild?.id}: ${removed.join(' ').slice(0, 300)}`)
+  }
+  return kept
+}
+
 function checkedDraft (result, guild) {
-  if (result.kind === 'event' && result.event) {
-    const description = checkedText(result.event.description, result, guild)
-    const location = result.event.entity_metadata?.location
-      ? checkedText(result.event.entity_metadata.location, result, guild)
+  const imageUrls = Array.isArray(result.imageUrls) ? checkedImageUrls(result.imageUrls, result, guild) : result.imageUrls
+  const base = imageUrls !== result.imageUrls ? { ...result, imageUrls } : result
+  if (base.kind === 'event' && base.event) {
+    const description = checkedText(base.event.description, base, guild)
+    const location = base.event.entity_metadata?.location
+      ? checkedText(base.event.entity_metadata.location, base, guild)
       : undefined
     return {
-      ...result,
+      ...base,
       event: {
-        ...result.event,
+        ...base.event,
         ...(description !== undefined ? { description } : {}),
-        ...(location !== undefined ? { entity_metadata: { ...result.event.entity_metadata, location } } : {})
+        ...(location !== undefined ? { entity_metadata: { ...base.event.entity_metadata, location } } : {})
       }
     }
   }
-  if (result.kind === 'message' && result.message?.content) {
-    return { ...result, message: { ...result.message, content: checkedText(result.message.content, result, guild) } }
+  if (base.kind === 'message' && base.message?.content) {
+    return { ...base, message: { ...base.message, content: checkedText(base.message.content, base, guild) } }
   }
-  if (result.kind === 'forum' && result.post?.message?.content) {
+  if (base.kind === 'forum' && base.post?.message?.content) {
     return {
-      ...result,
+      ...base,
       post: {
-        ...result.post,
+        ...base.post,
         message: {
-          ...result.post.message,
-          content: checkedText(result.post.message.content, result, guild)
+          ...base.post.message,
+          content: checkedText(base.post.message.content, base, guild)
         }
       }
     }
   }
-  return result
+  return base
 }
 
 // Talking to the bot: mentioning it, or replying to its answer.
@@ -267,9 +290,13 @@ function errorLog (e, maxLen = MAX_ERROR_LOG) {
 }
 
 // Fits an error reply inside Discord's 2,000-character limit even when e.hint is long.
-function formatErrorReply (e) {
+function formatErrorReply (e, { hideStack = false, refId = null } = {}) {
   const rawCause = e.hint || (e.name === 'TimeoutError' ? 'AI の応答が時間内に返りませんでした' : null)
-  const cause = rawCause ? String(rawCause).slice(0, 300) : null
+  const cause = rawCause ? redact(String(rawCause)).slice(0, 300) : null
+  if (hideStack) {
+    const refPart = refId ? ` [ref:${refId}]` : ''
+    return `⚠️ エラーが発生しました${cause ? `（${cause}）` : ''}。時間をおいてもう一度お試しください。${refPart}`
+  }
   const header = `⚠️ エラーが発生しました${cause ? `（${cause}）` : ''}。時間をおいてもう一度お試しください。\n`
   const maxLog = Math.max(0, MAX_MESSAGE - header.length - 20)
   return `${header}${errorLog(e, maxLog)}`
@@ -725,6 +752,8 @@ async function handle (message) {
   }
 
   inProgress.add(message.author.id)
+  let distributedLockToken = null
+  let reservedTokens = 0
   // Every Gemini request made for this mention is counted, and logged when it is done.
   await trackUsage(async usage => {
     let reply
@@ -736,17 +765,25 @@ async function handle (message) {
     try {
       reply = await message.channel.createMessage({ content: '内容を読み取っています…', allowedMentions: NO_MENTIONS, ...reference })
       log.set({ replyMessageID: reply.id })
+      distributedLockToken = await mentionQuota.acquireLock(message.author.id)
+      if (!distributedLockToken) {
+        throw new StopDrafting('前の依頼を処理中です。終わってからもう一度お試しください。')
+      }
       // /replylength, /persona, %debugfooter, %tokenlimit, %safety; without them (or the database) as by default.
       const { isOwnerGuild } = require('../utils/priority')
       const owner = isOwnerGuild(guild.id)
-      const { replyLength, streamerPersona, debugFooter, tokenLimits, replyModel, replyThinking, aiModels, safetyFilter = !owner, uncensoredR18 = owner } = await replySettingsStore.getReplySettings(guild.id)
-        .catch(() => ({ replyLength: null, streamerPersona: true, debugFooter: false, tokenLimits: {}, safetyFilter: !owner, uncensoredR18: owner }))
+      const { replyLength, streamerPersona, debugFooter, congestionFastReply = true, tokenLimits, replyModel, replyThinking, aiModels, safetyFilter = !owner, uncensoredR18 = owner } = await replySettingsStore.getReplySettings(guild.id)
+        .catch(() => ({ replyLength: null, streamerPersona: true, debugFooter: false, congestionFastReply: true, tokenLimits: {}, safetyFilter: !owner, uncensoredR18: owner }))
       // The same as draft: with the safety filter on, nothing goes to the uncensored model.
       const allowUncensored = Boolean(uncensoredR18) && !safetyFilter
       // Per user across every server, in tokens, against this server's limits (mentionQuota.js). Near
       // a limit, every call goes to Flex inference: slower and half the price.
-      const quota = await mentionQuota.take(message.author.id, guild.id, new Date(), { limits: tokenLimits })
+      const quota = await mentionQuota.take(message.author.id, guild.id, new Date(), {
+        limits: tokenLimits,
+        reserveTokens: mentionQuota.DEFAULT_RESERVE_TOKENS
+      })
       if (!quota.allowed) throw new StopDrafting(mentionQuota.refusal(quota))
+      reservedTokens = quota.reserved || 0
       if (quota.flex) {
         usage.flex = true
         await reply.edit({ content: `利用量が上限の ${Math.floor(quota.used * 100)}% に近づいたので、低速モード（Flex）で考えています…（数分かかることがあります）`, allowedMentions: NO_MENTIONS }).catch(() => {})
@@ -757,11 +794,20 @@ async function handle (message) {
         notifiedLoadFlex = true
         return reply.edit({ content: '利用が集中しているため、低速モード（Flex）で考えています…（数分かかることがあります）', allowedMentions: NO_MENTIONS }).catch(() => {})
       }
+      let notifiedFastFallback = false
+      usage.onFastFallback = () => {
+        if (notifiedFastFallback) return
+        notifiedFastFallback = true
+        return reply.edit({ content: 'AI が混み合っているため、低速モード（Flex）・深い思考をやめてすぐ返答します…', allowedMentions: NO_MENTIONS }).catch(() => {})
+      }
       usage.onWait = ms => reply.edit({ content: `AI が混み合っているため、${Math.ceil(ms / 1000)} 秒待ってから再試行します…`, allowedMentions: NO_MENTIONS }).catch(() => {})
       const member = message.member
       const tools = createTools({
         guild,
         member,
+        originChannel: message.channel,
+        enforceUrlProvenance: true,
+        seedUrls: [request, attached, embedded],
         ask: asker(reply, message.channel.id, message.author.id, log),
         progress: text => reply.edit({ content: text, allowedMentions: NO_MENTIONS }).catch(() => {}),
         streamerPersona: streamerPersona !== false
@@ -817,14 +863,15 @@ async function handle (message) {
       const emojisPromise = streamerPersona !== false
         ? sharedOwnerEmojis(guild, message.channel).catch(() => [])
         : Promise.resolve([])
-      const explicitDirective = Boolean(parseModelDirective(request).directive)
+      const allowDirectiveOverride = canOverrideModelDirective(member, guild)
+      const explicitDirective = allowDirectiveOverride && Boolean(parseModelDirective(request).directive)
       const trivialGreeting = !referenced && !attached.length && !embedded.length &&
         /^(?:おはよう(?:ございます)?|こんにちは|こんばんは|おやすみ(?:なさい)?|ハロー|草+|w+|lol|お疲れ様?(?:です)?|ありがとう(?:ございます)?)[!！。.~〜]*$/i.test(request.trim())
       const decision = (sokudan.canDecide() && !edit && !explicitDirective && !trivialGreeting)
         ? await sokudan.classifyMentionRequest(request, referenced?.text, theme).catch(() => null)
         : null
       const asksForStory = typeof decision?.isStory === 'boolean' ? decision.isStory : STORY_REQUEST_PATTERN.test(request)
-      const directR18 = allowUncensored && isUncensoredUsable() && (isUncensoredDirective(request, referenced, decision) || r18Route({ request, referenced, decision }).route)
+      const directR18 = allowUncensored && isUncensoredUsable() && ((allowDirectiveOverride && isUncensoredDirective(request, referenced, decision)) || r18Route({ request, referenced, decision }).route)
       const combinedQuery = [request, referenced?.othersText].filter(Boolean).join('\n')
       const communityKeyword = /サーバー|チャンネル|配信|動画|youtube|twitch|steam|ゲーム|イベント|フォーラム|ルール|wiki|メンバー|キャラ|名言|<#\d+>|<@!?\d+>/i
       const slimProfile = Boolean(edit) ||
@@ -846,6 +893,7 @@ async function handle (message) {
           ? attachedPictures(threadImages).catch(() => [])
           : picturesFor([request, referenced?.text], guild, threadImages, { extraEmojis }).catch(() => [])
       ])
+      tools.allowUrlsFrom(referenced, recent, server, edit)
       // A reply brings its conversation in (`referenced`); otherwise only what was just said in the
       // channel that bears on the request (`recent`), never the bot's own earlier replies.
       let result = await draft({
@@ -856,6 +904,7 @@ async function handle (message) {
         streamerPersona,
         safetyFilter: !!safetyFilter,
         uncensoredR18: allowUncensored,
+        congestionFastReply: congestionFastReply !== false,
         model: replyModel || null,
         thinking: replyThinking || null,
         tier: aiModels?.reply?.tier || null,
@@ -1041,6 +1090,7 @@ async function handle (message) {
           continue
         }
         const correction = await typedAnswer(reply, message.channel.id, message.author.id, kind.revisePrompt, { log })
+        tools.allowUrlsFrom(correction)
         await reply.edit({ content: '修正を反映しています…', allowedMentions: NO_MENTIONS })
         previous = result
         note = ''
@@ -1063,16 +1113,21 @@ async function handle (message) {
         await deliverNotice(reply, message, reference, content, guild.id)
         return
       }
+      const refId = uuidv4().slice(0, 8)
       global.logger.error(e)
       // The console log alone is easy to miss; also send it to the error webhook the operators watch.
       try {
-        global.webhook?.error?.(redact(`Drafting from a mention in ${guild.id} failed: ${e.message}`).slice(0, 2000))
+        global.webhook?.error?.(redact(`Drafting from a mention in ${guild.id} failed: ${e.message} [ref:${refId}]`).slice(0, 2000))
       } catch (_) {}
-      const content = formatErrorReply(e)
+      const isPublicChan = Boolean(guild?.id && canRead(message.channel, guild.id))
+      const hideStack = isPublicChan && !isCreator(message.author.id) && !canManageEvents(message.member, guild) && !hasStaffAccess(message.member?.roles, guild)
+      const content = formatErrorReply(e, { hideStack, refId })
       outcome = { kind: 'error', response: content }
       await deliverNotice(reply, message, reference, content, guild.id)
     } finally {
       inProgress.delete(message.author.id)
+      await mentionQuota.releaseReservation(message.author.id, reservedTokens).catch(() => {})
+      await mentionQuota.releaseLock(message.author.id, distributedLockToken).catch(() => {})
       // Whatever it ended in, the tokens it used count against the user's limits.
       await mentionQuota.record(message.author.id, usage.cost).catch(() => {})
       // The request as it was answered (a reply with only an image is asked as replacing the image).
@@ -1083,4 +1138,4 @@ async function handle (message) {
   })
 }
 
-module.exports = { handle, extractRequest, splitChatMessages }
+module.exports = { handle, extractRequest, splitChatMessages, checkedDraft, formatErrorReply }

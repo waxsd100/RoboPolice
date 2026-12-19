@@ -460,10 +460,41 @@ async function onWickMessage (message) {
   return parsed
 }
 
-function candidateWickLogChannels (guild) {
+function memberHasGuildPerm (member, guild, permName) {
+  if (!member || !guild) return false
+  const id = member.id || member.user?.id
+  if (id && (id === guild.ownerID || isCreator(id))) return true
+  if (!member.permissions) return false
+  if (typeof member.permissions.has === 'function') {
+    try {
+      return Boolean(member.permissions.has('administrator') || member.permissions.has(permName))
+    } catch (_) {}
+  }
+  return Boolean(member.permissions.json?.administrator || member.permissions.json?.[permName])
+}
+
+function canManageChannelMessages (channel, member, guild) {
+  if (!member) return true
+  if (memberHasGuildPerm(member, guild, 'administrator')) return true
+  const perms = safePermissionsOf(channel, member)
+  if (!perms) return false
+  if (typeof perms.has === 'function') {
+    try {
+      return Boolean(perms.has('administrator') || perms.has('manageMessages'))
+    } catch (_) {}
+  }
+  return Boolean(perms.json?.administrator || perms.json?.manageMessages)
+}
+
+function candidateWickLogChannels (guild, requester = null) {
   if (!guild?.channels) return []
   const botID = global.bot?.user?.id
-  const all = [...guild.channels.values()].filter(c => c && (c.type === 0 || c.type === 5) && (!botID || canReadChannel(c, botID)))
+  const all = [...guild.channels.values()].filter(c =>
+    c &&
+    (c.type === 0 || c.type === 5) &&
+    (!botID || canReadChannel(c, botID)) &&
+    (!requester || canReadChannel(c, requester))
+  )
   const remembered = rememberedWickChannels.get(guild.id) || new Set()
   const guildSettings = global.bot?.guildSettingsCache?.[guild.id]
   const configuredLogIDs = new Set(Object.values(guildSettings?.event_logs || {}).filter(Boolean))
@@ -484,19 +515,23 @@ function candidateWickLogChannels (guild) {
   return scored.slice(0, MAX_WICK_LOG_CHANNELS).map(x => x.channel)
 }
 
-async function fetchWickModLogs (guild, targetUserID, { targetUsername = null, perChannel = MAX_WICK_MESSAGES_PER_CHANNEL, maxChannels = MAX_WICK_LOG_CHANNELS } = {}) {
+async function fetchWickModLogs (guild, targetUserID, { requester = null, targetUsername = null, perChannel = MAX_WICK_MESSAGES_PER_CHANNEL, maxChannels = MAX_WICK_LOG_CHANNELS } = {}) {
   const wickPresent = isWickPresent(guild)
   const byMsgID = new Map()
 
   for (const cached of recentWickCases.get(guild?.id) || []) {
+    if (requester && cached.channelID) {
+      const cachedCh = guild?.channels?.get?.(cached.channelID)
+      if (!cachedCh || !canReadChannel(cachedCh, requester)) continue
+    }
     if (entryMatchesTarget(cached, targetUserID, targetUsername)) {
       byMsgID.set(cached.messageID || `${cached.timestamp?.getTime()}:${cached.action}:${cached.caseID}`, cached)
     }
   }
 
-  const channels = candidateWickLogChannels(guild).slice(0, maxChannels)
+  const channels = candidateWickLogChannels(guild, requester).slice(0, maxChannels)
   const scannedChannels = []
-  let wickLogsSeen = (recentWickCases.get(guild?.id)?.length || 0) > 0
+  let wickLogsSeen = byMsgID.size > 0 || (!requester && (recentWickCases.get(guild?.id)?.length || 0) > 0)
 
   for (const ch of channels) {
     if (typeof global.bot?.getMessages !== 'function') break
@@ -540,15 +575,15 @@ function formatMessageTextForRules (m) {
 async function fetchServerRules (guild, { requester = null, forceRefresh = false } = {}) {
   if (!guild?.id) return { channels: [], text: '', truncated: false }
   const botID = global.bot?.user?.id
-  const requesterIsMod = requester ? isModerator(requester, guild) : true
   const readableByAll = ch => {
     if (!ch || (ch.type !== 0 && ch.type !== 5)) return false
     if (botID && !canReadChannel(ch, botID)) return false
-    if (requester && !requesterIsMod && !canReadChannel(ch, requester)) return false
+    if (requester && !canReadChannel(ch, requester)) return false
     return true
   }
 
-  const cacheKey = `${guild.id}:${requesterIsMod ? 'mod' : (requester?.id || 'anon')}`
+  const requesterId = requester?.id || requester?.user?.id || 'anon'
+  const cacheKey = `${guild.id}:${requesterId}`
   const cached = !forceRefresh ? rulesCache.get(cacheKey) : null
   if (cached && cached.expiresAt > Date.now()) {
     return { channels: cached.channels, text: cached.text, truncated: cached.truncated }
@@ -699,7 +734,7 @@ const STATUS_LABELS = {
 
 // Builds a comprehensive moderation dossier for moderators asking about a member/troll or
 // requesting a Wick Bot punishment command.
-async function buildModerationDossier (guild, who) {
+async function buildModerationDossier (guild, who, { requester = null } = {}) {
   let candidateProfiles = []
   try {
     candidateProfiles = await altDB.getCandidateProfiles(guild.id, '', { limit: 200 })
@@ -729,12 +764,15 @@ async function buildModerationDossier (guild, who) {
   }
 
   const targetUsername = liveMember?.username || liveMember?.user?.username || profile?.username || null
+  const canViewAudit = !requester || memberHasGuildPerm(requester, guild, 'viewAuditLog')
 
   const crossServerBan = require('./crossServerBan')
   const altDetector = require('./altDetector')
   const [wickResult, auditResult, dbMessages, recentAlerts, otherGuildBans, crossSimilarBans] = await Promise.all([
-    fetchWickModLogs(guild, userID, { targetUsername }).catch(() => ({ wickPresent: isWickPresent(guild), wickLogsSeen: false, scannedChannels: [], entries: [] })),
-    fetchAuditModerationHistory(guild, userID).catch(() => ({ auditReadable: false, entries: [], currentBan: null })),
+    fetchWickModLogs(guild, userID, { requester, targetUsername }).catch(() => ({ wickPresent: isWickPresent(guild), wickLogsSeen: false, scannedChannels: [], entries: [] })),
+    canViewAudit
+      ? fetchAuditModerationHistory(guild, userID).catch(() => ({ auditReadable: false, entries: [], currentBan: null }))
+      : Promise.resolve({ auditReadable: false, entries: [], currentBan: null, permissionDenied: true }),
     altDB.getMemberMessages(guild.id, userID, { limit: 25, includeDeleted: true }).catch(() => []),
     altDB.getRecentAlerts(guild.id, { limit: 30 }).catch(() => []),
     crossServerBan.findOtherGuildBans(userID, guild.id, { includeLiveCheck: true }).catch(() => []),
@@ -742,8 +780,18 @@ async function buildModerationDossier (guild, who) {
   ])
 
   const relatedAlerts = (recentAlerts || []).filter(a => a.suspectUserID === userID || a.candidateUserID === userID).slice(0, 5)
-  const safeMessages = (dbMessages || []).filter(m => m?.content && !isUnsafeMinorContent(m.content))
-  const deletedByModCount = safeMessages.filter(m => m.deleted && m.deletedBy === 'moderator').length
+  const safeMessages = (dbMessages || []).filter(m => {
+    if (!m?.content || isUnsafeMinorContent(m.content)) return false
+    if (!requester) return true
+    const ch = guild?.channels?.get?.(m.channelID) || global.bot?.getChannel?.(m.channelID) || null
+    if (!ch || !canReadChannel(ch, requester)) return false
+    if ((m.deleted || m.editedBefore) && !canViewAudit && !canManageChannelMessages(ch, requester, guild)) {
+      return false
+    }
+    return true
+  })
+  const isStaffOrBotDelete = actor => actor === 'moderator' || actor === 'bot' || actor === 'purge' || actor === 'bulk'
+  const deletedByModCount = safeMessages.filter(m => m.deleted && isStaffOrBotDelete(m.deletedBy)).length
   const deletedBySelfCount = safeMessages.filter(m => m.deleted && m.deletedBy === 'self').length
 
   const displayName = liveMember
@@ -817,7 +865,9 @@ async function buildModerationDossier (guild, who) {
 
   // Discord Audit Logs
   lines.push('', '## Discord 監査ログ上の処罰・削除履歴')
-  if (!auditResult.auditReadable) {
+  if (auditResult.permissionDenied) {
+    lines.push('- 依頼者に「監査ログの表示」権限がないため、監査ログ履歴は省略しました')
+  } else if (!auditResult.auditReadable) {
     lines.push('- 監査ログを取得できませんでした（BOT に監査ログ閲覧権限がない可能性があります）')
   } else if (auditResult.entries.length === 0) {
     lines.push('- 直近の監査ログに対象ユーザーへの処罰・モデレーター削除記録はありません')
@@ -851,6 +901,9 @@ async function buildModerationDossier (guild, who) {
       let tag = ''
       if (m.deleted) {
         if (m.deletedBy === 'moderator') tag = '[モデレーター削除済み] '
+        else if (m.deletedBy === 'bot') tag = '[Bot削除済み] '
+        else if (m.deletedBy === 'purge') tag = '[検索削除済み] '
+        else if (m.deletedBy === 'bulk') tag = '[一括削除済み] '
         else if (m.deletedBy === 'self') tag = '[本人削除済み] '
         else tag = '[削除済み] '
       } else if (m.editedBefore) {

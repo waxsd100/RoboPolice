@@ -7,6 +7,7 @@
     live: { title: 'ライブ司令室', subtitle: 'Zenoh イベントストリームと Rust 解析ワーカー稼働状況のリアルタイム監視' },
     alerts: { title: '別垢・BAN検知アラート', subtitle: 'AI・ルールによる別垢/BAN回避検知の精査、証拠確認、Wick処罰コマンド発行' },
     bans: { title: '他鯖BAN・要注意ユーザー', subtitle: 'サーバー横断のBANリスト・プロフィール・メッセージ＆削除スナップショット検索' },
+    messages: { title: 'メッセージ検索・単語削除', subtitle: '特定の単語を含むメッセージを検索・プレビュー確認し、選択削除や一括削除を実行' },
     mentions: { title: 'AIメンションログ・コスト', subtitle: 'メンション返信履歴、プロンプト・ツール実行履歴、トークン消費・推定コスト集計' },
     knowledge: { title: '知識ベース', subtitle: 'Wiki・X・Discord・Web知識ファクト、サーバー内輪ネタ、YouTube動画要約、カスタム絵文字' },
     settings: { title: 'サーバー設定・AIモデル', subtitle: 'タスク別AIモデル、モデレーション・安全設定、トークン上限、監査ログ出力先の管理' }
@@ -52,17 +53,31 @@
   const DELETED_BY_LABEL = {
     self: ['本人削除', 'badge-warn'],
     moderator: ['モデレーター削除', 'badge-danger'],
+    bot: ['Bot削除', 'badge-info'],
+    purge: ['検索削除', 'badge-accent'],
+    bulk: ['一括削除', 'badge-accent'],
     unknown: ['削除/編集', 'badge-neutral']
   }
+
+  const MATCH_MODE_LABEL = {
+    contains: '部分一致',
+    word: '単語一致',
+    exact: '完全一致'
+  }
+
+  const BULK_AGE_MS = (14 * 24 * 60 * 60 * 1000) - (5 * 60 * 1000)
 
   const state = {
     route: parseRouteFromLocation(),
     guildId: localStorage.getItem('rp_guild_id') || '',
     meta: null,
     guilds: [],
+    channelsByGuild: {},
     alertsFilter: { verdict: '', reviewStatus: '', trigger: '', q: '', offset: 0 },
     bansTab: 'banned',
-    bansFilter: { q: '', authorId: '', offset: 0 },
+    bansFilter: { q: '', authorId: '', channelId: '', days: '', matchMode: 'contains', includeLive: false, purgeLimit: 50, offset: 0 },
+    messagesTab: 'messages',
+    messagesFilter: { q: '', authorId: '', channelId: '', days: '', matchMode: 'contains', includeLive: false, purgeLimit: 50, offset: 0 },
     mentionsFilter: { days: 14, status: '', kind: '', model: '', q: '', offset: 0 },
     knowledgeTab: 'facts',
     knowledgeFilter: { source: '', hasSummary: '', q: '', offset: 0 },
@@ -77,6 +92,9 @@
       eventSource: null
     }
   }
+
+  let messagesReqSeq = 0
+  let messagesAbortCtrl = null
 
   const $ = id => document.getElementById(id)
 
@@ -146,7 +164,7 @@
 
   function avatarHtml (url, name) {
     const safe = safeUrl(url)
-    if (safe) {
+    if (safe && /^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\//i.test(safe)) {
       return `<img class="avatar" src="${escapeHtml(safe)}" alt="" loading="lazy">`
     }
     const ch = String(name || '?').trim().charAt(0).toUpperCase() || '?'
@@ -188,12 +206,16 @@
   async function api (path, options = {}) {
     const init = {
       method: options.method || 'GET',
-      headers: { Accept: 'application/json' }
+      headers: {
+        Accept: 'application/json',
+        'X-Requested-With': 'RoboPoliceConsole'
+      }
     }
     if (options.body !== undefined) {
       init.headers['Content-Type'] = 'application/json'
       init.body = JSON.stringify(options.body)
     }
+    if (options.signal) init.signal = options.signal
     const res = await fetch(path, init)
     const data = await res.json().catch(() => ({}))
     if (!res.ok) {
@@ -244,6 +266,191 @@
   function closeDrawer () {
     $('drawer-backdrop').classList.add('hidden')
     $('detail-drawer').classList.add('hidden')
+  }
+
+  // Confirmation modal management
+  function closeConfirmModal () {
+    const backdrop = $('modal-backdrop')
+    const modal = $('confirm-modal')
+    if (backdrop) backdrop.classList.add('hidden')
+    if (modal) modal.classList.add('hidden')
+  }
+
+  function openConfirmModal ({ title, subtitle = '', bodyHtml, confirmLabel = '削除を実行', confirmClass = 'danger-btn', onConfirm }) {
+    $('modal-title').textContent = title || '確認'
+    $('modal-subtitle').textContent = subtitle || ''
+    $('modal-body').innerHTML = bodyHtml || ''
+    $('modal-footer').innerHTML = `
+      <button id="modal-cancel-btn" class="secondary-btn" type="button">キャンセル</button>
+      <button id="modal-confirm-btn" class="${escapeHtml(confirmClass)}" type="button">${escapeHtml(confirmLabel)}</button>`
+    $('modal-backdrop').classList.remove('hidden')
+    $('confirm-modal').classList.remove('hidden')
+    $('modal-body').scrollTop = 0
+
+    $('modal-cancel-btn').addEventListener('click', closeConfirmModal)
+    const confirmBtn = $('modal-confirm-btn')
+    confirmBtn.addEventListener('click', async () => {
+      if (confirmBtn.disabled) return
+      confirmBtn.disabled = true
+      const cancelBtn = $('modal-cancel-btn')
+      if (cancelBtn) cancelBtn.disabled = true
+      const origLabel = confirmBtn.textContent
+      confirmBtn.textContent = '実行中…'
+      try {
+        await onConfirm()
+        closeConfirmModal()
+      } catch (e) {
+        toast(`実行に失敗しました: ${e.message}`, 'error')
+        confirmBtn.disabled = false
+        if (cancelBtn) cancelBtn.disabled = false
+        confirmBtn.textContent = origLabel
+      }
+    })
+  }
+
+  function escapeRegExp (text) {
+    return String(text || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  }
+
+  // Safely highlights keyword matches by escaping every plain segment before wrapping hits.
+  function highlightSnippet (rawText, query, matchMode = 'contains', maxLen = 320) {
+    const text = String(rawText || '').slice(0, maxLen)
+    const q = String(query || '').trim()
+    if (!q || !text) return escapeHtml(text)
+    if (matchMode === 'exact') {
+      return text.trim().toLowerCase() === q.toLowerCase()
+        ? `<mark class="search-hit">${escapeHtml(text)}</mark>`
+        : escapeHtml(text)
+    }
+    let re
+    try {
+      const escaped = escapeRegExp(q)
+      if (matchMode === 'word') {
+        const chars = Array.from(q)
+        const first = chars[0] || ''
+        const last = chars[chars.length - 1] || ''
+        const left = /^[A-Za-z0-9_]$/.test(first) ? '(?<![A-Za-z0-9_])' : (/^[\p{L}\p{N}]$/u.test(first) ? '(?<=^|[\\s\\p{P}\\p{S}])' : '')
+        const right = /^[A-Za-z0-9_]$/.test(last) ? '(?![A-Za-z0-9_])' : (/^[\p{L}\p{N}]$/u.test(last) ? '(?=$|[\\s\\p{P}\\p{S}])' : '')
+        re = new RegExp(`${left}${escaped}${right}`, 'giu')
+      } else {
+        re = new RegExp(escaped, 'gi')
+      }
+    } catch (_) {
+      return escapeHtml(text)
+    }
+    let out = ''
+    let lastIndex = 0
+    let match
+    while ((match = re.exec(text)) !== null) {
+      if (match[0].length === 0) {
+        re.lastIndex++
+        continue
+      }
+      out += escapeHtml(text.slice(lastIndex, match.index))
+      out += `<mark class="search-hit">${escapeHtml(match[0])}</mark>`
+      lastIndex = match.index + match[0].length
+    }
+    out += escapeHtml(text.slice(lastIndex))
+    return out
+  }
+
+  async function loadGuildChannels (guildId) {
+    if (!guildId) return []
+    if (state.channelsByGuild[guildId]) return state.channelsByGuild[guildId]
+    try {
+      const data = await api(`/api/channels${qs({ guildId })}`)
+      state.channelsByGuild[guildId] = Array.isArray(data.items) ? data.items : []
+    } catch (_) {
+      state.channelsByGuild[guildId] = []
+    }
+    return state.channelsByGuild[guildId]
+  }
+
+  function isEnterSubmit (e) {
+    return e.key === 'Enter' && !e.isComposing && e.keyCode !== 229
+  }
+
+  // Handles IME-safe Enter, native <input type="search"> × button ('search' event), and
+  // clearing the input to empty via Backspace/Delete so empty inputs never stay stuck on old results.
+  function bindClearableSearch (inputEl, getCommittedValue, onSearch) {
+    if (!inputEl) return
+    inputEl.addEventListener('keydown', e => {
+      if (isEnterSubmit(e)) {
+        e.preventDefault()
+        onSearch()
+      }
+    })
+    inputEl.addEventListener('search', () => {
+      if (inputEl.value.trim() !== String(getCommittedValue() || '')) onSearch()
+    })
+    inputEl.addEventListener('input', () => {
+      if (inputEl.value.trim() === '' && String(getCommittedValue() || '') !== '') onSearch()
+    })
+  }
+
+  function formatDeleteResultToast (res) {
+    const parts = [`削除 ${fmtNum(res.deleted || 0)}件`]
+    if (res.alreadyDeleted > 0) parts.push(`既に削除済 ${fmtNum(res.alreadyDeleted)}件`)
+    if (res.missingPermission > 0) parts.push(`権限不足 ${fmtNum(res.missingPermission)}件`)
+    if (res.failed > 0) parts.push(`失敗 ${fmtNum(res.failed)}件`)
+    const kind = (res.failed > 0 || res.missingPermission > 0) ? 'warn' : 'ok'
+    return { text: `削除完了: ${parts.join(' / ')}`, kind }
+  }
+
+  function confirmDeleteMessages (items, { title, highlightQuery = '', matchMode = 'contains', onDeleted } = {}) {
+    if (!Array.isArray(items) || items.length === 0) return
+    const oldCount = items.filter(m => m.ts && (Date.now() - Date.parse(m.ts)) >= BULK_AGE_MS).length
+    const previewItems = items.slice(0, 8)
+    const bodyHtml = `
+      <div class="modal-warning-box">
+        <strong>Discord 上のメッセージ（${fmtNum(items.length)}件）と保存履歴から削除します。</strong>
+        この操作は取り消せません（削除前スナップショットはモデレーション用に保持されます）。
+        ${oldCount > 0 ? `<div style="margin-top:6px">※ うち <strong>${fmtNum(oldCount)}件</strong> は14日以上前のため、1件ずつ削除されます。</div>` : ''}
+      </div>
+      <div class="modal-preview-list">
+        ${previewItems.map(m => `
+          <div class="msg-item">
+            <div class="msg-head">
+              <span><strong>${escapeHtml(m.author_global_name || m.author_username || m.author_id || '発言者')}</strong> · #${escapeHtml(m.channel_name || m.channel_id || '不明')}</span>
+              <span class="mono">${fmtDate(m.ts)}</span>
+            </div>
+            <div class="msg-text">${highlightSnippet(m.content || '（本文なし）', highlightQuery, matchMode, 180)}</div>
+          </div>`).join('')}
+        ${items.length > previewItems.length ? `<div class="small muted">…ほか ${fmtNum(items.length - previewItems.length)} 件</div>` : ''}
+      </div>
+      <div class="field-group">
+        <label for="modal-delete-reason" class="field-label">監査ログの理由（任意）</label>
+        <input id="modal-delete-reason" class="text-input" type="text" maxlength="200" placeholder="例: 禁止ワード・スパム対応">
+      </div>`
+
+    openConfirmModal({
+      title: title || 'メッセージの削除を確認',
+      subtitle: `対象 ${fmtNum(items.length)}件`,
+      bodyHtml,
+      confirmLabel: `${fmtNum(items.length)}件を削除する`,
+      onConfirm: async () => {
+        const reason = ($('modal-delete-reason')?.value || '').trim()
+        const targetGuildId = state.guildId ||
+          (items.every(m => m.guild_id && m.guild_id === items[0]?.guild_id) ? items[0]?.guild_id : null) ||
+          (state.guilds.length === 1 ? state.guilds[0]?.id : null)
+        if (!targetGuildId) {
+          toast('複数サーバーにまたがる同時削除はできません。上部のサーバー選択で絞り込んでください', 'warn')
+          return
+        }
+        const res = await api('/api/messages/delete', {
+          method: 'POST',
+          body: {
+            guildId: targetGuildId,
+            messageIds: items.map(m => String(m.id)),
+            targets: items.map(m => ({ id: String(m.id), channelId: m.channel_id || null, guildId: m.guild_id || null })),
+            reason
+          }
+        })
+        const t = formatDeleteResultToast(res)
+        toast(t.text, t.kind)
+        if (typeof onDeleted === 'function') await onDeleted(res)
+      }
+    })
   }
 
   // Sidebar mobile toggle
@@ -309,6 +516,7 @@
       else if (state.route === 'live') await renderLive(root)
       else if (state.route === 'alerts') await renderAlerts(root)
       else if (state.route === 'bans') await renderBans(root)
+      else if (state.route === 'messages') await renderMessagesPage(root)
       else if (state.route === 'mentions') await renderMentions(root)
       else if (state.route === 'knowledge') await renderKnowledge(root)
       else if (state.route === 'settings') await renderSettings(root)
@@ -569,7 +777,7 @@
     $('alert-filter-review').addEventListener('change', apply)
     $('alert-filter-verdict').addEventListener('change', apply)
     $('alert-filter-trigger').addEventListener('change', apply)
-    $('alert-filter-q').addEventListener('keydown', e => { if (e.key === 'Enter') apply() })
+    bindClearableSearch($('alert-filter-q'), () => state.alertsFilter.q, apply)
     bindPagination(root, 'alerts', offset => { state.alertsFilter.offset = offset; renderAlerts(root) })
     bindCommonClicks(root)
   }
@@ -612,9 +820,14 @@
           }).join('')}</div></div>`
         : ''
 
-      const renderMessages = (list, label) => list.length
-        ? `<div class="drawer-section"><h3 class="drawer-section-title">${escapeHtml(label)} (${list.length})</h3><div class="msg-list">${list.slice(0, 12).map(m => `
-            <div class="msg-item"><div class="msg-head"><span>#${escapeHtml(m.channel_name || m.channel_id || '不明')}${m.guild_name ? ` (${escapeHtml(m.guild_name)})` : ''}</span><span class="mono">${fmtDate(m.ts)}</span></div><div class="msg-text">${escapeHtml(m.content || '（添付のみ）')}</div></div>`).join('')}</div></div>`
+      const drawerMsgMap = new Map()
+      const renderMessages = (list, label, fallbackGuildId, authorId) => list.length
+        ? `<div class="drawer-section"><h3 class="drawer-section-title">${escapeHtml(label)} (${list.length})</h3><div class="msg-list">${list.slice(0, 12).map(m => {
+            const norm = { ...m, guild_id: m.guild_id || fallbackGuildId, author_id: m.author_id || authorId }
+            if (m.id) drawerMsgMap.set(String(m.id), norm)
+            return `
+            <div class="msg-item"><div class="msg-head"><span>#${escapeHtml(m.channel_name || m.channel_id || '不明')}${m.guild_name ? ` (${escapeHtml(m.guild_name)})` : ''}</span><span class="row-actions"><span class="mono">${fmtDate(m.ts)}</span>${m.id && m.channel_id ? `<button class="danger-btn btn-sm" type="button" data-drawer-delete-msg="${escapeHtml(m.id)}">削除</button>` : ''}</span></div><div class="msg-text">${escapeHtml(m.content || '（添付のみ）')}</div></div>`
+          }).join('')}</div></div>`
         : ''
 
       const html = `
@@ -672,8 +885,8 @@
 
         ${renderSnapshots(detail.suspect.snapshots, '被疑者の削除・編集前スナップショット')}
         ${renderSnapshots(detail.candidate.snapshots, '一致候補の削除・編集前スナップショット')}
-        ${renderMessages(detail.suspect.messages, '被疑者の最近の発言')}
-        ${renderMessages(detail.candidate.messages, '一致候補の最近の発言')}
+        ${renderMessages(detail.suspect.messages, '被疑者の最近の発言', a.guild_id, detail.suspect.userId)}
+        ${renderMessages(detail.candidate.messages, '一致候補の最近の発言', a.guild_id, detail.candidate.userId)}
       `
 
       openDrawer(`アラート #${a.id} · ${a.guild_name || a.guild_id}`, `検知日時: ${fmtDate(a.created_at)}`, html)
@@ -681,6 +894,16 @@
       const body = $('drawer-body')
       body.querySelectorAll('[data-copy]').forEach(btn => {
         btn.addEventListener('click', () => copyText(btn.dataset.copy))
+      })
+      body.querySelectorAll('[data-drawer-delete-msg]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const item = drawerMsgMap.get(btn.dataset.drawerDeleteMsg)
+          if (!item) return
+          confirmDeleteMessages([item], {
+            title: 'メッセージの削除を確認',
+            onDeleted: () => openAlertDrawer(a.id)
+          })
+        })
       })
       body.querySelectorAll('[data-set-review]').forEach(btn => {
         btn.addEventListener('click', async () => {
@@ -712,33 +935,99 @@
   }
 
   // ==================== 3. BANS, PROFILES & MESSAGES ====================
-  async function renderBans (root) {
-    const tab = state.bansTab
-    const f = state.bansFilter
-    const tabsHtml = `
-      <div class="subtabs">
-        <button class="subtab-btn ${tab === 'banned' ? 'active' : ''}" data-bans-tab="banned" type="button">BAN済み一覧</button>
-        <button class="subtab-btn ${tab === 'flagged' ? 'active' : ''}" data-bans-tab="flagged" type="button">要注意（BAN/キック/制限）</button>
-        <button class="subtab-btn ${tab === 'all' ? 'active' : ''}" data-bans-tab="all" type="button">全メンバープロフィール</button>
-        <button class="subtab-btn ${tab === 'messages' ? 'active' : ''}" data-bans-tab="messages" type="button">保存メッセージ検索</button>
-        <button class="subtab-btn ${tab === 'snapshots' ? 'active' : ''}" data-bans-tab="snapshots" type="button">削除・編集スナップショット</button>
+  async function renderMessagesPanel (root, { tab, filter, tabsHtml, onTabClick, reload, pageKey }) {
+    const isSnap = tab === 'snapshots'
+    const colCount = isSnap ? 5 : 6
+    const reqSeq = ++messagesReqSeq
+    if (messagesAbortCtrl) {
+      try { messagesAbortCtrl.abort() } catch (_) {}
+    }
+    const abortCtrl = typeof AbortController === 'function' ? new AbortController() : null
+    messagesAbortCtrl = abortCtrl
+
+    const existingTbody = root.querySelector('#msg-table-body')
+    const existingSearchBtn = $('msg-search-btn')
+    if (existingSearchBtn) {
+      existingSearchBtn.disabled = true
+      existingSearchBtn.textContent = '検索中…'
+    }
+    if (existingTbody) {
+      existingTbody.innerHTML = `<tr><td colspan="${colCount}"><div class="loading-state">メッセージを検索しています…</div></td></tr>`
+    }
+
+    let data
+    let channels
+    try {
+      ;[data, channels] = await Promise.all([
+        api(`/api/messages${qs({
+          guildId: state.guildId,
+          authorId: filter.authorId,
+          channelId: filter.channelId,
+          q: filter.q,
+          days: filter.days,
+          matchMode: filter.matchMode,
+          includeLive: (!isSnap && filter.channelId && filter.includeLive) ? '1' : '',
+          source: tab,
+          limit: 50,
+          offset: filter.offset
+        })}`, { signal: abortCtrl ? abortCtrl.signal : undefined }),
+        state.guildId ? loadGuildChannels(state.guildId) : Promise.resolve([])
+      ])
+    } catch (e) {
+      if (e?.name === 'AbortError' || reqSeq !== messagesReqSeq) return
+      toast(`メッセージ取得失敗: ${e.message}`, 'error')
+      if (existingSearchBtn) {
+        existingSearchBtn.disabled = false
+        existingSearchBtn.textContent = '検索'
+      }
+      if (existingTbody) {
+        existingTbody.innerHTML = `<tr><td colspan="${colCount}"><div class="empty-state">読み込みエラー: ${escapeHtml(e.message)}</div></td></tr>`
+      } else {
+        root.innerHTML = `${tabsHtml}<section class="panel"><div class="panel-body"><p class="badge badge-danger">読み込みエラー</p><p style="margin-top:8px">${escapeHtml(e.message)}</p></div></section>`
+        onTabClick(root)
+      }
+      return
+    }
+
+    if (reqSeq !== messagesReqSeq) return
+    if (messagesAbortCtrl === abortCtrl) messagesAbortCtrl = null
+
+    const itemsById = new Map()
+    for (const m of data.items) itemsById.set(String(m.id), m)
+
+    const channelFilterHtml = (state.guildId && channels.length > 0)
+      ? `<select id="msg-channel" class="select-input" style="max-width:220px">
+          <option value="">すべてのチャンネル</option>
+          ${channels.map(c => `<option value="${escapeHtml(c.id)}"${filter.channelId === c.id ? ' selected' : ''}>#${escapeHtml(c.name || c.id)}${c.ignored ? ' (除外)' : ''}</option>`).join('')}
+          ${filter.channelId && !channels.some(c => c.id === filter.channelId) ? `<option value="${escapeHtml(filter.channelId)}" selected>#${escapeHtml(filter.channelId)}</option>` : ''}
+        </select>`
+      : `<input id="msg-channel" class="text-input" style="max-width:200px" type="text" placeholder="チャンネルID (任意)" value="${escapeHtml(filter.channelId)}">`
+
+    const hasAnyFilter = Boolean(filter.q || filter.channelId || filter.authorId || filter.days || filter.matchMode !== 'contains' || filter.includeLive)
+
+    const activeFilterChips = [
+      filter.q ? `検索語: ${filter.q}` : null,
+      filter.matchMode && filter.matchMode !== 'contains' ? `一致: ${MATCH_MODE_LABEL[filter.matchMode] || filter.matchMode}` : null,
+      filter.channelId ? `チャンネル: #${channels.find(c => c.id === filter.channelId)?.name || filter.channelId}` : null,
+      filter.authorId ? `ユーザーID: ${filter.authorId}` : null,
+      filter.days ? `期間: 過去${filter.days}日` : null
+    ].filter(Boolean)
+
+    const emptyHtml = `
+      <div class="empty-state">
+        <div>該当するメッセージがありません</div>
+        ${activeFilterChips.length ? `<div class="small muted" style="margin-top:6px">現在の条件: ${activeFilterChips.map(c => badge(c, 'badge-neutral')).join(' ')}</div>` : ''}
+        <div style="margin-top:10px;display:flex;flex-wrap:wrap;justify-content:center;gap:8px">
+          ${hasAnyFilter ? '<button id="msg-empty-reset-btn" class="secondary-btn btn-sm" type="button">検索条件をすべてクリアして再表示</button>' : ''}
+          ${(!isSnap && filter.channelId && !filter.includeLive) ? '<button id="msg-empty-live-btn" class="secondary-btn btn-sm" type="button">Discord最新履歴も含めて再検索</button>' : ''}
+        </div>
       </div>`
 
-    if (tab === 'messages' || tab === 'snapshots') {
-      const data = await api(`/api/messages${qs({
-        guildId: state.guildId,
-        authorId: f.authorId,
-        q: f.q,
-        source: tab,
-        limit: 50,
-        offset: f.offset
-      })}`)
-
-      const rowsHtml = data.items.length
-        ? data.items.map(m => {
-          const isSnap = tab === 'snapshots'
-          const [dLbl, dCls] = isSnap ? (DELETED_BY_LABEL[m.deleted_by] || DELETED_BY_LABEL.unknown) : ['', '']
-          const ts = isSnap ? m.event_ts : m.ts
+    const rowsHtml = data.items.length
+      ? data.items.map(m => {
+        if (isSnap) {
+          const [dLbl, dCls] = DELETED_BY_LABEL[m.deleted_by] || DELETED_BY_LABEL.unknown
+          const actorIdPrefix = m.deleted_by === 'bot' ? 'Bot' : ((m.deleted_by === 'purge' || m.deleted_by === 'bulk') ? '実行' : 'Mod')
           return `
             <tr class="clickable" data-open-profile-guild="${escapeHtml(m.guild_id || '')}" data-open-profile-user="${escapeHtml(m.author_id || '')}">
               <td>
@@ -751,96 +1040,493 @@
                 <div>${escapeHtml(m.guild_name || m.guild_id || '—')}</div>
                 <div class="muted">#${escapeHtml(m.channel_name || m.channel_id || '不明')}</div>
               </td>
-              ${isSnap ? `<td>${badge(m.event_type === 'edited' ? '編集前' : dLbl, m.event_type === 'edited' ? 'badge-info' : dCls)}${m.moderator_id ? `<div class="user-id">Mod: ${escapeHtml(m.moderator_id)}</div>` : ''}</td>` : ''}
-              <td style="max-width:480px"><div class="msg-text">${escapeHtml((m.content || '').slice(0, 320))}</div></td>
-              <td class="mono small muted">${fmtDate(ts)}</td>
+              <td>${badge(m.event_type === 'edited' ? '編集前' : dLbl, m.event_type === 'edited' ? 'badge-info' : dCls)}${m.moderator_id ? `<div class="user-id">${actorIdPrefix}: ${escapeHtml(m.moderator_id)}</div>` : ''}</td>
+              <td style="max-width:480px"><div class="msg-text">${highlightSnippet(m.content || '', filter.q, filter.matchMode)}</div></td>
+              <td class="mono small muted">${fmtDate(m.event_ts)}</td>
             </tr>`
-        }).join('')
-        : `<tr><td colspan="${tab === 'snapshots' ? 5 : 4}"><div class="empty-state">該当するメッセージがありません</div></td></tr>`
+        }
 
-      root.innerHTML = `${tabsHtml}
-        <section class="panel">
-          <div class="filter-bar">
-            <input id="bans-q" class="text-input" type="search" placeholder="本文キーワードで検索…" value="${escapeHtml(f.q)}">
-            <input id="bans-author" class="text-input" style="max-width:220px" type="text" placeholder="ユーザーID (任意)" value="${escapeHtml(f.authorId)}">
-            <button id="bans-search-btn" class="primary-btn" type="button">検索</button>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead><tr><th>発言者</th><th>サーバー / チャンネル</th>${tab === 'snapshots' ? '<th>削除主体</th>' : ''}<th>本文</th><th>日時</th></tr></thead>
-              <tbody>${rowsHtml}</tbody>
-            </table>
-          </div>
-          ${renderPagination(data.total, data.limit, data.offset, 'bans')}
-        </section>`
-    } else {
-      const data = await api(`/api/bans${qs({
-        guildId: state.guildId,
-        status: tab,
-        q: f.q,
-        limit: 50,
-        offset: f.offset
-      })}`)
-
-      const rowsHtml = data.items.length
-        ? data.items.map(p => `
-          <tr class="clickable" data-open-profile-guild="${escapeHtml(p.guild_id)}" data-open-profile-user="${escapeHtml(p.user_id)}">
-            <td>
-              <div class="user-cell">
-                ${avatarHtml(p.avatar_url, p.username)}
-                <div class="user-meta">
-                  <span class="user-name truncate">${escapeHtml(userDisplayName(p))}</span>
-                  <span class="user-id">${escapeHtml(p.user_id)}${p.username ? ` (@${escapeHtml(p.username)})` : ''}</span>
-                </div>
+        const isOld = m.ts ? (Date.now() - Date.parse(m.ts)) >= BULK_AGE_MS : false
+        const canDelete = Boolean(m.channel_id)
+        const jumpUrl = (m.guild_id && m.channel_id && m.id)
+          ? `https://discord.com/channels/${encodeURIComponent(m.guild_id)}/${encodeURIComponent(m.channel_id)}/${encodeURIComponent(m.id)}`
+          : ''
+        const attachCount = Array.isArray(m.attachment_urls) ? m.attachment_urls.length : 0
+        return `
+          <tr>
+            <td style="width:36px">
+              <input type="checkbox" class="msg-checkbox" data-msg-select="${escapeHtml(m.id)}" ${canDelete ? '' : 'disabled title="チャンネルID不明のため削除不可"'}>
+            </td>
+            <td class="clickable" data-open-profile-guild="${escapeHtml(m.guild_id || '')}" data-open-profile-user="${escapeHtml(m.author_id || '')}">
+              <div class="user-meta">
+                <span class="user-name">${escapeHtml(m.author_global_name || m.author_username || m.author_id)}</span>
+                <span class="user-id">${escapeHtml(m.author_id)}</span>
               </div>
             </td>
-            <td class="small">${escapeHtml(p.guild_name || p.guild_id)}</td>
+            <td class="small">
+              <div>${escapeHtml(m.guild_name || m.guild_id || '—')}</div>
+              <div class="muted">#${escapeHtml(m.channel_name || m.channel_id || '不明')}${m.from_live_scan ? ` ${badge('Discord直接取得', 'badge-info')}` : ''}</div>
+            </td>
+            <td style="max-width:460px">
+              <div class="msg-text">${highlightSnippet(m.content || '', filter.q, filter.matchMode) || '<span class="muted">（本文なし）</span>'}</div>
+              ${attachCount > 0 ? `<div style="margin-top:4px">${badge(`添付 ${attachCount}件`, 'badge-neutral')}</div>` : ''}
+            </td>
+            <td class="mono small muted">
+              <div>${fmtDate(m.ts)}</div>
+              ${isOld ? `<div style="margin-top:4px">${badge('14日超', 'badge-warn')}</div>` : ''}
+            </td>
             <td>
-              <div style="display:flex;flex-wrap:wrap;gap:4px">
-                ${statusBadge(p.status)}
-                ${p.other_banned_guilds > 0 ? badge(`他鯖BAN ${p.other_banned_guilds}`, 'badge-danger') : ''}
-                ${p.status === 'banned' && p.other_active_guilds > 0 ? badge(`別鯖に在籍中 ${p.other_active_guilds}`, 'badge-warn') : ''}
-                ${p.alert_count > 0 ? badge(`アラート ${p.alert_count}`, 'badge-info') : ''}
+              <div class="row-actions">
+                ${jumpUrl ? `<a class="ghost-btn btn-sm" href="${jumpUrl}" target="_blank" rel="noopener noreferrer">開く</a>` : ''}
+                <button class="danger-btn btn-sm" type="button" data-delete-msg="${escapeHtml(m.id)}" ${canDelete ? '' : 'disabled title="チャンネルID不明のため削除不可"'}>削除</button>
               </div>
             </td>
-            <td class="small" style="max-width:280px"><div class="truncate">${escapeHtml(p.moderation_reason || '—')}</div></td>
-            <td class="mono small muted">${fmtDate(p.account_created_at)}</td>
-            <td class="mono small muted">${fmtDate(p.status_at || p.joined_at || p.updated_at)}</td>
-          </tr>`).join('')
-        : '<tr><td colspan="6"><div class="empty-state">該当するユーザーがありません</div></td></tr>'
+          </tr>`
+      }).join('')
+      : `<tr><td colspan="${colCount}">${emptyHtml}</td></tr>`
 
-      root.innerHTML = `${tabsHtml}
-        <section class="panel">
-          <div class="filter-bar">
-            <input id="bans-q" class="text-input" type="search" placeholder="ユーザー名 / ID / 招待コード / 処罰理由で検索…" value="${escapeHtml(f.q)}">
-            <button id="bans-search-btn" class="primary-btn" type="button">検索</button>
+    const canPurgeWord = Boolean(filter.q)
+    const purgeHint = !filter.q
+      ? '単語を入力すると一括削除できます'
+      : (!state.guildId ? '全サーバー対象（確認画面で対象内訳を確認できます）' : '')
+
+    const liveToggleHtml = (!isSnap && filter.channelId)
+      ? `<label class="msg-select-label" title="DBに未保存の最新メッセージもDiscordから直接取得して検索します（最大500件）">
+          <input type="checkbox" id="msg-include-live" class="msg-checkbox"${filter.includeLive ? ' checked' : ''}>
+          <span>Discord最新履歴も含める</span>
+        </label>`
+      : ''
+
+    const hitLabel = (data.totalExact === false && data.hasMore)
+      ? `${fmtNum(data.total)}+`
+      : fmtNum(data.total)
+
+    const actionBarHtml = isSnap
+      ? ''
+      : `
+        <div class="msg-action-bar">
+          <div class="msg-action-group">
+            <label class="msg-select-label">
+              <input type="checkbox" id="msg-select-all" class="msg-checkbox">
+              <span>表示中を全選択</span>
+            </label>
+            <button id="msg-delete-selected-btn" class="danger-btn btn-sm" type="button" disabled>選択した 0 件を削除</button>
+            <span class="small muted">ヒット: <strong class="mono">${hitLabel}</strong> 件${data.liveScanned ? '（Discord最新履歴含む）' : ''}</span>
           </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead><tr><th>ユーザー</th><th>サーバー</th><th>状態・横断フラグ</th><th>理由</th><th>アカウント作成</th><th>更新/処罰日時</th></tr></thead>
-              <tbody>${rowsHtml}</tbody>
-            </table>
+          <div class="msg-action-group">
+            ${liveToggleHtml}
+            ${purgeHint ? `<span id="msg-purge-hint" class="purge-hint">${escapeHtml(purgeHint)}</span>` : '<span id="msg-purge-hint" class="purge-hint"></span>'}
+            <select id="msg-purge-limit" class="select-input" style="width:auto" aria-label="一括削除の上限件数">
+              <option value="25"${Number(filter.purgeLimit) === 25 ? ' selected' : ''}>最大 25件</option>
+              <option value="50"${Number(filter.purgeLimit) === 50 || !filter.purgeLimit ? ' selected' : ''}>最大 50件</option>
+              <option value="100"${Number(filter.purgeLimit) === 100 ? ' selected' : ''}>最大 100件</option>
+            </select>
+            <button id="msg-purge-word-btn" class="danger-btn btn-sm" type="button"${canPurgeWord ? '' : ' disabled'}>検索単語で一括削除</button>
           </div>
-          ${renderPagination(data.total, data.limit, data.offset, 'bans')}
-        </section>`
+        </div>`
+
+    const idxStatus = data.searchIndex || null
+    const progressSuffix = idxStatus?.building
+      ? `（${escapeHtml(idxStatus.buildingIndex || 'messages')}${idxStatus.progressPct != null ? `: ${idxStatus.progressPct}%` : ''}）`
+      : ''
+    let searchNoticeHtml = ''
+    if (!isSnap && data.fallbackDays) {
+      searchNoticeHtml = `<div class="small" style="padding:8px 14px;border-bottom:1px solid var(--border);background:rgba(245,158,11,0.12);color:var(--text)">${badge(`直近 ${data.fallbackDays} 日に自動フォールバック`, 'badge-warn')} 全期間の検索がタイムアウトしたため直近 ${fmtNum(data.fallbackDays)} 日間から表示しています。${idxStatus?.building ? `現在、高速検索インデックスを構築中${progressSuffix}のため、完了後は全期間が高速に検索できます。` : '期間・チャンネルを絞るとさらに高速に検索できます。'}</div>`
+    } else if (!isSnap && idxStatus?.building && !idxStatus.ready) {
+      searchNoticeHtml = `<div class="small muted" style="padding:8px 14px;border-bottom:1px solid var(--border);background:rgba(59,130,246,0.08)">${badge('検索インデックス構築中', 'badge-info')} バックグラウンドで高速検索インデックスを構築しています${progressSuffix}。${idxStatus.trgmReady ? '3文字以上は既に高速検索に対応済みです（2文字用を仕上げ中）。' : '完了すると全期間の検索が大幅に高速化されます。'}</div>`
     }
 
-    root.querySelectorAll('[data-bans-tab]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        state.bansTab = btn.dataset.bansTab
-        state.bansFilter.offset = 0
-        renderBans(root)
+    root.innerHTML = `${tabsHtml}
+      <section class="panel">
+        <div class="filter-bar">
+          <input id="msg-q" class="text-input" type="search" placeholder="本文の単語・フレーズで検索…" value="${escapeHtml(filter.q)}">
+          <select id="msg-match-mode" class="select-input" style="max-width:140px" aria-label="一致方式">
+            <option value="contains"${filter.matchMode === 'contains' ? ' selected' : ''}>部分一致</option>
+            <option value="word"${filter.matchMode === 'word' ? ' selected' : ''}>単語一致</option>
+            <option value="exact"${filter.matchMode === 'exact' ? ' selected' : ''}>完全一致</option>
+          </select>
+          ${channelFilterHtml}
+          <input id="msg-author" class="text-input" style="max-width:200px" type="text" placeholder="ユーザーID (任意)" value="${escapeHtml(filter.authorId)}">
+          <select id="msg-days" class="select-input" style="max-width:145px" aria-label="対象期間">
+            <option value=""${!filter.days ? ' selected' : ''}>全期間</option>
+            <option value="1"${String(filter.days) === '1' ? ' selected' : ''}>過去 24時間</option>
+            <option value="7"${String(filter.days) === '7' ? ' selected' : ''}>過去 7日</option>
+            <option value="14"${String(filter.days) === '14' ? ' selected' : ''}>過去 14日</option>
+            <option value="30"${String(filter.days) === '30' ? ' selected' : ''}>過去 30日</option>
+            <option value="90"${String(filter.days) === '90' ? ' selected' : ''}>過去 90日</option>
+          </select>
+          <button id="msg-search-btn" class="primary-btn" type="button">検索</button>
+          ${hasAnyFilter ? '<button id="msg-reset-btn" class="ghost-btn" type="button">クリア</button>' : ''}
+        </div>
+        ${actionBarHtml}
+        ${searchNoticeHtml}
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                ${isSnap ? '' : '<th style="width:36px"></th>'}
+                <th>発言者</th>
+                <th>サーバー / チャンネル</th>
+                ${isSnap ? '<th>削除主体</th>' : ''}
+                <th>本文</th>
+                <th>日時</th>
+                ${isSnap ? '' : '<th>操作</th>'}
+              </tr>
+            </thead>
+            <tbody id="msg-table-body">${rowsHtml}</tbody>
+          </table>
+        </div>
+        ${renderPagination(data.total, data.limit, data.offset, pageKey, { hasMore: data.hasMore ?? null, totalExact: data.totalExact !== false })}
+      </section>`
+
+    onTabClick(root)
+
+    const resetFilters = () => {
+      filter.q = ''
+      filter.matchMode = 'contains'
+      filter.channelId = ''
+      filter.authorId = ''
+      filter.days = ''
+      filter.includeLive = false
+      filter.offset = 0
+      reload()
+    }
+
+    const runSearch = () => {
+      filter.q = $('msg-q').value.trim()
+      filter.matchMode = $('msg-match-mode').value || 'contains'
+      filter.channelId = $('msg-channel').value.trim()
+      filter.authorId = $('msg-author').value.trim()
+      filter.days = $('msg-days').value
+      if (!filter.channelId) filter.includeLive = false
+      filter.offset = 0
+      reload()
+    }
+
+    $('msg-search-btn').addEventListener('click', runSearch)
+    bindClearableSearch($('msg-q'), () => filter.q, runSearch)
+    bindClearableSearch($('msg-author'), () => filter.authorId, runSearch)
+    if ($('msg-channel').tagName === 'INPUT') {
+      bindClearableSearch($('msg-channel'), () => filter.channelId, runSearch)
+    } else {
+      $('msg-channel').addEventListener('change', runSearch)
+    }
+    $('msg-match-mode').addEventListener('change', runSearch)
+    $('msg-days').addEventListener('change', runSearch)
+    if ($('msg-reset-btn')) $('msg-reset-btn').addEventListener('click', resetFilters)
+    if ($('msg-empty-reset-btn')) $('msg-empty-reset-btn').addEventListener('click', resetFilters)
+    if ($('msg-empty-live-btn')) {
+      $('msg-empty-live-btn').addEventListener('click', () => {
+        filter.includeLive = true
+        filter.offset = 0
+        reload()
       })
+    }
+
+    if (!isSnap) {
+      if ($('msg-include-live')) {
+        $('msg-include-live').addEventListener('change', e => {
+          filter.includeLive = Boolean(e.target.checked)
+          filter.offset = 0
+          reload()
+        })
+      }
+
+      const purgeWordBtn = $('msg-purge-word-btn')
+      const purgeHintEl = $('msg-purge-hint')
+      $('msg-q').addEventListener('input', () => {
+        const typed = $('msg-q').value.trim()
+        purgeWordBtn.disabled = !typed
+        if (purgeHintEl) {
+          purgeHintEl.textContent = !typed
+            ? '単語を入力すると一括削除できます'
+            : (!state.guildId ? '全サーバー対象（確認画面で対象内訳を確認できます）' : '')
+        }
+      })
+
+      const selectedIds = new Set()
+      const rowCheckboxes = [...root.querySelectorAll('[data-msg-select]:not(:disabled)')]
+      const selectAllEl = $('msg-select-all')
+      const deleteSelectedBtn = $('msg-delete-selected-btn')
+
+      const updateSelectionUi = () => {
+        const count = selectedIds.size
+        deleteSelectedBtn.textContent = `選択した ${count} 件を削除`
+        deleteSelectedBtn.disabled = count === 0
+        if (rowCheckboxes.length === 0) {
+          selectAllEl.checked = false
+          selectAllEl.indeterminate = false
+        } else {
+          selectAllEl.checked = count === rowCheckboxes.length
+          selectAllEl.indeterminate = count > 0 && count < rowCheckboxes.length
+        }
+      }
+
+      rowCheckboxes.forEach(cb => {
+        cb.addEventListener('change', () => {
+          const id = cb.dataset.msgSelect
+          if (cb.checked) selectedIds.add(id)
+          else selectedIds.delete(id)
+          updateSelectionUi()
+        })
+      })
+
+      selectAllEl.addEventListener('change', () => {
+        selectedIds.clear()
+        rowCheckboxes.forEach(cb => {
+          cb.checked = selectAllEl.checked
+          if (selectAllEl.checked) selectedIds.add(cb.dataset.msgSelect)
+        })
+        updateSelectionUi()
+      })
+
+      $('msg-purge-limit').addEventListener('change', e => {
+        filter.purgeLimit = Number(e.target.value) || 50
+      })
+
+      root.querySelectorAll('[data-delete-msg]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const item = itemsById.get(btn.dataset.deleteMsg)
+          if (!item) return
+          confirmDeleteMessages([item], {
+            title: 'メッセージの削除を確認',
+            highlightQuery: filter.q,
+            matchMode: filter.matchMode,
+            onDeleted: reload
+          })
+        })
+      })
+
+      deleteSelectedBtn.addEventListener('click', () => {
+        const items = [...selectedIds].map(id => itemsById.get(id)).filter(Boolean)
+        if (!items.length) return
+        confirmDeleteMessages(items, {
+          title: `選択した ${fmtNum(items.length)} 件の削除を確認`,
+          highlightQuery: filter.q,
+          matchMode: filter.matchMode,
+          onDeleted: reload
+        })
+      })
+
+      purgeWordBtn.addEventListener('click', async () => {
+        const word = ($('msg-q')?.value || filter.q || '').trim()
+        if (!word) return
+        const origText = purgeWordBtn.textContent
+        purgeWordBtn.disabled = true
+        purgeWordBtn.textContent = '集計中…'
+        try {
+          const purgeLimit = Number($('msg-purge-limit').value) || 50
+          const channelId = ($('msg-channel')?.value || '').trim() || null
+          const authorId = ($('msg-author')?.value || '').trim() || null
+          const daysVal = $('msg-days')?.value || ''
+          const matchMode = $('msg-match-mode')?.value || 'contains'
+          const targetGuildId = state.guildId || (state.guilds.length === 1 ? state.guilds[0]?.id : null)
+          if (!targetGuildId) {
+            toast('誤削除防止のため、上部のサーバー選択から削除対象サーバーを選択してください', 'warn')
+            return
+          }
+          filter.purgeLimit = purgeLimit
+          const payload = {
+            guildId: targetGuildId,
+            word,
+            channelId,
+            authorId,
+            days: daysVal ? Number(daysVal) : null,
+            matchMode,
+            limit: purgeLimit,
+            includeLive: Boolean(channelId && filter.includeLive)
+          }
+          const preview = await api('/api/messages/purge', {
+            method: 'POST',
+            body: { ...payload, dryRun: true }
+          })
+          if (!preview.targetCount) {
+            toast('削除対象のメッセージが見つかりませんでした', 'warn')
+            return
+          }
+          const guildChips = (!state.guildId && Array.isArray(preview.guildBreakdown) && preview.guildBreakdown.length > 0)
+            ? preview.guildBreakdown.slice(0, 10).map(g => badge(`${g.guildName || g.guildID} (${g.count}件)`, 'badge-info')).join(' ')
+            : ''
+          const chChips = (preview.channelBreakdown || [])
+            .slice(0, 12)
+            .map(c => badge(`#${c.channelName || c.channelID} (${c.count}件)`, 'badge-neutral'))
+            .join(' ')
+          const bodyHtml = `
+            <div class="modal-warning-box">
+              <strong>単語「${escapeHtml(preview.word)}」（${escapeHtml(MATCH_MODE_LABEL[preview.matchMode] || preview.matchMode)}）に一致する ${fmtNum(preview.targetCount)}件 を Discord から削除します。</strong>
+              この操作は取り消せません（削除前スナップショットはモデレーション用に保持されます）。
+              ${preview.truncated ? `<div style="margin-top:6px">${preview.totalExact === false ? `<strong>${fmtNum(preview.total)}件以上</strong>` : `全 <strong>${fmtNum(preview.total)}件</strong>`} ヒットしましたが、安全上限（${fmtNum(purgeLimit)}件）により新しい順に ${fmtNum(preview.targetCount)}件 のみ削除されます。</div>` : ''}
+              ${preview.oldMessageCount > 0 ? `<div style="margin-top:6px">※ うち <strong>${fmtNum(preview.oldMessageCount)}件</strong> は14日以上前のため、1件ずつ削除され時間がかかる場合があります。</div>` : ''}
+            </div>
+            ${guildChips ? `<div><div class="small muted" style="margin-bottom:6px">対象サーバー内訳</div><div style="display:flex;flex-wrap:wrap;gap:6px">${guildChips}</div></div>` : ''}
+            ${chChips ? `<div><div class="small muted" style="margin-bottom:6px">対象チャンネル内訳</div><div style="display:flex;flex-wrap:wrap;gap:6px">${chChips}</div></div>` : ''}
+            <div>
+              <div class="small muted" style="margin-bottom:6px">削除対象プレビュー（最新 ${Math.min((preview.preview || []).length, 10)} 件）</div>
+              <div class="modal-preview-list">
+                ${(preview.preview || []).map(m => `
+                  <div class="msg-item">
+                    <div class="msg-head">
+                      <span><strong>${escapeHtml(m.author_global_name || m.author_username || m.author_id)}</strong> · #${escapeHtml(m.channel_name || m.channel_id || '不明')}</span>
+                      <span class="mono">${fmtDate(m.ts)}</span>
+                    </div>
+                    <div class="msg-text">${highlightSnippet(m.content || '（本文なし）', preview.word, preview.matchMode, 160)}</div>
+                  </div>`).join('')}
+              </div>
+            </div>
+            <div class="field-group">
+              <label for="modal-purge-reason" class="field-label">監査ログの理由（任意）</label>
+              <input id="modal-purge-reason" class="text-input" type="text" maxlength="200" placeholder="例: 禁止ワード一括削除">
+            </div>`
+
+          openConfirmModal({
+            title: `「${preview.word}」の一括削除を確認`,
+            subtitle: `対象 ${fmtNum(preview.targetCount)}件 / 全ヒット ${fmtNum(preview.total)}${preview.totalExact === false ? '+' : ''}件`,
+            bodyHtml,
+            confirmLabel: `${fmtNum(preview.targetCount)}件を一括削除`,
+            onConfirm: async () => {
+              const reason = ($('modal-purge-reason')?.value || '').trim()
+              const res = await api('/api/messages/purge', {
+                method: 'POST',
+                body: { ...payload, dryRun: false, reason }
+              })
+              const t = formatDeleteResultToast(res)
+              toast(t.text, t.kind)
+              filter.q = word
+              filter.offset = 0
+              await reload()
+            }
+          })
+        } catch (e) {
+          toast(`プレビュー取得失敗: ${e.message}`, 'error')
+        } finally {
+          purgeWordBtn.disabled = !($('msg-q')?.value || filter.q || '').trim()
+          purgeWordBtn.textContent = origText
+        }
+      })
+    }
+
+    bindPagination(root, pageKey, offset => { filter.offset = offset; reload() })
+    bindCommonClicks(root)
+  }
+
+  async function renderMessagesPage (root) {
+    const tab = state.messagesTab
+    const tabsHtml = `
+      <div class="subtabs">
+        <button class="subtab-btn ${tab === 'messages' ? 'active' : ''}" data-messages-tab="messages" type="button">保存メッセージ検索・削除</button>
+        <button class="subtab-btn ${tab === 'snapshots' ? 'active' : ''}" data-messages-tab="snapshots" type="button">削除・編集スナップショット</button>
+      </div>`
+
+    await renderMessagesPanel(root, {
+      tab,
+      filter: state.messagesFilter,
+      tabsHtml,
+      pageKey: 'messages',
+      reload: () => renderMessagesPage(root),
+      onTabClick: container => {
+        container.querySelectorAll('[data-messages-tab]').forEach(btn => {
+          btn.addEventListener('click', () => {
+            state.messagesTab = btn.dataset.messagesTab
+            state.messagesFilter.offset = 0
+            renderMessagesPage(root)
+          })
+        })
+      }
     })
+  }
+
+  async function renderBans (root) {
+    const tab = state.bansTab
+    const f = state.bansFilter
+    const tabsHtml = `
+      <div class="subtabs">
+        <button class="subtab-btn ${tab === 'banned' ? 'active' : ''}" data-bans-tab="banned" type="button">BAN済み一覧</button>
+        <button class="subtab-btn ${tab === 'flagged' ? 'active' : ''}" data-bans-tab="flagged" type="button">要注意（BAN/キック/制限）</button>
+        <button class="subtab-btn ${tab === 'all' ? 'active' : ''}" data-bans-tab="all" type="button">全メンバープロフィール</button>
+        <button class="subtab-btn ${tab === 'messages' ? 'active' : ''}" data-bans-tab="messages" type="button">保存メッセージ検索</button>
+        <button class="subtab-btn ${tab === 'snapshots' ? 'active' : ''}" data-bans-tab="snapshots" type="button">削除・編集スナップショット</button>
+      </div>`
+
+    const bindBansTabs = container => {
+      container.querySelectorAll('[data-bans-tab]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.bansTab = btn.dataset.bansTab
+          state.bansFilter.offset = 0
+          renderBans(root)
+        })
+      })
+    }
+
+    if (tab === 'messages' || tab === 'snapshots') {
+      await renderMessagesPanel(root, {
+        tab,
+        filter: f,
+        tabsHtml,
+        pageKey: 'bans',
+        reload: () => renderBans(root),
+        onTabClick: bindBansTabs
+      })
+      return
+    }
+
+    const data = await api(`/api/bans${qs({
+      guildId: state.guildId,
+      status: tab,
+      q: f.q,
+      limit: 50,
+      offset: f.offset
+    })}`)
+
+    const rowsHtml = data.items.length
+      ? data.items.map(p => `
+        <tr class="clickable" data-open-profile-guild="${escapeHtml(p.guild_id)}" data-open-profile-user="${escapeHtml(p.user_id)}">
+          <td>
+            <div class="user-cell">
+              ${avatarHtml(p.avatar_url, p.username)}
+              <div class="user-meta">
+                <span class="user-name truncate">${escapeHtml(userDisplayName(p))}</span>
+                <span class="user-id">${escapeHtml(p.user_id)}${p.username ? ` (@${escapeHtml(p.username)})` : ''}</span>
+              </div>
+            </div>
+          </td>
+          <td class="small">${escapeHtml(p.guild_name || p.guild_id)}</td>
+          <td>
+            <div style="display:flex;flex-wrap:wrap;gap:4px">
+              ${statusBadge(p.status)}
+              ${p.other_banned_guilds > 0 ? badge(`他鯖BAN ${p.other_banned_guilds}`, 'badge-danger') : ''}
+              ${p.status === 'banned' && p.other_active_guilds > 0 ? badge(`別鯖に在籍中 ${p.other_active_guilds}`, 'badge-warn') : ''}
+              ${p.alert_count > 0 ? badge(`アラート ${p.alert_count}`, 'badge-info') : ''}
+            </div>
+          </td>
+          <td class="small" style="max-width:280px"><div class="truncate">${escapeHtml(p.moderation_reason || '—')}</div></td>
+          <td class="mono small muted">${fmtDate(p.account_created_at)}</td>
+          <td class="mono small muted">${fmtDate(p.status_at || p.joined_at || p.updated_at)}</td>
+        </tr>`).join('')
+      : '<tr><td colspan="6"><div class="empty-state">該当するユーザーがありません</div></td></tr>'
+
+    root.innerHTML = `${tabsHtml}
+      <section class="panel">
+        <div class="filter-bar">
+          <input id="bans-q" class="text-input" type="search" placeholder="ユーザー名 / ID / 招待コード / 処罰理由で検索…" value="${escapeHtml(f.q)}">
+          <button id="bans-search-btn" class="primary-btn" type="button">検索</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>ユーザー</th><th>サーバー</th><th>状態・横断フラグ</th><th>理由</th><th>アカウント作成</th><th>更新/処罰日時</th></tr></thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+        ${renderPagination(data.total, data.limit, data.offset, 'bans')}
+      </section>`
+
+    bindBansTabs(root)
     const runSearch = () => {
       state.bansFilter.q = $('bans-q').value.trim()
-      if ($('bans-author')) state.bansFilter.authorId = $('bans-author').value.trim()
       state.bansFilter.offset = 0
       renderBans(root)
     }
     $('bans-search-btn').addEventListener('click', runSearch)
-    $('bans-q').addEventListener('keydown', e => { if (e.key === 'Enter') runSearch() })
-    if ($('bans-author')) $('bans-author').addEventListener('keydown', e => { if (e.key === 'Enter') runSearch() })
+    bindClearableSearch($('bans-q'), () => state.bansFilter.q, runSearch)
     bindPagination(root, 'bans', offset => { state.bansFilter.offset = offset; renderBans(root) })
     bindCommonClicks(root)
   }
@@ -851,6 +1537,10 @@
     try {
       const detail = await api(`/api/profiles/${encodeURIComponent(guildId)}/${encodeURIComponent(userId)}`)
       const p = detail.profile || detail.guildMemberships[0] || {}
+      const profileMsgMap = new Map()
+      for (const m of detail.messages) {
+        if (m.id) profileMsgMap.set(String(m.id), { ...m, guild_id: m.guild_id || guildId, author_id: userId, author_global_name: p.global_name, author_username: p.username })
+      }
       const html = `
         <div class="drawer-section">
           <div class="user-cell" style="margin-bottom:12px">
@@ -921,16 +1611,37 @@
 : ''}
 
         <div class="drawer-section">
-          <h3 class="drawer-section-title">最近の保存メッセージ (${detail.messages.length})</h3>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+            <h3 class="drawer-section-title" style="margin:0">最近の保存メッセージ (${detail.messages.length})</h3>
+            <button id="profile-search-messages-btn" class="secondary-btn btn-sm" type="button">このユーザーの発言を検索・削除</button>
+          </div>
           <div class="msg-list">
             ${detail.messages.slice(0, 20).map(m => `
-              <div class="msg-item"><div class="msg-head"><span>#${escapeHtml(m.channel_name || m.channel_id || '不明')}</span><span class="mono">${fmtDate(m.ts)}</span></div><div class="msg-text">${escapeHtml(m.content || '（添付のみ）')}</div></div>`).join('') || '<div class="small muted">保存メッセージなし</div>'}
+              <div class="msg-item"><div class="msg-head"><span>#${escapeHtml(m.channel_name || m.channel_id || '不明')}</span><span class="row-actions"><span class="mono">${fmtDate(m.ts)}</span>${m.id && m.channel_id ? `<button class="danger-btn btn-sm" type="button" data-profile-delete-msg="${escapeHtml(m.id)}">削除</button>` : ''}</span></div><div class="msg-text">${escapeHtml(m.content || '（添付のみ）')}</div></div>`).join('') || '<div class="small muted">保存メッセージなし</div>'}
           </div>
         </div>
       `
       openDrawer(`ユーザー調査 · ${userDisplayName(p)}`, `ID: ${userId}`, html)
       const body = $('drawer-body')
       body.querySelectorAll('[data-copy]').forEach(btn => btn.addEventListener('click', () => copyText(btn.dataset.copy)))
+      body.querySelectorAll('[data-profile-delete-msg]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const item = profileMsgMap.get(btn.dataset.profileDeleteMsg)
+          if (!item) return
+          confirmDeleteMessages([item], {
+            title: 'メッセージの削除を確認',
+            onDeleted: () => openProfileDrawer(guildId, userId)
+          })
+        })
+      })
+      if ($('profile-search-messages-btn')) {
+        $('profile-search-messages-btn').addEventListener('click', () => {
+          state.messagesTab = 'messages'
+          state.messagesFilter = { q: '', authorId: String(userId), channelId: '', days: '', matchMode: 'contains', includeLive: false, purgeLimit: 50, offset: 0 }
+          closeDrawer()
+          navigate('messages')
+        })
+      }
       bindCommonClicks(body)
     } catch (e) {
       openDrawer(`ユーザー調査 ${userId}`, 'エラー', `<div class="empty-state">${escapeHtml(e.message)}</div>`)
@@ -1082,8 +1793,8 @@
     $('mentions-status').addEventListener('change', apply)
     $('mentions-kind').addEventListener('change', apply)
     $('mentions-apply').addEventListener('click', apply)
-    $('mentions-q').addEventListener('keydown', e => { if (e.key === 'Enter') apply() })
-    $('mentions-model').addEventListener('keydown', e => { if (e.key === 'Enter') apply() })
+    bindClearableSearch($('mentions-q'), () => state.mentionsFilter.q, apply)
+    bindClearableSearch($('mentions-model'), () => state.mentionsFilter.model, apply)
     bindPagination(root, 'mentions', offset => { state.mentionsFilter.offset = offset; renderMentions(root) })
     bindCommonClicks(root)
   }
@@ -1273,7 +1984,7 @@
               ${data.items.map((v, idx) => {
                 const url = safeUrl(v.url)
                 return `<tr class="clickable" data-open-video="${idx}">
-                  <td style="max-width:300px"><div>${url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()"><strong>${escapeHtml(v.title || v.video_id)}</strong></a>` : `<strong>${escapeHtml(v.title || v.video_id)}</strong>`}</div><div class="small muted">${escapeHtml(v.channel_title || '外部チャンネル')} · <span class="mono">${escapeHtml(v.video_id)}</span></div></td>
+                  <td style="max-width:300px"><div>${url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(v.title || v.video_id)}</strong></a>` : `<strong>${escapeHtml(v.title || v.video_id)}</strong>`}</div><div class="small muted">${escapeHtml(v.channel_title || '外部チャンネル')} · <span class="mono">${escapeHtml(v.video_id)}</span></div></td>
                   <td>${v.has_summary ? badge('要約済', 'badge-ok') : badge('未要約', 'badge-neutral')}</td>
                   <td class="small" style="max-width:420px"><div class="truncate">${escapeHtml((v.summary || '—').slice(0, 140))}</div></td>
                   <td class="mono small muted">${fmtDate(v.published_at || v.scheduled_start)}</td>
@@ -1319,11 +2030,12 @@
       renderKnowledge(root)
     }
     if ($('k-apply')) $('k-apply').addEventListener('click', apply)
-    if ($('k-q')) $('k-q').addEventListener('keydown', e => { if (e.key === 'Enter') apply() })
+    bindClearableSearch($('k-q'), () => state.knowledgeFilter.q, apply)
     if ($('k-source')) $('k-source').addEventListener('change', apply)
     if ($('k-summary')) $('k-summary').addEventListener('change', apply)
     root.querySelectorAll('[data-open-video]').forEach(row => {
-      row.addEventListener('click', () => {
+      row.addEventListener('click', event => {
+        if (event.target?.closest?.('a')) return
         const v = (root._videos || [])[Number(row.dataset.openVideo)]
         if (!v) return
         const url = safeUrl(v.url)
@@ -1468,6 +2180,7 @@
             ${switchRow('set-log-bots', 'Botの操作を監査ログに記録', '他Botのメッセージ削除や操作もログ出力対象にする', s.logBots)}
             ${switchRow('set-yt-events', 'YouTube配信イベント自動作成', 'フォロー中チャンネルの配信予定をDiscordイベントに自動登録', s.youtubeLiveEvents)}
             ${switchRow('set-debug-footer', '応答デバッグフッター', 'メンション返信の末尾にモデル名・トークン数を表示', s.debugFooter)}
+            ${switchRow('set-congestion-fast-reply', '混雑時にFlex・深い思考を解除して即答', 'AI混雑（429/503）で再試行待ちが発生したとき、Flex推論と深い思考をやめて通常モード・最小思考ですぐ返答します', s.congestionFastReply !== false)}
             ${switchRow('set-token-unlimited', 'トークン上限を無制限にする', 'メンバーごとの5時間/週間トークン制限を免除', s.tokenLimits.unlimited)}
 
             <div class="setting-row">
@@ -1518,42 +2231,46 @@
           <span class="small muted">BOT 未加入サーバーのタグも Discord API 経由で検知・ランダム遅延でロール付与または通知</span>
         </div>
         <div class="panel-body">
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px;padding-bottom:14px;border-bottom:1px solid var(--border);align-items:end">
-            <label class="field-group">
-              <span class="field-label">照合方式</span>
+          <div id="tagrule-edit-banner" class="edit-banner hidden">
+            <span id="tagrule-edit-label">ルールを編集中</span>
+            <button id="cancel-tagrule-edit-btn" class="secondary-btn btn-sm" type="button">編集をキャンセル</button>
+          </div>
+          <div class="form-grid" style="margin-bottom:14px;padding-bottom:14px;border-bottom:1px solid var(--border)">
+            <div class="field-group">
+              <label class="field-label" for="tagrule-match-type">照合方式</label>
               <select id="tagrule-match-type" class="select-input">
                 <option value="guild_id">サーバーID一致 (guild_id)</option>
                 <option value="tag_text">タグ文字列一致 (tag_text)</option>
               </select>
-            </label>
-            <label class="field-group">
-              <span class="field-label">対象サーバーID / タグ文字列</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tagrule-match-value">対象サーバーID / タグ文字列</label>
               <input id="tagrule-match-value" class="text-input mono" type="text" placeholder="例: 123456789012345678">
-            </label>
-            <label class="field-group">
-              <span class="field-label">検知時アクション</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tagrule-action">検知時アクション</label>
               <select id="tagrule-action" class="select-input">
                 <option value="role">ランダム遅延後にロール付与 (role)</option>
                 <option value="alert">要注意記録＋通知のみ (alert)</option>
               </select>
-            </label>
-            <label class="field-group">
-              <span class="field-label">付与ロールID（action=role時）</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tagrule-role-id">付与ロールID（role時）</label>
               <input id="tagrule-role-id" class="text-input mono" type="text" placeholder="15〜22桁のロールID">
-            </label>
-            <label class="field-group">
+            </div>
+            <div class="field-group">
               <span class="field-label">遅延 最小〜最大（秒）</span>
-              <div style="display:flex;gap:6px;align-items:center">
-                <input id="tagrule-delay-min" class="text-input mono" type="number" min="0" max="86400" value="30" style="width:86px">
+              <div class="range-inputs">
+                <input id="tagrule-delay-min" class="text-input mono" type="number" min="0" max="86400" value="30" aria-label="最小遅延秒数">
                 <span class="muted">〜</span>
-                <input id="tagrule-delay-max" class="text-input mono" type="number" min="0" max="86400" value="300" style="width:86px">
+                <input id="tagrule-delay-max" class="text-input mono" type="number" min="0" max="86400" value="300" aria-label="最大遅延秒数">
               </div>
-            </label>
-            <label class="field-group">
-              <span class="field-label">メモ（任意）</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tagrule-note">メモ（任意）</label>
               <input id="tagrule-note" class="text-input" type="text" maxlength="200" placeholder="荒らし拠点タグ等">
-            </label>
-            <div>
+            </div>
+            <div class="field-group">
               <button id="add-tagrule-btn" class="primary-btn" type="button" style="width:100%">ルールを追加 / 更新</button>
             </div>
           </div>
@@ -1575,7 +2292,10 @@
                       </label>
                     </td>
                     <td>
-                      <button class="danger-btn btn-sm" type="button" data-delete-tagrule="${escapeHtml(r.id)}">削除</button>
+                      <div class="action-group">
+                        <button class="secondary-btn btn-sm" type="button" data-edit-tagrule="${escapeHtml(r.id)}">編集</button>
+                        <button class="danger-btn btn-sm" type="button" data-delete-tagrule="${escapeHtml(r.id)}">削除</button>
+                      </div>
                     </td>
                   </tr>`).join('') || '<tr><td colspan="7"><div class="empty-state">このサーバーのサーバータグ監視ルールはまだ登録されていません</div></td></tr>'}
               </tbody>
@@ -1608,38 +2328,38 @@
         </div>
         <div class="panel-body">
           <p class="small muted" style="margin-top:0;margin-bottom:12px">Discord 認証トークンの大量投下によるサーバー凍結荒らしを即時削除・タイムアウト／処罰ロール・バースト時の招待自動停止で防御します（誤検知対策のため自動BAN・Kickなし／生トークンはログ・DB へ一切保存しません）。</p>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:12px">
-            <label class="field-group">
-              <span class="field-label">検知時アクション</span>
+          <div class="form-grid" style="margin-bottom:12px">
+            <div class="field-group">
+              <label class="field-label" for="tb-action">検知時アクション</label>
               <select id="tb-action" class="select-input">
                 <option value="delete_only"${tb.action === 'delete_only' ? ' selected' : ''}>即時削除＋通知のみ (delete_only)</option>
                 <option value="delete_timeout"${tb.action === 'delete_timeout' ? ' selected' : ''}>即時削除＋タイムアウト (delete_timeout)</option>
                 <option value="delete_role"${tb.action === 'delete_role' ? ' selected' : ''}>即時削除＋処罰ロール付与 (delete_role)</option>
               </select>
-            </label>
-            <label class="field-group">
-              <span class="field-label">処罰ロールID（delete_role時）</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tb-role-id">処罰ロールID（delete_role時）</label>
               <input id="tb-role-id" class="text-input mono" type="text" value="${escapeHtml(tb.roleId || '')}" placeholder="15〜22桁のロールID">
-            </label>
-            <label class="field-group">
-              <span class="field-label">タイムアウト秒数（60〜2419200）</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tb-timeout-sec">タイムアウト秒数（60〜2419200）</label>
               <input id="tb-timeout-sec" class="text-input mono" type="number" min="60" max="2419200" value="${escapeHtml(tb.timeoutSec)}">
-            </label>
-            <label class="field-group">
-              <span class="field-label">バースト判定件数（2〜50）</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tb-burst-threshold">バースト判定件数（2〜50）</label>
               <input id="tb-burst-threshold" class="text-input mono" type="number" min="2" max="50" value="${escapeHtml(tb.burstThreshold)}">
-            </label>
-            <label class="field-group">
-              <span class="field-label">バースト時間窓（10〜3600秒）</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tb-burst-window">バースト時間窓（10〜3600秒）</label>
               <input id="tb-burst-window" class="text-input mono" type="number" min="10" max="3600" value="${escapeHtml(tb.burstWindowSec)}">
-            </label>
-            <label class="field-group">
-              <span class="field-label">バースト時の処置昇格</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="tb-burst-action">バースト時の処置昇格</label>
               <select id="tb-burst-action" class="select-input">
                 <option value="none"${tb.burstAction === 'none' ? ' selected' : ''}>昇格なし (none)</option>
                 <option value="timeout"${tb.burstAction === 'timeout' ? ' selected' : ''}>タイムアウトへ昇格 (timeout)</option>
               </select>
-            </label>
+            </div>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:16px">
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="tb-enabled" type="checkbox"${tb.enabled ? ' checked' : ''}> <span>リアルタイム監視を有効化</span></label>
@@ -1685,52 +2405,52 @@
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-edit-trap" type="checkbox"${sh.editTrapAlertEnabled ? ' checked' : ''}> <span>過去編集罠（Edit-to-Ban・Gemini AI精査付）アラート</span></label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-thread-poll" type="checkbox"${sh.threadPollGuardEnabled ? ' checked' : ''}> <span>スレッド・フォーラム・投票フラッド防御</span></label>
           </div>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px;margin-bottom:14px">
-            <label class="field-group">
-              <span class="field-label">タイムアウト秒数</span>
+          <div class="form-grid" style="margin-bottom:14px">
+            <div class="field-group">
+              <label class="field-label" for="sh-timeout-sec">タイムアウト秒数</label>
               <input id="sh-timeout-sec" class="text-input mono" type="number" min="60" max="2419200" value="${escapeHtml(sh.timeoutSec)}">
-            </label>
-            <label class="field-group">
+            </div>
+            <div class="field-group">
               <span class="field-label">外部アプリ連投 (件数 / 秒)</span>
-              <div style="display:flex;gap:6px">
-                <input id="sh-ext-threshold" class="text-input mono" type="number" min="2" max="20" value="${escapeHtml(sh.externalAppThreshold)}">
-                <input id="sh-ext-window" class="text-input mono" type="number" min="5" max="300" value="${escapeHtml(sh.externalAppWindowSec)}">
+              <div class="range-inputs">
+                <input id="sh-ext-threshold" class="text-input mono" type="number" min="2" max="20" value="${escapeHtml(sh.externalAppThreshold)}" aria-label="外部アプリ連投件数">
+                <input id="sh-ext-window" class="text-input mono" type="number" min="5" max="300" value="${escapeHtml(sh.externalAppWindowSec)}" aria-label="外部アプリ連投時間窓秒">
               </div>
-            </label>
-            <label class="field-group">
+            </div>
+            <div class="field-group">
               <span class="field-label">スレッド/投票 (件数 / 秒)</span>
-              <div style="display:flex;gap:6px">
-                <input id="sh-tp-threshold" class="text-input mono" type="number" min="2" max="30" value="${escapeHtml(sh.threadPollThreshold)}">
-                <input id="sh-tp-window" class="text-input mono" type="number" min="5" max="300" value="${escapeHtml(sh.threadPollWindowSec)}">
+              <div class="range-inputs">
+                <input id="sh-tp-threshold" class="text-input mono" type="number" min="2" max="30" value="${escapeHtml(sh.threadPollThreshold)}" aria-label="スレッド/投票フラッド件数">
+                <input id="sh-tp-window" class="text-input mono" type="number" min="5" max="300" value="${escapeHtml(sh.threadPollWindowSec)}" aria-label="スレッド/投票フラッド時間窓秒">
               </div>
-            </label>
-            <label class="field-group">
-              <span class="field-label">編集罠 最小経過秒</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="sh-edit-age">編集罠 最小経過秒</label>
               <input id="sh-edit-age" class="text-input mono" type="number" min="30" max="86400" value="${escapeHtml(sh.editTrapMinAgeSec)}">
-            </label>
+            </div>
           </div>
           <div style="padding-top:12px;border-top:1px solid var(--border)">
             <div style="display:flex;align-items:center;gap:14px;margin-bottom:10px;flex-wrap:wrap">
               <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-ai-mod" type="checkbox"${sh.aiModEnabled ? ' checked' : ''}> <strong>Gemini 判定用AI（gemini-decision-1）自動アウト判定を有効化</strong></label>
               <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="sh-ai-images" type="checkbox"${sh.aiModScanImages ? ' checked' : ''}> <span>添付画像も判定（マルチモーダル）</span></label>
             </div>
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px">
-              <label class="field-group">
-                <span class="field-label">AIアウト検知時の処置</span>
+            <div class="form-grid">
+              <div class="field-group">
+                <label class="field-label" for="sh-ai-action">AIアウト検知時の処置</label>
                 <select id="sh-ai-action" class="select-input">
                   <option value="alert_only"${sh.aiModAction === 'alert_only' ? ' selected' : ''}>モデレーター通知のみ（推奨）</option>
                   <option value="delete_alert"${sh.aiModAction === 'delete_alert' ? ' selected' : ''}>高確信度のみ即時削除＋通知</option>
                   <option value="delete_timeout"${sh.aiModAction === 'delete_timeout' ? ' selected' : ''}>高確信度のみ即時削除＋タイムアウト</option>
                 </select>
-              </label>
-              <label class="field-group">
-                <span class="field-label">違反しきい値％（50〜99）</span>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="sh-ai-threshold">違反しきい値％（50〜99）</label>
                 <input id="sh-ai-threshold" class="text-input mono" type="number" min="50" max="99" value="${escapeHtml(sh.aiModThreshold)}">
-              </label>
-              <label class="field-group">
-                <span class="field-label">1日の上限回数（0=無制限）</span>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="sh-ai-cap">1日の上限回数（0=無制限）</label>
                 <input id="sh-ai-cap" class="text-input mono" type="number" min="0" max="10000" value="${escapeHtml(sh.aiModDailyCap)}">
-              </label>
+              </div>
             </div>
           </div>
         </div>
@@ -1853,6 +2573,7 @@
         logBots: $('set-log-bots').checked,
         youtubeLiveEvents: $('set-yt-events').checked,
         debugFooter: $('set-debug-footer').checked,
+        congestionFastReply: $('set-congestion-fast-reply').checked,
         replyLength: $('set-reply-length').value || null,
         safetyFilter: parseTri('set-safety-filter'),
         uncensoredR18: parseTri('set-uncensored-r18'),
@@ -1876,17 +2597,39 @@
     })
 
     // Server Tag watch rules
+    const normalizeSnowflake = raw => {
+      const ascii = String(raw ?? '').trim().replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+      const mention = ascii.match(/^<@(?:&|!)?(\d{15,22})>$/)
+      return mention ? mention[1] : ascii
+    }
+
+    let editingTagRuleId = null
     const syncTagRuleForm = () => {
       const isRole = $('tagrule-action').value === 'role'
       $('tagrule-role-id').disabled = !isRole
       $('tagrule-delay-min').disabled = !isRole
       $('tagrule-delay-max').disabled = !isRole
+      $('tagrule-role-id').placeholder = isRole ? '15〜22桁のロールID' : '通知のみのため入力不要'
       $('tagrule-match-value').placeholder = $('tagrule-match-type').value === 'guild_id'
         ? '例: 123456789012345678'
         : '例: ABCD（大文字小文字無視）'
     }
+    const resetTagRuleForm = () => {
+      editingTagRuleId = null
+      $('tagrule-edit-banner').classList.add('hidden')
+      $('tagrule-match-type').value = 'guild_id'
+      $('tagrule-match-value').value = ''
+      $('tagrule-action').value = 'role'
+      $('tagrule-role-id').value = ''
+      $('tagrule-delay-min').value = '30'
+      $('tagrule-delay-max').value = '300'
+      $('tagrule-note').value = ''
+      $('add-tagrule-btn').textContent = 'ルールを追加 / 更新'
+      syncTagRuleForm()
+    }
     $('tagrule-action').addEventListener('change', syncTagRuleForm)
     $('tagrule-match-type').addEventListener('change', syncTagRuleForm)
+    $('cancel-tagrule-edit-btn').addEventListener('click', resetTagRuleForm)
     syncTagRuleForm()
 
     const parseNumInput = (id, fallback) => {
@@ -1895,23 +2638,52 @@
     }
 
     $('add-tagrule-btn').addEventListener('click', async () => {
+      const matchType = $('tagrule-match-type').value
       const action = $('tagrule-action').value
+      const rawMatchValue = $('tagrule-match-value').value.trim()
       const body = {
-        matchType: $('tagrule-match-type').value,
-        matchValue: $('tagrule-match-value').value.trim(),
+        matchType,
+        matchValue: matchType === 'guild_id' ? normalizeSnowflake(rawMatchValue) : rawMatchValue,
         action,
-        roleId: action === 'role' ? $('tagrule-role-id').value.trim() : null,
+        roleId: action === 'role' ? normalizeSnowflake($('tagrule-role-id').value) : null,
         delayMinSec: parseNumInput('tagrule-delay-min', 0),
         delayMaxSec: parseNumInput('tagrule-delay-max', 0),
         note: $('tagrule-note').value.trim() || null
       }
       try {
-        await api(`/api/guilds/${encodeURIComponent(targetGuild)}/tag-rules`, { method: 'POST', body })
-        toast('サーバータグ監視ルールを保存しました（全ワーカーへ即時反映）', 'ok')
+        if (editingTagRuleId !== null) {
+          await api(`/api/guilds/${encodeURIComponent(targetGuild)}/tag-rules/${encodeURIComponent(editingTagRuleId)}`, { method: 'PATCH', body })
+          toast(`サーバータグ監視ルール #${editingTagRuleId} を更新しました（全ワーカーへ即時反映）`, 'ok')
+        } else {
+          await api(`/api/guilds/${encodeURIComponent(targetGuild)}/tag-rules`, { method: 'POST', body })
+          toast('サーバータグ監視ルールを保存しました（全ワーカーへ即時反映）', 'ok')
+        }
         renderSettings(root)
       } catch (e) {
         toast(`保存失敗: ${e.message}`, 'error')
       }
+    })
+
+    const tagRulesById = new Map((data.serverTagRules || []).map(r => [String(r.id), r]))
+    root.querySelectorAll('[data-edit-tagrule]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const rule = tagRulesById.get(String(btn.dataset.editTagrule))
+        if (!rule) return
+        editingTagRuleId = rule.id
+        $('tagrule-match-type').value = rule.matchType || 'guild_id'
+        $('tagrule-match-value').value = rule.matchValue || ''
+        $('tagrule-action').value = rule.action || 'role'
+        $('tagrule-role-id').value = rule.roleId || ''
+        $('tagrule-delay-min').value = String(rule.delayMinSec ?? 30)
+        $('tagrule-delay-max').value = String(rule.delayMaxSec ?? 300)
+        $('tagrule-note').value = rule.note || ''
+        $('tagrule-edit-label').textContent = `ルール #${rule.id} を編集中（値を変更して「ルール #${rule.id} を更新」を押してください）`
+        $('tagrule-edit-banner').classList.remove('hidden')
+        $('add-tagrule-btn').textContent = `ルール #${rule.id} を更新`
+        syncTagRuleForm()
+        $('tagrule-edit-banner').scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        $('tagrule-match-value').focus()
+      })
     })
 
     root.querySelectorAll('[data-toggle-tagrule]').forEach(cb => {
@@ -1946,17 +2718,19 @@
 
     // Token Bombing Guard settings
     const syncTokenBombForm = () => {
-      $('tb-role-id').disabled = $('tb-action').value !== 'delete_role'
+      const isRole = $('tb-action').value === 'delete_role'
+      $('tb-role-id').placeholder = isRole ? '必須: 15〜22桁のロールID' : '任意: delete_role 選択時に使用'
     }
     $('tb-action').addEventListener('change', syncTokenBombForm)
     syncTokenBombForm()
 
     $('save-token-bomb-btn').addEventListener('click', async () => {
       const action = $('tb-action').value
+      const roleVal = normalizeSnowflake($('tb-role-id').value)
       const body = {
         enabled: $('tb-enabled').checked,
         action,
-        roleId: action === 'delete_role' ? $('tb-role-id').value.trim() : ($('tb-role-id').value.trim() || null),
+        roleId: action === 'delete_role' ? roleVal : (roleVal || null),
         timeoutSec: parseNumInput('tb-timeout-sec', 86400),
         burstThreshold: parseNumInput('tb-burst-threshold', 3),
         burstWindowSec: parseNumInput('tb-burst-window', 60),
@@ -2074,14 +2848,17 @@
   }
 
   // ==================== SHARED HELPERS ====================
-  function renderPagination (total, limit, offset, key) {
-    const start = total === 0 ? 0 : offset + 1
-    const end = Math.min(total, offset + limit)
+  function renderPagination (total, limit, offset, key, { hasMore = null, totalExact = true } = {}) {
+    const start = total === 0 || offset >= total ? 0 : offset + 1
+    const end = start === 0 ? 0 : Math.min(total, offset + limit)
     const hasPrev = offset > 0
-    const hasNext = offset + limit < total
+    const hasNext = hasMore !== null ? Boolean(hasMore) : (offset + limit < total)
+    const summaryText = totalExact
+      ? `${fmtNum(start)}–${fmtNum(end)} / 全 ${fmtNum(total)} 件`
+      : (start === 0 ? '0 件' : `${fmtNum(start)}–${fmtNum(end)} 件${hasNext ? '（さらにあり）' : ''}`)
     return `
       <div class="pagination-bar">
-        <span class="mono">${fmtNum(start)}–${fmtNum(end)} / 全 ${fmtNum(total)} 件</span>
+        <span class="mono">${summaryText}</span>
         <div class="pagination-btns">
           <button class="secondary-btn btn-sm" type="button" data-page-prev="${key}" data-offset="${Math.max(0, offset - limit)}"${hasPrev ? '' : ' disabled'}>前へ</button>
           <button class="secondary-btn btn-sm" type="button" data-page-next="${key}" data-offset="${offset + limit}"${hasNext ? '' : ' disabled'}>次へ</button>
@@ -2477,6 +3254,11 @@
       else localStorage.removeItem('rp_guild_id')
       state.alertsFilter.offset = 0
       state.bansFilter.offset = 0
+      state.bansFilter.channelId = ''
+      state.bansFilter.includeLive = false
+      state.messagesFilter.offset = 0
+      state.messagesFilter.channelId = ''
+      state.messagesFilter.includeLive = false
       state.mentionsFilter.offset = 0
       state.knowledgeFilter.offset = 0
       updateAlertBadge()
@@ -2484,17 +3266,21 @@
       renderCurrentView()
     })
     $('refresh-btn').addEventListener('click', async () => {
+      state.channelsByGuild = {}
       await loadGuilds().catch(() => {})
       await checkHealth()
       await renderCurrentView()
     })
     $('drawer-close-btn').addEventListener('click', closeDrawer)
     $('drawer-backdrop').addEventListener('click', closeDrawer)
+    if ($('modal-close-btn')) $('modal-close-btn').addEventListener('click', closeConfirmModal)
+    if ($('modal-backdrop')) $('modal-backdrop').addEventListener('click', closeConfirmModal)
     $('sidebar-open-btn').addEventListener('click', openSidebar)
     $('sidebar-close-btn').addEventListener('click', closeSidebar)
     $('sidebar-backdrop').addEventListener('click', closeSidebar)
     document.addEventListener('keydown', e => {
       if (e.key === 'Escape') {
+        closeConfirmModal()
         closeDrawer()
         closeSidebar()
       }

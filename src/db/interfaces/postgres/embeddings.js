@@ -136,8 +136,9 @@ async function prepareSearch (client, limit) {
     iterative = major > 0 || minor >= 8
   }
   if (iterative) {
+    const efSearch = Math.max(40, Math.min(1000, Math.floor(Number(limit) || 60)))
     await client.query("SET LOCAL hnsw.iterative_scan = 'strict_order'")
-    await client.query(`SET LOCAL hnsw.ef_search = ${Math.max(40, Math.min(1000, limit))}`)
+    await client.query(`SET LOCAL hnsw.ef_search = ${efSearch}`)
   } else {
     await client.query('SET LOCAL enable_indexscan = off')
   }
@@ -250,4 +251,4 @@ async function videoScores (guildID, query, model) {
   return Object.fromEntries(rows.rows.map(r => [r.video_id, Number(r.score)]))
 }
 
-module.exports = { noteEmbeddingBatch, saveEmbeddingBatch, runningEmbeddingBatches, deleteEmbeddingBatch, pendingMessages, saveMessageEmbeddings, embeddedMessagesAfter, dropMessageEmbeddings, resetStaleMessageEmbeddings, invalidateMessage, nearestMessages, keywordMessages, messageVectors, replyLinks, getMessages, messagesAround, videosForEmbedding, saveVideoEmbedding, hasVideoEmbeddings, videoScores }
+module.exports = { noteEmbeddingBatch, saveEmbeddingBatch, runningEmbeddingBatches, deleteEmbeddingBatch, pendingMessages, saveMessageEmbeddings, embeddedMessagesAfter, dropMessageEmbeddings, resetStaleMessageEmbeddings, invalidateMessage, nearestMessages, keywordMessages, messageVectors, replyLinks, getMessages, messagesAround, videosForEmbedding, saveVideoEmbedding, hasVideoEmbeddings, videoScores, _prepareSearch: prepareSearch }

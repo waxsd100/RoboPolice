@@ -284,7 +284,7 @@ installStreamerStyleStore()
 // { guildID: true } for servers that show the debug line, tokenLimits { guildID: { '5h', week,
 // flexAt } } for a server's own limits. Installed when this file loads, so no test reaches a real
 // database.
-function installReplyLengthStore (lengths = {}, personas = {}, debugFooters = {}, tokenLimits = {}, models = {}, aiModels = {}, embeddings = {}, safety = {}) {
+function installReplyLengthStore (lengths = {}, personas = {}, debugFooters = {}, tokenLimits = {}, models = {}, aiModels = {}, embeddings = {}, safety = {}, congestionFastReplies = {}) {
   const store = require('../../src/db/interfaces/postgres/replySettings')
   const { isOwnerGuild } = require('../../src/bot/utils/priority')
   const taskModelsOf = guildID => {
@@ -303,6 +303,7 @@ function installReplyLengthStore (lengths = {}, personas = {}, debugFooters = {}
       replyLength: lengths[guildID] || null,
       streamerPersona: personas[guildID] !== false,
       debugFooter: debugFooters[guildID] === true,
+      congestionFastReply: congestionFastReplies[guildID] !== false,
       tokenLimits: { '5h': null, week: null, flexAt: null, unlimited: false, ...tokenLimits[guildID] },
       replyModel: tasks.reply?.model || null,
       replyThinking: tasks.reply?.thinking || null,
@@ -364,7 +365,8 @@ function installReplyLengthStore (lengths = {}, personas = {}, debugFooters = {}
   store.setReplyLength = async (guildID, length) => { lengths[guildID] = length }
   store.setStreamerPersona = async (guildID, enabled) => { personas[guildID] = enabled }
   store.setDebugFooter = async (guildID, enabled) => { debugFooters[guildID] = enabled }
-  return { lengths, personas, debugFooters, tokenLimits, models, aiModels, embeddings, safety }
+  store.setCongestionFastReply = async (guildID, enabled) => { congestionFastReplies[guildID] = Boolean(enabled) }
+  return { lengths, personas, debugFooters, congestionFastReplies, tokenLimits, models, aiModels, embeddings, safety }
 }
 installReplyLengthStore()
 
@@ -572,9 +574,21 @@ function installQuotaStore () {
     if (!ends.has(key)) ends.set(key, new Date(now.getTime() + seconds * 1000))
     counts.set(key, (counts.get(key) || 0) + amount)
   }
+  const locks = new Map()
   store.increment = async key => {
     counts.set(key, (counts.get(key) || 0) + 1)
     return counts.get(key)
+  }
+  store.tryLock = async (key, token, ttlSeconds = 300) => {
+    const now = Date.now()
+    const existing = locks.get(key)
+    if (existing && existing.expiresAt > now) return false
+    locks.set(key, { token, expiresAt: now + ttlSeconds * 1000 })
+    return true
+  }
+  store.unlock = async (key, token) => {
+    const existing = locks.get(key)
+    if (existing?.token === token) locks.delete(key)
   }
   return counts
 }
@@ -1133,6 +1147,7 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
     }
     return { upserted, unbanned: unbannedCount }
   }
+  const actorRank = actor => ({ unknown: 0, self: 1, bulk: 2, moderator: 2, bot: 3, purge: 4 }[actor] ?? 0)
   store.recordMessageSnapshot = async (guildID, {
     messageID,
     authorID,
@@ -1146,8 +1161,15 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
   }) => {
     const clean = String(content || '').trim()
     if (!guildID || !messageID || !authorID || !clean) return false
-    if (eventType === 'deleted' && state.snapshots.some(s => s.guildID === guildID && s.messageID === messageID && s.eventType === 'deleted')) {
-      return false
+    if (eventType === 'deleted') {
+      const existing = state.snapshots.find(s => s.guildID === guildID && s.messageID === messageID && s.eventType === 'deleted')
+      if (existing) {
+        if (actorRank(deletedBy) > actorRank(existing.deletedBy)) {
+          existing.deletedBy = deletedBy || 'unknown'
+        }
+        if (!existing.moderatorID && moderatorID) existing.moderatorID = moderatorID
+        return false
+      }
     }
     state.snapshots.push({
       guildID,
@@ -1167,7 +1189,9 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
     let updated = false
     for (const s of state.snapshots) {
       if (s.guildID === guildID && s.messageID === messageID && s.eventType === 'deleted') {
-        s.deletedBy = deletedBy || 'unknown'
+        if (actorRank(deletedBy) > actorRank(s.deletedBy)) {
+          s.deletedBy = deletedBy || 'unknown'
+        }
         if (moderatorID) s.moderatorID = moderatorID
         updated = true
       }
@@ -1204,6 +1228,14 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
           moderatorID: moderatorID || null,
           editedBefore: false
         })
+      }
+    }
+    if (actorRank(deletedBy) >= 2) {
+      for (const s of state.snapshots) {
+        if (ids.has(s.messageID) && s.eventType === 'deleted') {
+          if (actorRank(deletedBy) > actorRank(s.deletedBy)) s.deletedBy = deletedBy
+          if (moderatorID) s.moderatorID = moderatorID
+        }
       }
     }
     return captured

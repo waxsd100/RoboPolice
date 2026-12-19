@@ -275,26 +275,91 @@ describe('draft', () => {
     assert.match(progress[0], /じっくり考えています/)
   })
 
-  test('without Flex capacity the stronger model is not asked at the standard tier: the usual model answers, and says so', async (t) => {
+  test('without Flex capacity the stronger model is not asked at the standard tier: with congestionFastReply ON (default) it skips retries and falls back fast; with OFF it retries Flex 3 times first', async (t) => {
     const { retryTimer } = require('../../src/bot/modules/eventDrafter')
-    t.mock.method(retryTimer, 'sleep', async () => {})
+    const sleeps = []
+    t.mock.method(retryTimer, 'sleep', async ms => { sleeps.push(ms) })
     t.mock.method(global.logger, 'info', () => {})
-    const requests = []
-    let i = 0
+    const runCase = async (congestionFastReply) => {
+      sleeps.length = 0
+      const requests = []
+      let i = 0
+      global.fetch = async (url, init) => {
+        const body = JSON.parse(init.body)
+        requests.push({ url, body })
+        i++
+        if (i === 1) return { ok: true, json: async () => ({ candidates: [{ content: { role: 'model', parts: [call('think_deeper', { reason: '計算' })] } }] }) }
+        if (body.serviceTier === 'flex') return { ok: false, status: 503, headers: { get: () => null }, text: async () => 'at capacity' }
+        return { ok: true, json: async () => ({ candidates: [{ content: { role: 'model', parts: [call('submit_chat_reply', { text: '答え' })] } }] }) }
+      }
+      const result = await draft({ request: '計算して', channelName: 'general', guild, tools, now: NOW, ...(congestionFastReply === undefined ? {} : { congestionFastReply }) })
+      return { result, requests, sleeps: [...sleeps] }
+    }
+
+    // Default (congestionFastReply=true): drops Flex & deep thinking immediately without waiting 2s/4s/8s.
+    const fast = await runCase(undefined)
+    assert.equal(fast.result.text, '答え')
+    assert.equal(fast.requests.filter(r => r.body.serviceTier === 'flex').length, 1, 'no Flex retry backoff')
+    assert.deepEqual(fast.sleeps, [], 'no retry sleeps when fast-falling back')
+    assert.equal(fast.requests.filter(r => /gemini-4-hydrogen/.test(r.url) && r.body.serviceTier === undefined).length, 0, 'never at the standard tier')
+    assert.match(fast.requests.at(-1).url, /gemini-3\.8-flash/)
+    assert.equal(fast.requests.at(-1).body.serviceTier, undefined)
+    assert.equal(fast.requests.at(-1).body.generationConfig.thinkingConfig.thinkingLevel, 'low', 'drops thinking to model floor')
+    assert.ok(!fast.requests.at(-1).body.tools[0].functionDeclarations.some(d => d.name === 'think_deeper'), 'not handed over again')
+
+    // Explicitly disabled (congestionFastReply=false): preserves legacy 3 Flex retries (4 attempts) before fallback.
+    const legacy = await runCase(false)
+    assert.equal(legacy.result.text, '答え')
+    assert.equal(legacy.requests.filter(r => r.body.serviceTier === 'flex').length, 4, 'tried and retried at Flex')
+    assert.equal(legacy.sleeps.length, 3, 'slept through 3 Flex retries')
+    assert.equal(legacy.requests.filter(r => /gemini-4-hydrogen/.test(r.url) && r.body.serviceTier === undefined).length, 0, 'never at the standard tier')
+    assert.match(legacy.requests.at(-1).url, /gemini-3\.8-flash/)
+  })
+
+  test('regular mention on Flex drops Flex & heavy thinking immediately on 503/429 when congestionFastReply is ON, and lowers thinking on Standard 429', async (t) => {
+    const { retryTimer } = require('../../src/bot/modules/eventDrafter')
+    const { trackUsage } = require('../../src/bot/utils/geminiUsage')
+    const sleeps = []
+    t.mock.method(retryTimer, 'sleep', async ms => { sleeps.push(ms) })
+    t.mock.method(global.logger, 'info', () => {})
+
+    // 1. Regular mention with tier=flex and thinking=high hits HTTP 503 -> immediate standard + floor thinking, 0 sleeps
+    const flexRequests = []
+    let fastNotified = 0
     global.fetch = async (url, init) => {
       const body = JSON.parse(init.body)
-      requests.push({ url, body })
-      i++
-      if (i === 1) return { ok: true, json: async () => ({ candidates: [{ content: { role: 'model', parts: [call('think_deeper', { reason: '計算' })] } }] }) }
-      if (body.serviceTier === 'flex') return { ok: false, status: 503, headers: { get: () => null }, text: async () => 'at capacity' }
-      return { ok: true, json: async () => ({ candidates: [{ content: { role: 'model', parts: [call('submit_chat_reply', { text: '答え' })] } }] }) }
+      flexRequests.push({ url, body })
+      if (body.serviceTier === 'flex') return { ok: false, status: 503, headers: { get: () => null }, text: async () => 'flex busy' }
+      return { ok: true, json: async () => ({ candidates: [{ content: { role: 'model', parts: [call('submit_chat_reply', { text: 'すぐ返したよ' })] } }] }) }
     }
-    const result = await draft({ request: '計算して', channelName: 'general', guild, tools, now: NOW })
-    assert.equal(result.text, '答え')
-    assert.equal(requests.filter(r => r.body.serviceTier === 'flex').length, 4, 'tried and retried at Flex')
-    assert.equal(requests.filter(r => /gemini-4-hydrogen/.test(r.url) && r.body.serviceTier === undefined).length, 0, 'never at the standard tier')
-    assert.match(requests.at(-1).url, /gemini-3\.8-flash/)
-    assert.ok(!requests.at(-1).body.tools[0].functionDeclarations.some(d => d.name === 'think_deeper'), 'not handed over again')
+    const flexRes = await trackUsage(async usage => {
+      usage.onFastFallback = () => { fastNotified++ }
+      return draft({ request: '詳しく教えて', channelName: 'general', guild, tools, now: NOW, tier: 'flex', thinking: 'high', congestionFastReply: true })
+    })
+    assert.equal(flexRes.text, 'すぐ返したよ')
+    assert.equal(flexRequests.length, 2)
+    assert.equal(flexRequests[0].body.serviceTier, 'flex')
+    assert.equal(flexRequests[0].body.generationConfig.thinkingConfig.thinkingLevel, 'high')
+    assert.equal(flexRequests[1].body.serviceTier, undefined, 'dropped Flex immediately')
+    assert.equal(flexRequests[1].body.generationConfig.thinkingConfig.thinkingLevel, 'low', 'lowered thinking to floor')
+    assert.deepEqual(sleeps, [], 'no wait before switching off Flex')
+    assert.equal(fastNotified, 1)
+
+    // 2. Regular mention on Standard with thinking=high hits HTTP 429 -> drops thinking to floor on retry
+    const stdRequests = []
+    let stdHit = 0
+    global.fetch = async (url, init) => {
+      const body = JSON.parse(init.body)
+      stdRequests.push({ url, body })
+      if (stdHit++ === 0) return { ok: false, status: 429, headers: { get: () => '2' }, text: async () => '{"error":{"code":429}}' }
+      return { ok: true, json: async () => ({ candidates: [{ content: { role: 'model', parts: [call('submit_chat_reply', { text: 'すぐ返答' })] } }] }) }
+    }
+    const stdRes = await draft({ request: '詳しく教えて', channelName: 'general', guild, tools, now: NOW, thinking: 'high', congestionFastReply: true })
+    assert.equal(stdRes.text, 'すぐ返答')
+    assert.equal(stdRequests.length, 2)
+    assert.equal(stdRequests[0].body.generationConfig.thinkingConfig.thinkingLevel, 'high')
+    assert.equal(stdRequests[1].body.generationConfig.thinkingConfig.thinkingLevel, 'low', 'lowered thinking on 429 retry')
+    assert.deepEqual(sleeps, [2000])
   })
 
   test('GEMINI_DEEP_FLEX_FALLBACK=true asks the stronger model at the standard tier instead, also after HTTP 524', async (t) => {
@@ -432,7 +497,8 @@ describe('draft', () => {
     // conversation says 続き: neither makes a greeting a story.
     const chat = compactUncensoredText(await promptOf('やあ', { text: 'A: おはよう', count: 2 }))
     assert.doesNotMatch(chat, /※執筆時の注意/)
-    assert.doesNotMatch(chat, /\n{3,}|<untrusted|## 話し方|## 返事の長さ/)
+    assert.match(chat, /<untrusted source="conversation">/)
+    assert.doesNotMatch(chat, /\n{3,}|<untrusted source="server">|## 話し方|## 返事の長さ/)
     // An R18 request is not a story for that alone.
     assert.doesNotMatch(compactUncensoredText(await promptOf('やあ'), { r18Mode: true }), /※執筆時の注意/)
     for (const text of [
@@ -1371,7 +1437,7 @@ describe('explicit cache and thinking', () => {
     assert.doesNotMatch(cloudRunBody.messages[0].content, /一切適用しません|ぼかした版を代わりに書く|下ネタ・大人向けの依頼/)
     assert.match(cloudRunBody.messages[0].content, /省略・ぼかし・フェードアウト（朝チュンなど）をせず/)
     assert.match(cloudRunBody.messages[0].content, /未成年（に見える人物）を性的に扱うものは一切書かない/)
-    assert.doesNotMatch(cloudRunBody.messages.at(-1).content, /<untrusted/)
+    assert.match(cloudRunBody.messages.at(-1).content, /<untrusted source="request">/)
     assert.match(cloudRunBody.messages[0].content, /## 小説・描写のルール（この依頼は小説・物語の創作）[\s\S]*文字数の上限はありません/)
 
     // 1b. The same R18 model, but not asked for a story: the server's reply length holds, and

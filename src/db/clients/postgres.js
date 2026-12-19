@@ -32,9 +32,18 @@ function nonNegativeInt (name, fallback) {
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback
 }
 
+function resolvePgSsl (env = process.env) {
+  const mode = String(env.PGSSLMODE || '').trim().toLowerCase()
+  if (env.PG_SSL === 'true' || mode === 'require' || mode === 'verify-ca' || mode === 'verify-full') {
+    return { rejectUnauthorized: env.PG_SSL_REJECT_UNAUTHORIZED !== 'false' }
+  }
+  return undefined
+}
+
 function getPool () {
   if (!pool) {
     endPromise = null
+    const ssl = resolvePgSsl()
     pool = new Pool({
       user: process.env.PGUSER,
       host: process.env.PGHOST,
@@ -47,7 +56,8 @@ function getPool () {
       connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS) || 15000,
       statement_timeout: nonNegativeInt('PG_STATEMENT_TIMEOUT_MS', 30000),
       query_timeout: nonNegativeInt('PG_QUERY_TIMEOUT_MS', 45000),
-      idleTimeoutMillis: 30000
+      idleTimeoutMillis: 30000,
+      ...(ssl ? { ssl } : {})
     })
     pool.on('connect', attachClientErrorHandler)
     pool.on('error', (e) => {
@@ -129,5 +139,6 @@ module.exports = {
       return
     }
     return endPromise
-  }
+  },
+  resolvePgSsl
 }

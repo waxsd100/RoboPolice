@@ -372,11 +372,14 @@ async function saveSummary (guildID, videoID, summary = null) {
 }
 
 // Summaries of public videos outside the bot's followed channels (shared across all servers).
-async function getOtherSummaries () {
+async function getOtherSummaries (_guildID = null, { limit = 200 } = {}) {
+  const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(limit) || 200)))
   const rows = await pool.query(
     `SELECT video_id, summary FROM youtube_videos
      WHERE channel_id IS NULL AND summary IS NOT NULL
-     ORDER BY summary_created_at DESC`)
+     ORDER BY summary_created_at DESC
+     LIMIT $1`,
+    [safeLimit])
   return rows.rows
 }
 

@@ -230,7 +230,7 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       { id: 'g2', log_bots: false, lore_style: null, lore_source_hash: null }
     ])
     const columns = (await q("SELECT column_name FROM information_schema.columns WHERE table_name = 'guilds' ORDER BY column_name")).map(r => r.column_name)
-    assert.deepEqual(columns, ['alt_detection', 'debug_footer', 'details_updated_at', 'embed_emojis', 'embed_messages', 'icon_url', 'id', 'joined_at', 'log_bots', 'lore_source_hash', 'lore_style', 'lore_updated_at', 'member_count', 'name', 'owner_id', 'reply_length', 'safety_filter', 'streamer_persona', 'token_flex_at', 'token_limit_5h', 'token_limit_week', 'token_unlimited', 'uncensored_r18', 'youtube_live_events'])
+    assert.deepEqual(columns, ['alt_detection', 'congestion_fast_reply', 'debug_footer', 'details_updated_at', 'embed_emojis', 'embed_messages', 'icon_url', 'id', 'joined_at', 'log_bots', 'lore_source_hash', 'lore_style', 'lore_updated_at', 'member_count', 'name', 'owner_id', 'reply_length', 'safety_filter', 'streamer_persona', 'token_flex_at', 'token_limit_5h', 'token_limit_week', 'token_unlimited', 'uncensored_r18', 'youtube_live_events'])
     assert.deepEqual(await q("SELECT task, model, thinking, tier FROM guild_ai_models WHERE guild_id = 'g1' ORDER BY task"), [
       { task: 'reply', model: 'gemini-3.8-flash', thinking: 'high', tier: 'standard' },
       { task: 'light', model: 'gemini-3.5-flash-lite', thinking: 'low', tier: 'flex' },
@@ -392,6 +392,19 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
   })
 
   test('indexes match query patterns without dead indexes, and high-churn tables tune autovacuum', async () => {
+    const searchIndexes = require('../../src/db/searchIndexes')
+    searchIndexes.resetCacheForTest()
+    const fnRows = await q("SELECT proname FROM pg_proc WHERE proname = 'robopolice_bigrams'")
+    assert.equal(fnRows.length, 1, 'migration 076 defines robopolice_bigrams without blocking startup')
+    const built = await searchIndexes.ensureSearchIndexes()
+    assert.equal(built.acquired, true)
+    assert.equal(await searchIndexes.isBigramIndexReady('messages', { forceRefresh: true }), true)
+    assert.equal(await searchIndexes.isBigramIndexReady('alt_message_snapshots', { forceRefresh: true }), true)
+    const idxStatus = await searchIndexes.getSearchIndexStatus({ forceRefresh: true })
+    assert.equal(idxStatus.ready, true)
+    assert.equal(idxStatus.trgmReady, true)
+    assert.equal(idxStatus.guildTsReady, true)
+
     const indexes = new Set((await q("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'")).map(r => r.indexname))
     assert.ok(!indexes.has('youtube_videos_channel_views'), 'unused view_count index is dropped so stats syncs use HOT updates')
     assert.ok(!indexes.has('mention_logs_user_created'), 'standalone user_id index replaced by composite guild+user index')
@@ -404,6 +417,12 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       'youtube_videos_pending_archives',
       'youtube_videos_orphan_external',
       'messages_unembedded',
+      'messages_guild_ts',
+      'messages_content_trgm',
+      'messages_content_bigrams',
+      'alt_message_snapshots_event_ts',
+      'alt_message_snapshots_content_trgm',
+      'alt_message_snapshots_content_bigrams',
       'mention_logs_guild_created',
       'mention_logs_guild_user_created',
       'mention_logs_message_id',
@@ -487,6 +506,28 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
         : raw.replace(/::[a-z ]+$/, '').replace(/^'(.*)'$/, '$1')
       const expected = f.default === null ? null : String(f.default)
       assert.equal(dbDefault, expected, `${f.column} default`)
+    }
+  })
+
+  test('migrate recovers automatically when a stale session holds the migration advisory lock', async () => {
+    const { LOCK_ID } = require('../../src/db/migrate')
+    const holder = await pool.getPostgresClient()
+    let holderError = null
+    holder.on('error', err => { holderError = err })
+    try {
+      await holder.query('BEGIN')
+      await holder.query('SELECT pg_advisory_lock($1)', [LOCK_ID])
+      const logs = []
+      const res = await migrate({
+        log: m => logs.push(m),
+        staleLockAgeSec: 0,
+        lockRetryWaitMs: 50
+      })
+      assert.deepEqual(res, [])
+      assert.ok(logs.some(m => m.includes('Terminating stale migration lock holder')))
+      assert.ok(logs.some(m => m.includes('Acquired migration lock after clearing stale session')))
+    } finally {
+      holder.release(holderError || new Error('terminated stale holder'))
     }
   })
 })
