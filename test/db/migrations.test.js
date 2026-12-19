@@ -230,7 +230,7 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       { id: 'g2', log_bots: false, lore_style: null, lore_source_hash: null }
     ])
     const columns = (await q("SELECT column_name FROM information_schema.columns WHERE table_name = 'guilds' ORDER BY column_name")).map(r => r.column_name)
-    assert.deepEqual(columns, ['alt_detection', 'debug_footer', 'details_updated_at', 'embed_emojis', 'embed_messages', 'icon_url', 'id', 'joined_at', 'log_bots', 'lore_source_hash', 'lore_style', 'lore_updated_at', 'member_count', 'name', 'owner_id', 'reply_length', 'safety_filter', 'streamer_persona', 'token_flex_at', 'token_limit_5h', 'token_limit_week', 'token_unlimited', 'uncensored_r18', 'youtube_live_events'])
+    assert.deepEqual(columns, ['alt_detection', 'congestion_fast_reply', 'debug_footer', 'details_updated_at', 'embed_emojis', 'embed_messages', 'icon_url', 'id', 'joined_at', 'log_bots', 'lore_source_hash', 'lore_style', 'lore_updated_at', 'member_count', 'name', 'owner_id', 'reply_length', 'safety_filter', 'streamer_persona', 'token_flex_at', 'token_limit_5h', 'token_limit_week', 'token_unlimited', 'uncensored_r18', 'youtube_live_events'])
     assert.deepEqual(await q("SELECT task, model, thinking, tier FROM guild_ai_models WHERE guild_id = 'g1' ORDER BY task"), [
       { task: 'reply', model: 'gemini-3.8-flash', thinking: 'high', tier: 'standard' },
       { task: 'light', model: 'gemini-3.5-flash-lite', thinking: 'low', tier: 'flex' },
