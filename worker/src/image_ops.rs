@@ -3,12 +3,11 @@ use image::{
     codecs::{jpeg::JpegEncoder, png::PngEncoder},
     imageops::{self, FilterType},
     metadata::Orientation,
-    ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Rgb, RgbImage, Rgba,
+    ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits, Rgb, RgbImage, Rgba,
     RgbaImage,
 };
 use indexmap::IndexMap;
 use once_cell::sync::Lazy;
-use rayon::prelude::*;
 use regex::Regex;
 use reqwest::{redirect::Policy, Client};
 use serde::{Deserialize, Serialize};
@@ -18,7 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
-const MAX_INPUT_PIXELS: u64 = 40_000_000;
+const MAX_INPUT_PIXELS: u64 = 16_000_000;
+const MAX_INPUT_DIMENSION: u32 = 8192;
+const MAX_DECODE_ALLOC: u64 = 80 * 1024 * 1024;
+const MAX_OUTPUT_DIMENSION: u32 = 4096;
 const MAX_CROP_STRETCH: f64 = 1.6;
 const JPEG_QUALITY: u8 = 85;
 const FOR_REFERENCE_MAX: u32 = 1536;
@@ -32,6 +34,8 @@ const EMOJI_MAX_BYTES: usize = 2 * 1024 * 1024;
 const EMOJI_MAX_CACHE: usize = 2048;
 const EMOJI_MAX_CONCURRENT_FETCHES: usize = 8;
 const EMOJI_MAX_SIDE: usize = 8;
+const MAX_EMOJI_GROUPS: usize = 32;
+const MAX_PRELOADED_TILES: usize = 256;
 const EMOJI_EDGE_OPAQUE: u8 = 128;
 const EMOJI_MIN_SHARED_EDGE: f64 = 0.25;
 const EMOJI_MAX_EDGE_DIFF: f64 = 48.0;
@@ -131,6 +135,14 @@ fn swaps_dimensions(orient: Orientation) -> bool {
     )
 }
 
+fn image_decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits.max_image_width = Some(MAX_INPUT_DIMENSION);
+    limits.max_image_height = Some(MAX_INPUT_DIMENSION);
+    limits
+}
+
 fn read_oriented_dimensions(bytes: &[u8]) -> Result<(u32, u32), ImgErr> {
     if bytes.is_empty() {
         return Err(ImgErr::Invalid("empty image".to_string()));
@@ -138,17 +150,23 @@ fn read_oriented_dimensions(bytes: &[u8]) -> Result<(u32, u32), ImgErr> {
     if is_avif_magic(bytes) {
         return Err(ImgErr::Unsupported("avif requires fallback".to_string()));
     }
-    let reader = ImageReader::new(Cursor::new(bytes))
+    let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| ImgErr::Invalid(format!("format detection failed: {e}")))?;
     if reader.format().is_none() {
         return Err(ImgErr::Invalid("unrecognized image format".to_string()));
     }
+    reader.limits(image_decode_limits());
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| ImgErr::Invalid(format!("decoder init failed: {e}")))?;
     let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_INPUT_PIXELS {
+    if w == 0
+        || h == 0
+        || w > MAX_INPUT_DIMENSION
+        || h > MAX_INPUT_DIMENSION
+        || u64::from(w) * u64::from(h) > MAX_INPUT_PIXELS
+    {
         return Err(ImgErr::Invalid(
             "invalid or excessive image dimensions".to_string(),
         ));
@@ -168,17 +186,23 @@ fn decode_oriented_image(bytes: &[u8]) -> Result<DynamicImage, ImgErr> {
     if is_avif_magic(bytes) {
         return Err(ImgErr::Unsupported("avif requires fallback".to_string()));
     }
-    let reader = ImageReader::new(Cursor::new(bytes))
+    let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| ImgErr::Invalid(format!("format detection failed: {e}")))?;
     if reader.format().is_none() {
         return Err(ImgErr::Invalid("unrecognized image format".to_string()));
     }
+    reader.limits(image_decode_limits());
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| ImgErr::Invalid(format!("decoder init failed: {e}")))?;
     let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_INPUT_PIXELS {
+    if w == 0
+        || h == 0
+        || w > MAX_INPUT_DIMENSION
+        || h > MAX_INPUT_DIMENSION
+        || u64::from(w) * u64::from(h) > MAX_INPUT_PIXELS
+    {
         return Err(ImgErr::Invalid(
             "invalid or excessive image dimensions".to_string(),
         ));
@@ -190,8 +214,7 @@ fn decode_oriented_image(bytes: &[u8]) -> Result<DynamicImage, ImgErr> {
     Ok(img)
 }
 
-fn flatten_onto_white(img: &DynamicImage) -> RgbImage {
-    let rgba = img.to_rgba8();
+fn flatten_rgba_onto_white(rgba: &RgbaImage) -> RgbImage {
     let (w, h) = rgba.dimensions();
     let mut rgb = RgbImage::new(w, h);
     for (dst, src) in rgb.pixels_mut().zip(rgba.pixels()) {
@@ -209,6 +232,18 @@ fn flatten_onto_white(img: &DynamicImage) -> RgbImage {
         }
     }
     rgb
+}
+
+fn flatten_onto_white(img: DynamicImage) -> RgbImage {
+    match img {
+        DynamicImage::ImageRgb8(rgb) => rgb,
+        DynamicImage::ImageRgba8(rgba) => flatten_rgba_onto_white(&rgba),
+        other if !other.color().has_alpha() => other.into_rgb8(),
+        other => {
+            let rgba = other.into_rgba8();
+            flatten_rgba_onto_white(&rgba)
+        }
+    }
 }
 
 fn encode_jpeg_rgb(rgb: &RgbImage) -> Result<Vec<u8>, ImgErr> {
@@ -374,13 +409,11 @@ fn attention_crop_rgb(rgb: &RgbImage, tw: u32, th: u32) -> RgbImage {
         src_y.min(sh - crop_h),
         crop_w,
         crop_h,
-    )
-    .to_image();
-    imageops::resize(&cropped, tw, th, FilterType::Lanczos3)
+    );
+    imageops::resize(&*cropped, tw, th, FilterType::Lanczos3)
 }
 
-fn center_cover_rgb(rgb: &RgbImage, tw: u32, th: u32) -> RgbImage {
-    let (sw, sh) = rgb.dimensions();
+fn center_cover_box(sw: u32, sh: u32, tw: u32, th: u32) -> (u32, u32, u32, u32) {
     let src_ratio = f64::from(sw) / f64::from(sh);
     let dst_ratio = f64::from(tw) / f64::from(th);
     let (cw, ch) = if src_ratio > dst_ratio {
@@ -396,14 +429,34 @@ fn center_cover_rgb(rgb: &RgbImage, tw: u32, th: u32) -> RgbImage {
     };
     let cx = (sw - cw) / 2;
     let cy = (sh - ch) / 2;
-    let cropped = imageops::crop_imm(rgb, cx, cy, cw, ch).to_image();
-    imageops::resize(&cropped, tw, th, FilterType::Triangle)
+    (cx, cy, cw, ch)
+}
+
+fn center_cover_flattened_rgb(img: &DynamicImage, tw: u32, th: u32) -> RgbImage {
+    let (sw, sh) = (img.width(), img.height());
+    let (cx, cy, cw, ch) = center_cover_box(sw, sh, tw, th);
+    match img {
+        DynamicImage::ImageRgb8(rgb) => {
+            let sub = imageops::crop_imm(rgb, cx, cy, cw, ch);
+            imageops::resize(&*sub, tw, th, FilterType::Triangle)
+        }
+        DynamicImage::ImageRgba8(rgba) => {
+            let sub = imageops::crop_imm(rgba, cx, cy, cw, ch);
+            let resized = imageops::resize(&*sub, tw, th, FilterType::Triangle);
+            flatten_rgba_onto_white(&resized)
+        }
+        other => {
+            let cropped = other.crop_imm(cx, cy, cw, ch);
+            let resized = cropped.resize_exact(tw, th, FilterType::Triangle);
+            flatten_onto_white(resized)
+        }
+    }
 }
 
 fn fit_with_blur_rgb(img: &DynamicImage, tw: u32, th: u32) -> RgbImage {
-    let flat_bg_src = flatten_onto_white(img);
-    let bg_cover = center_cover_rgb(&flat_bg_src, tw, th);
+    let bg_cover = center_cover_flattened_rgb(img, tw, th);
     let mut bg = imageops::fast_blur(&bg_cover, 24.0);
+    drop(bg_cover);
     for p in bg.pixels_mut() {
         p[0] = (f32::from(p[0]) * 0.7).round().clamp(0.0, 255.0) as u8;
         p[1] = (f32::from(p[1]) * 0.7).round().clamp(0.0, 255.0) as u8;
@@ -414,10 +467,16 @@ fn fit_with_blur_rgb(img: &DynamicImage, tw: u32, th: u32) -> RgbImage {
     let scale = (f64::from(tw) / f64::from(sw)).min(f64::from(th) / f64::from(sh));
     let fg_w = ((f64::from(sw) * scale).round() as u32).clamp(1, tw);
     let fg_h = ((f64::from(sh) * scale).round() as u32).clamp(1, th);
-    let fg_rgba = imageops::resize(&img.to_rgba8(), fg_w, fg_h, FilterType::Lanczos3);
-
     let offset_x = (tw - fg_w) / 2;
     let offset_y = (th - fg_h) / 2;
+
+    let fg_scaled = img.resize_exact(fg_w, fg_h, FilterType::Lanczos3);
+    if !fg_scaled.color().has_alpha() {
+        let fg_rgb = fg_scaled.into_rgb8();
+        imageops::replace(&mut bg, &fg_rgb, i64::from(offset_x), i64::from(offset_y));
+        return bg;
+    }
+    let fg_rgba = fg_scaled.into_rgba8();
     for y in 0..fg_h {
         for x in 0..fg_w {
             let src = fg_rgba.get_pixel(x, y);
@@ -436,16 +495,19 @@ fn fit_with_blur_rgb(img: &DynamicImage, tw: u32, th: u32) -> RgbImage {
     bg
 }
 
-fn for_reference_rgb(img: &DynamicImage) -> RgbImage {
-    let rgb = flatten_onto_white(img);
-    let (sw, sh) = rgb.dimensions();
+fn for_reference_rgb(img: DynamicImage) -> RgbImage {
+    let (sw, sh) = (img.width(), img.height());
     if sw <= FOR_REFERENCE_MAX && sh <= FOR_REFERENCE_MAX {
-        return rgb;
+        return flatten_onto_white(img);
     }
     let scale = (f64::from(FOR_REFERENCE_MAX) / f64::from(sw))
         .min(f64::from(FOR_REFERENCE_MAX) / f64::from(sh));
     let dw = ((f64::from(sw) * scale).round() as u32).max(1);
     let dh = ((f64::from(sh) * scale).round() as u32).max(1);
+    if !img.color().has_alpha() {
+        return img.resize_exact(dw, dh, FilterType::Lanczos3).into_rgb8();
+    }
+    let rgb = flatten_onto_white(img);
     imageops::resize(&rgb, dw, dh, FilterType::Lanczos3)
 }
 
@@ -458,29 +520,29 @@ fn build_contact_sheet(images_b64: &[String], selected: i32) -> Result<Vec<u8>, 
     let inner_w = CONTACT_TILE_W - CONTACT_FRAME * 2;
     let inner_h = CONTACT_TILE_H - CONTACT_FRAME * 2;
 
-    let tiles: Result<Vec<RgbImage>, ImgErr> = images_b64
-        .par_iter()
-        .enumerate()
-        .map(|(i, b64)| {
-            let bytes = decode_b64(b64)?;
-            let img = decode_oriented_image(&bytes)?;
-            let inner = fit_with_blur_rgb(&img, inner_w, inner_h);
-            let frame_color = if i as i32 == selected {
-                Rgb([0xff, 0xcc, 0x00])
-            } else {
-                Rgb([0x20, 0x22, 0x25])
-            };
-            let mut tile = RgbImage::from_pixel(CONTACT_TILE_W, CONTACT_TILE_H, frame_color);
-            for y in 0..inner_h {
-                for x in 0..inner_w {
-                    tile.put_pixel(x + CONTACT_FRAME, y + CONTACT_FRAME, *inner.get_pixel(x, y));
-                }
+    // Decode and downscale tiles sequentially so peak RSS per contact-sheet request never exceeds
+    // a single full-resolution decoded image within the 384Mi container budget.
+    let mut tiles = Vec::with_capacity(images_b64.len());
+    for (i, b64) in images_b64.iter().enumerate() {
+        let bytes = decode_b64(b64)?;
+        let img = decode_oriented_image(&bytes)?;
+        drop(bytes);
+        let inner = fit_with_blur_rgb(&img, inner_w, inner_h);
+        drop(img);
+        let frame_color = if i as i32 == selected {
+            Rgb([0xff, 0xcc, 0x00])
+        } else {
+            Rgb([0x20, 0x22, 0x25])
+        };
+        let mut tile = RgbImage::from_pixel(CONTACT_TILE_W, CONTACT_TILE_H, frame_color);
+        for y in 0..inner_h {
+            for x in 0..inner_w {
+                tile.put_pixel(x + CONTACT_FRAME, y + CONTACT_FRAME, *inner.get_pixel(x, y));
             }
-            Ok(tile)
-        })
-        .collect();
+        }
+        tiles.push(tile);
+    }
 
-    let tiles = tiles?;
     let cols = (tiles.len().min(2)) as u32;
     let rows = tiles.len().div_ceil(2) as u32;
     let mut canvas = RgbImage::from_pixel(
@@ -500,6 +562,13 @@ fn build_contact_sheet(images_b64: &[String], selected: i32) -> Result<Vec<u8>, 
     encode_jpeg_rgb(&canvas)
 }
 
+fn validate_output_dimensions(tw: u32, th: u32) -> Result<(), ImgErr> {
+    if tw == 0 || th == 0 || tw > MAX_OUTPUT_DIMENSION || th > MAX_OUTPUT_DIMENSION {
+        return Err(ImgErr::Invalid("invalid target size".to_string()));
+    }
+    Ok(())
+}
+
 pub fn process_image(req: &ImageProcessRequest) -> ImageProcessResponse {
     match req.op.as_str() {
         "default_mode" => {
@@ -509,9 +578,8 @@ pub fn process_image(req: &ImageProcessRequest) -> ImageProcessResponse {
             let (Some(tw), Some(th)) = (req.width, req.height) else {
                 return ImgErr::Invalid("missing width/height".to_string()).into_response();
             };
-            if tw == 0 || th == 0 {
-                return ImgErr::Invalid("width/height must be positive".to_string())
-                    .into_response();
+            if let Err(e) = validate_output_dimensions(tw, th) {
+                return e.into_response();
             }
             let res = decode_b64(raw).and_then(|bytes| read_oriented_dimensions(&bytes));
             match res {
@@ -537,14 +605,15 @@ pub fn process_image(req: &ImageProcessRequest) -> ImageProcessResponse {
             let (Some(tw), Some(th)) = (req.width, req.height) else {
                 return ImgErr::Invalid("missing width/height".to_string()).into_response();
             };
-            if tw == 0 || th == 0 || u64::from(tw) * u64::from(th) > MAX_INPUT_PIXELS {
-                return ImgErr::Invalid("invalid target size".to_string()).into_response();
+            if let Err(e) = validate_output_dimensions(tw, th) {
+                return e.into_response();
             }
             let res = decode_b64(raw)
                 .and_then(|bytes| decode_oriented_image(&bytes))
                 .and_then(|img| {
-                    let rgb = flatten_onto_white(&img);
+                    let rgb = flatten_onto_white(img);
                     let cropped = attention_crop_rgb(&rgb, tw, th);
+                    drop(rgb);
                     encode_jpeg_rgb(&cropped)
                 });
             match res {
@@ -562,13 +631,14 @@ pub fn process_image(req: &ImageProcessRequest) -> ImageProcessResponse {
             let (Some(tw), Some(th)) = (req.width, req.height) else {
                 return ImgErr::Invalid("missing width/height".to_string()).into_response();
             };
-            if tw == 0 || th == 0 || u64::from(tw) * u64::from(th) > MAX_INPUT_PIXELS {
-                return ImgErr::Invalid("invalid target size".to_string()).into_response();
+            if let Err(e) = validate_output_dimensions(tw, th) {
+                return e.into_response();
             }
             let res = decode_b64(raw)
                 .and_then(|bytes| decode_oriented_image(&bytes))
                 .and_then(|img| {
                     let out = fit_with_blur_rgb(&img, tw, th);
+                    drop(img);
                     encode_jpeg_rgb(&out)
                 });
             match res {
@@ -586,7 +656,7 @@ pub fn process_image(req: &ImageProcessRequest) -> ImageProcessResponse {
             let res = decode_b64(raw)
                 .and_then(|bytes| decode_oriented_image(&bytes))
                 .and_then(|img| {
-                    let out = for_reference_rgb(&img);
+                    let out = for_reference_rgb(img);
                     encode_jpeg_rgb(&out)
                 });
             match res {
@@ -710,7 +780,8 @@ fn decode_tile_64(bytes: &[u8]) -> Option<RgbaImage> {
     let scale = (f64::from(EMOJI_TILE) / f64::from(sw)).min(f64::from(EMOJI_TILE) / f64::from(sh));
     let dw = ((f64::from(sw) * scale).round() as u32).clamp(1, EMOJI_TILE);
     let dh = ((f64::from(sh) * scale).round() as u32).clamp(1, EMOJI_TILE);
-    let resized = imageops::resize(&img.to_rgba8(), dw, dh, FilterType::Lanczos3);
+    let resized = img.resize_exact(dw, dh, FilterType::Lanczos3).into_rgba8();
+    drop(img);
     let mut canvas = RgbaImage::from_pixel(EMOJI_TILE, EMOJI_TILE, Rgba([0, 0, 0, 0]));
     let ox = (EMOJI_TILE - dw) / 2;
     let oy = (EMOJI_TILE - dh) / 2;
@@ -814,7 +885,10 @@ impl EmojiCombiner {
         }
         let url = format!("https://cdn.discordapp.com/emojis/{id}.png?size=96");
         let _permit = self.semaphore.acquire().await.ok()?;
-        let resp = match self.client.get(&url).send().await {
+        if let Some(hit) = self.cache_get(id) {
+            return hit;
+        }
+        let mut resp = match self.client.get(&url).send().await {
             Ok(r) if r.status().is_success() => r,
             _ => return None,
         };
@@ -823,11 +897,16 @@ impl EmojiCombiner {
                 return None;
             }
         }
-        let bytes = match resp.bytes().await {
-            Ok(b) if !b.is_empty() && b.len() <= EMOJI_MAX_BYTES => b,
-            _ => return None,
-        };
-        let raw = bytes.to_vec();
+        let mut raw = Vec::new();
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if raw.len() + chunk.len() > EMOJI_MAX_BYTES {
+                return None;
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        if raw.is_empty() {
+            return None;
+        }
         let tile = tokio::task::spawn_blocking(move || decode_tile_64(&raw))
             .await
             .ok()
@@ -839,11 +918,19 @@ impl EmojiCombiner {
 
     pub async fn combine_emojis(&self, req: &EmojiCombineRequest) -> EmojiCombineResponse {
         let max_groups = req.max_groups.clamp(1, 8);
+        let groups: Vec<EmojiGroup> = req.groups.iter().take(MAX_EMOJI_GROUPS).cloned().collect();
         let mut local_tiles: HashMap<String, Option<Arc<RgbaImage>>> = HashMap::new();
 
-        // Decode any caller-provided preloaded tiles (used by unit tests / overrides).
-        for (id, b64) in &req.preloaded_tiles {
+        // Decode any caller-provided preloaded tiles (used by unit tests / overrides), capped to
+        // MAX_PRELOADED_TILES and EMOJI_MAX_BYTES.
+        for (id, b64) in req.preloaded_tiles.iter().take(MAX_PRELOADED_TILES) {
+            if b64.len() > EMOJI_MAX_BYTES * 2 {
+                continue;
+            }
             if let Ok(bytes) = decode_b64(b64) {
+                if bytes.len() > EMOJI_MAX_BYTES {
+                    continue;
+                }
                 let decoded = tokio::task::spawn_blocking(move || decode_tile_64(&bytes))
                     .await
                     .ok()
@@ -856,7 +943,7 @@ impl EmojiCombiner {
         // Collect unique emoji IDs we may need to inspect/stitch across valid groups.
         let mut needed_ids: Vec<String> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
-        for g in &req.groups {
+        for g in &groups {
             if g.rows.is_empty()
                 || g.rows.len() > EMOJI_MAX_SIDE
                 || g.rows
@@ -902,7 +989,6 @@ impl EmojiCombiner {
             }
         }
 
-        let groups = req.groups.clone();
         tokio::task::spawn_blocking(move || {
             let mut combined_indices = Vec::new();
             let mut pictures = Vec::new();
@@ -1212,5 +1298,79 @@ mod tests {
         assert_eq!(img.dimensions(), (128, 64));
         assert_eq!(img.get_pixel(10, 10), &Rgba([255, 0, 0, 255]));
         assert_eq!(img.get_pixel(100, 10), &Rgba([0, 255, 0, 255]));
+    }
+
+    fn synthesize_png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut ihdr_type_and_data = Vec::with_capacity(17);
+        ihdr_type_and_data.extend_from_slice(b"IHDR");
+        ihdr_type_and_data.extend_from_slice(&width.to_be_bytes());
+        ihdr_type_and_data.extend_from_slice(&height.to_be_bytes());
+        ihdr_type_and_data.extend_from_slice(&[8, 6, 0, 0, 0]);
+
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in &ihdr_type_and_data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc = !crc;
+
+        let mut out = Vec::with_capacity(33);
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr_type_and_data);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn rejects_oversized_input_and_output_dimensions() {
+        // 4100 x 4100 = 16.81 MP (> 16 MP MAX_INPUT_PIXELS), within 8192 axis limit -> rejected
+        let over_16mp_b64 = BASE64.encode(synthesize_png_header(4100, 4100));
+        // 8193 x 100 exceeds MAX_INPUT_DIMENSION (8192) -> rejected by ImageReader Limits
+        let over_axis_b64 = BASE64.encode(synthesize_png_header(8193, 100));
+
+        for bomb in [&over_16mp_b64, &over_axis_b64] {
+            for op in ["default_mode", "crop", "fit_blur", "for_reference"] {
+                let resp = process_image(&ImageProcessRequest {
+                    op: op.to_string(),
+                    image_base64: Some(bomb.clone()),
+                    images_base64: vec![],
+                    width: Some(800),
+                    height: Some(320),
+                    selected: -1,
+                });
+                assert_eq!(
+                    resp.error_code.as_deref(),
+                    Some("invalid_image"),
+                    "expected invalid_image for op={op}"
+                );
+            }
+        }
+
+        // Oversized caller-requested output dimensions (> 4096) are rejected before decoding.
+        let valid_b64 = BASE64.encode(make_solid_png(64, 64, Rgba([200, 100, 50, 255])));
+        for (w, h) in [(4097, 320), (800, 4097), (50_000, 50_000), (0, 320)] {
+            for op in ["default_mode", "crop", "fit_blur"] {
+                let resp = process_image(&ImageProcessRequest {
+                    op: op.to_string(),
+                    image_base64: Some(valid_b64.clone()),
+                    images_base64: vec![],
+                    width: Some(w),
+                    height: Some(h),
+                    selected: -1,
+                });
+                assert_eq!(
+                    resp.error_code.as_deref(),
+                    Some("invalid_image"),
+                    "expected invalid_image for op={op} ({w}x{h})"
+                );
+            }
+        }
     }
 }

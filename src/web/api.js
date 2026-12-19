@@ -5,31 +5,95 @@ const workerListener = require('../miscellaneous/workerlistener')
 const zenoh = require('../miscellaneous/zenoh')
 
 const MAX_JSON_BODY = 512 * 1024
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const JSON_CONTENT_TYPE_RE = /^\s*application\/json(?:\s*;|$)/i
+const GUILD_ID_PARAM_RE = /^\d{1,25}$/
+const CF_EMAIL_RE = /^[^@\s]{1,64}@[^@\s]{1,190}$/
+
+const JSON_SECURITY_HEADERS = Object.freeze({
+  'Content-Type': 'application/json; charset=utf-8',
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'same-origin',
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains'
+})
 
 function sendJson (res, status, data) {
   const payload = JSON.stringify(data)
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff'
-  })
+  res.writeHead(status, JSON_SECURITY_HEADERS)
   res.end(payload)
+}
+
+function deriveOperator (req) {
+  const raw = String(req?.headers?.['cf-access-authenticated-user-email'] || '').trim()
+  if (raw && CF_EMAIL_RE.test(raw)) {
+    return `cf:${raw}`.slice(0, 64)
+  }
+  return 'web-console'
+}
+
+function validateCsrfRequest (req, method) {
+  if (!STATE_CHANGING_METHODS.has(method)) return null
+
+  const secFetchSite = req.headers?.['sec-fetch-site']
+  if (secFetchSite !== undefined) {
+    const sfs = String(secFetchSite).trim().toLowerCase()
+    if (sfs !== 'same-origin' && sfs !== 'none') {
+      return { status: 403, error: 'Cross-origin request blocked' }
+    }
+  }
+
+  const originHeader = req.headers?.origin
+  if (originHeader !== undefined) {
+    let originHost = null
+    try {
+      originHost = new URL(String(originHeader)).host.toLowerCase()
+    } catch (_) {}
+    const expectedHost = String(req.headers?.['x-forwarded-host'] || req.headers?.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase()
+    if (!originHost || !expectedHost || originHost !== expectedHost) {
+      return { status: 403, error: 'Origin mismatch' }
+    }
+  }
+
+  const rawContentType = req.headers?.['content-type']
+  if (method !== 'DELETE' || rawContentType !== undefined) {
+    if (!JSON_CONTENT_TYPE_RE.test(String(rawContentType || ''))) {
+      return { status: 415, error: 'Content-Type must be application/json' }
+    }
+  }
+
+  return null
 }
 
 async function readJsonBody (req, maxBytes = MAX_JSON_BODY) {
   const chunks = []
   let size = 0
   let oversized = false
+  let hardCapExceeded = false
   const hardDrainCap = maxBytes * 4
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-    size += buf.length
-    if (size > maxBytes) {
-      oversized = true
-      if (size > hardDrainCap) break
-      continue
+  try {
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      size += buf.length
+      if (size > maxBytes) {
+        oversized = true
+        if (size > hardDrainCap) {
+          hardCapExceeded = true
+          break
+        }
+        continue
+      }
+      chunks.push(buf)
     }
-    chunks.push(buf)
+  } catch (e) {
+    if (!oversized) throw e
+  }
+  if (hardCapExceeded) {
+    req.destroy?.()
   }
   if (oversized) {
     const err = new Error('Payload too large')
@@ -70,6 +134,11 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
     const guildID = sp.get('guildId') || null
 
     try {
+      const csrfErr = validateCsrfRequest(req, method)
+      if (csrfErr) return sendJson(res, csrfErr.status, { error: csrfErr.error })
+
+      const operator = deriveOperator(req)
+
       // GET /api/meta
       if (pathname === '/api/meta') {
         if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
@@ -194,11 +263,16 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
       if (pathname === '/api/messages/delete') {
         if (method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed' })
         const body = await readJsonBody(req)
+        const targetGuildID = String(body.guildId || '').trim()
+        if (!GUILD_ID_PARAM_RE.test(targetGuildID)) {
+          return sendJson(res, 400, { error: 'guildId is required' })
+        }
         const result = await queries.deleteMessagesByIds({
-          guildID: body.guildId || null,
+          guildID: targetGuildID,
           messageIds: body.messageIds,
           targets: body.targets,
-          reason: body.reason || ''
+          reason: body.reason || '',
+          operator
         })
         if (result.error) return sendJson(res, result.status || 400, { error: result.error })
         const cleaned = [...(result.data.deletedIds || []), ...(result.data.alreadyDeletedIds || [])]
@@ -210,8 +284,12 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
       if (pathname === '/api/messages/purge') {
         if (method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed' })
         const body = await readJsonBody(req)
+        const targetGuildID = String(body.guildId || '').trim()
+        if (!GUILD_ID_PARAM_RE.test(targetGuildID)) {
+          return sendJson(res, 400, { error: 'guildId is required' })
+        }
         const result = await queries.purgeMessagesByWord({
-          guildID: body.guildId || null,
+          guildID: targetGuildID,
           word: body.word,
           channelID: body.channelId || null,
           authorID: body.authorId || null,
@@ -220,7 +298,8 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
           limit: body.limit ?? 50,
           includeLive: Boolean(body.includeLive),
           dryRun: Boolean(body.dryRun),
-          reason: body.reason || ''
+          reason: body.reason || '',
+          operator
         })
         if (result.error) return sendJson(res, result.status || 400, { error: result.error })
         if (!result.data.dryRun) {
@@ -378,7 +457,7 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
         }
         if (method === 'POST') {
           const body = await readJsonBody(req)
-          const result = await queries.createGuildTagRule(gId, body)
+          const result = await queries.createGuildTagRule(gId, body, { operator })
           if (result.error) return sendJson(res, result.status || 400, { error: result.error })
           broadcast({ type: 'guildSettingsUpdated', guildID: gId })
           return sendJson(res, 201, { rule: result.rule, ...result.data })
@@ -396,7 +475,7 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
         }
         if (method === 'PATCH') {
           const body = await readJsonBody(req)
-          const result = await queries.updateGuildTagRule(gId, ruleId, body)
+          const result = await queries.updateGuildTagRule(gId, ruleId, body, { operator })
           if (result.error) return sendJson(res, result.status || 400, { error: result.error })
           broadcast({ type: 'guildSettingsUpdated', guildID: gId })
           return sendJson(res, 200, { rule: result.rule, ...result.data })
@@ -422,7 +501,7 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
         }
         if (method === 'PATCH') {
           const body = await readJsonBody(req)
-          const result = await queries.updateGuildTokenBombSettings(gId, body)
+          const result = await queries.updateGuildTokenBombSettings(gId, body, { operator })
           if (result.error) return sendJson(res, result.status || 400, { error: result.error })
           broadcast({ type: 'guildSettingsUpdated', guildID: gId })
           return sendJson(res, 200, { settings: result.settings, ...result.data })
@@ -442,7 +521,7 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
         }
         if (method === 'PATCH') {
           const body = await readJsonBody(req)
-          const result = await queries.updateGuildSecurityShieldSettings(gId, body)
+          const result = await queries.updateGuildSecurityShieldSettings(gId, body, { operator })
           if (result.error) return sendJson(res, result.status || 400, { error: result.error })
           broadcast({ type: 'guildSettingsUpdated', guildID: gId })
           return sendJson(res, 200, { settings: result.settings, ...result.data })
@@ -463,4 +542,4 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
   }
 }
 
-module.exports = { createApiHandler, sendJson, readJsonBody, MAX_JSON_BODY }
+module.exports = { createApiHandler, sendJson, readJsonBody, deriveOperator, MAX_JSON_BODY }

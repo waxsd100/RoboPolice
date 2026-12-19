@@ -11,6 +11,7 @@ const dbUpdate = require('../db/interfaces/postgres/update')
 const youtubeDB = require('../db/interfaces/postgres/youtube')
 const mentionLogsDB = require('../db/interfaces/postgres/mentionLogs')
 const wordPurge = require('../bot/modules/wordPurge')
+const { hasDangerousRolePermissions } = require('../bot/utils/moderationActions')
 const { defaultTaskConfig, supportsMinimalThinking } = require('../bot/modules/eventDrafter')
 const { formatWickSlashCommand } = require('../bot/modules/wickModeration')
 const { usdOf } = require('../bot/utils/geminiPrices')
@@ -28,7 +29,27 @@ const REVIEW_STATUSES = Object.freeze(['open', 'confirmed', 'false_positive', 'r
 const PROFILE_STATUSES = Object.freeze(['active', 'restricted', 'left', 'kicked', 'banned'])
 const ALERT_VERDICTS = Object.freeze(['likely_alt', 'possible_alt', 'unlikely', 'insufficient'])
 const ALERT_TRIGGERS = Object.freeze(['join', 'messages', 'manual'])
-const DISCORD_ID_RE = /^\d{15,22}$/
+const DISCORD_ID_RE = /^\d{15,25}$/
+const MAX_OFFSET = 10000
+const MAX_MENTION_STATS_ROWS = 20000
+const MAX_CONCURRENT_LIVE_OPS = 2
+
+let activeLiveOps = 0
+const liveOpWaiters = []
+
+async function withLiveOpLimit (fn) {
+  if (activeLiveOps >= MAX_CONCURRENT_LIVE_OPS) {
+    await new Promise(resolve => liveOpWaiters.push(resolve))
+  }
+  activeLiveOps++
+  try {
+    return await fn()
+  } finally {
+    activeLiveOps--
+    const next = liveOpWaiters.shift()
+    if (next) next()
+  }
+}
 
 function clampLimit (raw, fallback = 50, max = 200) {
   const n = Number(raw)
@@ -39,7 +60,7 @@ function clampLimit (raw, fallback = 50, max = 200) {
 function clampOffset (raw) {
   const n = Number(raw)
   if (!Number.isFinite(n) || n < 0) return 0
-  return Math.floor(n)
+  return Math.min(Math.floor(n), MAX_OFFSET)
 }
 
 function cleanQueryText (raw, maxLen = 120) {
@@ -186,7 +207,9 @@ async function getOverview ({ guildID = null } = {}) {
          output_tokens,
          thinking_tokens
        FROM v_mention_logs
-       WHERE created_at >= now() - INTERVAL '14 days' ${guildAnd}`,
+       WHERE created_at >= now() - INTERVAL '14 days' ${guildAnd}
+       ORDER BY created_at DESC
+       LIMIT ${MAX_MENTION_STATS_ROWS}`,
       params
     ),
     pool.query(
@@ -656,7 +679,10 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
   const off = clampOffset(offset)
   const search = cleanQueryText(q, wordPurge.MAX_WORD_LEN)
   const mode = wordPurge.normalizeMatchMode(matchMode)
-  const safeDays = wordPurge.parseDays(days)
+  let safeDays = wordPurge.parseDays(days)
+  if (search && mode === 'contains' && [...search].length === 1 && !authorID && !channelID && (!safeDays || safeDays > 7)) {
+    safeDays = 7
+  }
 
   if (source === 'snapshots') {
     const conds = []
@@ -812,10 +838,11 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
       [String(channelID)]
     )
     const chInfo = chRes.rows[0] || null
+    const guildMatches = !guildID || !chInfo || chInfo.guild_id === String(guildID)
     const liveGuildID = chInfo?.guild_id || guildID || null
-    if (chInfo || (guildID && await ensureGuildExists(String(guildID)))) {
+    if (guildMatches && (chInfo || (guildID && await ensureGuildExists(String(guildID))))) {
       liveScanned = true
-      const liveMatches = await wordPurge.scanLiveChannelRest({
+      const liveMatches = await withLiveOpLimit(() => wordPurge.scanLiveChannelRest({
         channelID: String(channelID),
         guildID: liveGuildID,
         guildName: chInfo?.guild_name || null,
@@ -826,7 +853,7 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
         matchMode: mode,
         fetchImpl,
         token
-      })
+      }))
       if (liveMatches.length > 0) {
         const byId = new Map()
         for (const r of items) byId.set(String(r.id), r)
@@ -862,7 +889,16 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
   }
 }
 
-async function deleteMessagesByIds ({ guildID = null, messageIds = [], targets = [], reason = '', fetchImpl = global.fetch, token = process.env.BOT_TOKEN } = {}) {
+function formatWebActorLabel (operator) {
+  const op = String(operator || '').trim()
+  return op && op !== 'web-console' ? `Web Console (${op})` : 'Web Console'
+}
+
+async function deleteMessagesByIds ({ guildID = null, messageIds = [], targets = [], reason = '', operator = 'web-console', fetchImpl = global.fetch, token = process.env.BOT_TOKEN } = {}) {
+  if (!guildID || !DISCORD_ID_RE.test(String(guildID))) {
+    return { error: 'Valid guildId is required', status: 400 }
+  }
+  const cleanGuildID = String(guildID)
   const rawIds = [
     ...(Array.isArray(messageIds) ? messageIds : []),
     ...(Array.isArray(targets) ? targets.map(t => t?.id) : [])
@@ -874,44 +910,29 @@ async function deleteMessagesByIds ({ guildID = null, messageIds = [], targets =
   if (cleanIds.length > wordPurge.MAX_DELETE_PER_RUN) {
     return { error: `1回の操作で削除できる上限は最大 ${wordPurge.MAX_DELETE_PER_RUN} 件です`, status: 400 }
   }
-  if (guildID && !DISCORD_ID_RE.test(String(guildID))) {
-    return { error: 'Invalid guildId', status: 400 }
-  }
 
-  const params = [cleanIds]
-  let guildClause = ''
-  if (guildID) {
-    params.push(String(guildID))
-    guildClause = `AND m.guild_id = $${params.length}`
-  }
   const { rows } = await pool.query(
     `SELECT m.id, m.guild_id, m.channel_id, c.name AS channel_name
      FROM messages m
      LEFT JOIN discord_channels c ON c.id = m.channel_id
-     WHERE m.id = ANY($1::text[]) AND m.channel_id IS NOT NULL ${guildClause}`,
-    params
+     WHERE m.id = ANY($1::text[]) AND m.channel_id IS NOT NULL AND m.guild_id = $2`,
+    [cleanIds, cleanGuildID]
   )
 
   const resolvedById = new Map()
   for (const r of rows) resolvedById.set(String(r.id), r)
 
   // Allow deleting live-scanned Discord messages not yet stored in `messages` only when their
-  // channel belongs to a known `discord_channels` row (matching guildID if specified).
+  // channel belongs to a known `discord_channels` row of the requested guildID.
   const liveCandidates = (Array.isArray(targets) ? targets : [])
     .filter(t => t && DISCORD_ID_RE.test(String(t.id || '')) && DISCORD_ID_RE.test(String(t.channelId || t.channel_id || '')))
     .filter(t => !resolvedById.has(String(t.id)))
 
   if (liveCandidates.length > 0) {
     const chIds = [...new Set(liveCandidates.map(t => String(t.channelId || t.channel_id)))]
-    const chParams = [chIds]
-    let chGuildClause = ''
-    if (guildID) {
-      chParams.push(String(guildID))
-      chGuildClause = `AND guild_id = $${chParams.length}`
-    }
     const chRes = await pool.query(
-      `SELECT id, guild_id, name FROM discord_channels WHERE id = ANY($1::text[]) ${chGuildClause}`,
-      chParams
+      'SELECT id, guild_id, name FROM discord_channels WHERE id = ANY($1::text[]) AND guild_id = $2',
+      [chIds, cleanGuildID]
     )
     const knownChannels = new Map(chRes.rows.map(c => [String(c.id), c]))
     for (const t of liveCandidates) {
@@ -932,17 +953,16 @@ async function deleteMessagesByIds ({ guildID = null, messageIds = [], targets =
     return { error: '削除可能な対象メッセージが見つかりませんでした（既に削除済みかチャンネルID不明です）', status: 404 }
   }
 
-  const targetGuildID = guildID || finalTargets[0].guild_id || null
   const safeReason = String(reason || '').trim().slice(0, 300) || 'RoboPolice Web Console message delete'
   try {
-    const result = await wordPurge.deleteMessagesFromDiscord({
-      guildID: targetGuildID,
+    const result = await withLiveOpLimit(() => wordPurge.deleteMessagesFromDiscord({
+      guildID: cleanGuildID,
       targets: finalTargets,
       reason: safeReason,
-      actorLabel: 'Web Console',
+      actorLabel: formatWebActorLabel(operator),
       fetchImpl,
       token
-    })
+    }))
     return { data: result }
   } catch (err) {
     return { error: err.message || 'Failed to delete messages', status: err.status || 500 }
@@ -960,17 +980,14 @@ async function purgeMessagesByWord ({
   includeLive = false,
   dryRun = false,
   reason = '',
+  operator = 'web-console',
   fetchImpl = global.fetch,
   token = process.env.BOT_TOKEN
 } = {}) {
-  if (guildID) {
-    if (!DISCORD_ID_RE.test(String(guildID))) {
-      return { error: 'Invalid guildId', status: 400 }
-    }
-    if (!(await ensureGuildExists(String(guildID)))) {
-      return { error: 'Guild not found', status: 404 }
-    }
+  if (!guildID || !DISCORD_ID_RE.test(String(guildID))) {
+    return { error: 'Valid guildId is required', status: 400 }
   }
+  const cleanGuildID = String(guildID)
   const clean = wordPurge.cleanWord(word)
   if (!clean) {
     return { error: '検索する単語（word）を指定してください', status: 400 }
@@ -984,6 +1001,9 @@ async function purgeMessagesByWord ({
   if (matchMode !== undefined && matchMode !== null && !wordPurge.MATCH_MODES.includes(String(matchMode))) {
     return { error: `matchMode must be one of ${wordPurge.MATCH_MODES.join(', ')}`, status: 400 }
   }
+  if (!(await ensureGuildExists(cleanGuildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
 
   const mode = wordPurge.normalizeMatchMode(matchMode)
   const safeDays = wordPurge.parseDays(days)
@@ -991,12 +1011,12 @@ async function purgeMessagesByWord ({
 
   let allowLiveRest = false
   if (includeLive && channelID) {
-    const chRes = await pool.query('SELECT id, guild_id FROM discord_channels WHERE id = $1', [String(channelID)])
-    allowLiveRest = chRes.rows.length > 0 && (!guildID || chRes.rows[0].guild_id === String(guildID))
+    const chRes = await pool.query('SELECT id, guild_id FROM discord_channels WHERE id = $1 AND guild_id = $2', [String(channelID), cleanGuildID])
+    allowLiveRest = chRes.rows.length > 0
   }
 
-  const search = await wordPurge.searchMatchingMessages({
-    guildID: guildID ? String(guildID) : null,
+  const runSearch = () => wordPurge.searchMatchingMessages({
+    guildID: cleanGuildID,
     word: clean,
     channelID: channelID ? String(channelID) : null,
     authorID: authorID ? String(authorID) : null,
@@ -1007,12 +1027,13 @@ async function purgeMessagesByWord ({
     fetchImpl,
     token
   })
+  const search = allowLiveRest ? await withLiveOpLimit(runSearch) : await runSearch()
 
   if (dryRun) {
     return {
       data: {
         dryRun: true,
-        guildId: guildID ? String(guildID) : null,
+        guildId: cleanGuildID,
         word: clean,
         matchMode: mode,
         total: search.total,
@@ -1034,7 +1055,7 @@ async function purgeMessagesByWord ({
     return {
       data: {
         dryRun: false,
-        guildId: guildID ? String(guildID) : null,
+        guildId: cleanGuildID,
         word: clean,
         matchMode: mode,
         totalMatched: 0,
@@ -1052,19 +1073,19 @@ async function purgeMessagesByWord ({
 
   const safeReason = String(reason || '').trim().slice(0, 300) || `RoboPolice Web Console word purge: "${clean}"`
   try {
-    const result = await wordPurge.deleteMessagesFromDiscord({
-      guildID: guildID ? String(guildID) : (search.items[0]?.guild_id || null),
+    const result = await withLiveOpLimit(() => wordPurge.deleteMessagesFromDiscord({
+      guildID: cleanGuildID,
       targets: search.items,
       word: clean,
       reason: safeReason,
-      actorLabel: 'Web Console',
+      actorLabel: formatWebActorLabel(operator),
       fetchImpl,
       token
-    })
+    }))
     return {
       data: {
         dryRun: false,
-        guildId: guildID ? String(guildID) : null,
+        guildId: cleanGuildID,
         word: clean,
         matchMode: mode,
         totalMatched: search.total,
@@ -1138,7 +1159,8 @@ async function getMentionStats ({ guildID = null, days = 14 } = {}) {
             gemini_calls, seconds, created_at
      FROM v_mention_logs
      WHERE created_at >= now() - ($1::int || ' days')::interval ${guildClause}
-     ORDER BY created_at ASC`,
+     ORDER BY created_at DESC
+     LIMIT ${MAX_MENTION_STATS_ROWS}`,
     params
   )
 
@@ -1215,7 +1237,7 @@ async function getMentionStats ({ guildID = null, days = 14 } = {}) {
       cacheHitRate: promptTokens > 0 ? Math.round((cachedTokens / promptTokens) * 1000) / 10 : 0,
       usd: Number(totalUsd.toFixed(4))
     },
-    daily: [...byDay.values()].map(d => ({ ...d, usd: Number(d.usd.toFixed(4)) })),
+    daily: [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day)).map(d => ({ ...d, usd: Number(d.usd.toFixed(4)) })),
     models: [...byModel.values()].sort((a, b) => b.usd - a.usd).map(m => ({ ...m, usd: Number(m.usd.toFixed(4)) })),
     kinds: [...byKind.entries()].map(([kind, count]) => ({ kind, count })).sort((a, b) => b.count - a.count),
     topUsers: [...byUser.values()].sort((a, b) => b.tokens - a.tokens).slice(0, 10).map(u => ({ ...u, usd: Number(u.usd.toFixed(4)) }))
@@ -1638,16 +1660,46 @@ async function listGuildTagRules (guildID) {
   return { items }
 }
 
-async function createGuildTagRule (guildID, payload = {}) {
+function stripClientAuditFields (input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {}
+  const clean = { ...input }
+  delete clean.updatedBy
+  delete clean.updated_by
+  delete clean.automodRuleId
+  delete clean.automod_rule_id
+  delete clean.token_automod_rule_id
+  return clean
+}
+
+function validateWebPunishmentRole (guildID, roleID) {
+  if (!roleID) return null
+  const guild = global.bot?.guilds?.get?.(String(guildID))
+  const role = guild?.roles?.get?.(String(roleID))
+  if (!role) return null
+  if (role.managed) {
+    return '連携（Bot / インテグレーション管理）ロールは処罰ロールに設定できません'
+  }
+  if (hasDangerousRolePermissions(role)) {
+    return '管理系権限（管理者・サーバー管理・ロール管理・BAN 等）を持つロールは自動処罰ロールに設定できません'
+  }
+  return null
+}
+
+async function createGuildTagRule (guildID, payload = {}, { operator = 'web-console' } = {}) {
   if (!guildID || !(await ensureGuildExists(guildID))) {
     return { error: 'Guild not found', status: 404 }
   }
+  const cleanPayload = stripClientAuditFields(payload)
   const validated = serverTagRules.validateRuleInput({
-    ...payload,
-    updatedBy: payload?.updatedBy || 'web-console'
+    ...cleanPayload,
+    updatedBy: operator || 'web-console'
   })
   if (validated.error) {
     return { error: validated.error, status: 400 }
+  }
+  if (validated.value.action === 'role' && validated.value.roleId) {
+    const roleErr = validateWebPunishmentRole(guildID, validated.value.roleId)
+    if (roleErr) return { error: roleErr, status: 400 }
   }
   try {
     const rule = await serverTagRules.upsertRule(guildID, validated.value)
@@ -1657,7 +1709,7 @@ async function createGuildTagRule (guildID, payload = {}) {
   }
 }
 
-async function updateGuildTagRule (guildID, ruleId, patch = {}) {
+async function updateGuildTagRule (guildID, ruleId, patch = {}, { operator = 'web-console' } = {}) {
   if (!guildID || !(await ensureGuildExists(guildID))) {
     return { error: 'Guild not found', status: 404 }
   }
@@ -1665,8 +1717,18 @@ async function updateGuildTagRule (guildID, ruleId, patch = {}) {
   if (!Number.isInteger(id) || id <= 0) {
     return { error: 'Invalid rule ID', status: 400 }
   }
+  const cleanPatch = stripClientAuditFields(patch)
+  const rawRoleId = cleanPatch.roleId ?? cleanPatch.role_id
+  if (rawRoleId) {
+    const parsedRole = serverTagRules.parseRoleId(rawRoleId)
+    const roleErr = parsedRole ? validateWebPunishmentRole(guildID, parsedRole) : null
+    if (roleErr) return { error: roleErr, status: 400 }
+  }
   try {
-    const rule = await serverTagRules.updateRule(guildID, id, patch)
+    const rule = await serverTagRules.updateRule(guildID, id, {
+      ...cleanPatch,
+      updatedBy: operator || 'web-console'
+    })
     if (!rule) return { error: 'Rule not found', status: 404 }
     return { rule, data: await getGuildSettingsDetail(guildID) }
   } catch (err) {
@@ -1694,14 +1756,21 @@ async function getGuildTokenBombSettings (guildID) {
   return { settings: await tokenBombSettings.getSettings(guildID) }
 }
 
-async function updateGuildTokenBombSettings (guildID, patch = {}) {
+async function updateGuildTokenBombSettings (guildID, patch = {}, { operator = 'web-console' } = {}) {
   if (!guildID || !(await ensureGuildExists(guildID))) {
     return { error: 'Guild not found', status: 404 }
   }
+  const cleanPatch = stripClientAuditFields(patch)
+  const rawRoleId = cleanPatch.roleId ?? cleanPatch.role_id
+  if (rawRoleId) {
+    const parsedRole = tokenBombSettings.parseRoleId(rawRoleId)
+    const roleErr = parsedRole ? validateWebPunishmentRole(guildID, parsedRole) : null
+    if (roleErr) return { error: roleErr, status: 400 }
+  }
   try {
     const settings = await tokenBombSettings.upsertSettings(guildID, {
-      ...patch,
-      updatedBy: patch?.updatedBy || 'web-console'
+      ...cleanPatch,
+      updatedBy: operator || 'web-console'
     })
     return { settings, data: await getGuildSettingsDetail(guildID) }
   } catch (err) {
@@ -1716,14 +1785,15 @@ async function getGuildSecurityShieldSettings (guildID) {
   return { settings: await securityShieldSettings.getSettings(guildID) }
 }
 
-async function updateGuildSecurityShieldSettings (guildID, patch = {}) {
+async function updateGuildSecurityShieldSettings (guildID, patch = {}, { operator = 'web-console' } = {}) {
   if (!guildID || !(await ensureGuildExists(guildID))) {
     return { error: 'Guild not found', status: 404 }
   }
+  const cleanPatch = stripClientAuditFields(patch)
   try {
     const settings = await securityShieldSettings.upsertSettings(guildID, {
-      ...patch,
-      updatedBy: patch?.updatedBy || 'web-console'
+      ...cleanPatch,
+      updatedBy: operator || 'web-console'
     })
     return { settings, data: await getGuildSettingsDetail(guildID) }
   } catch (err) {

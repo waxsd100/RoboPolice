@@ -1,5 +1,6 @@
 const guildWebhookCacher = require('./guildWebhookCacher')
 const webhookCache = require('./webhookcache')
+const { redact } = require('../utils/redact')
 
 const MAX_EMBEDS_PER_FLUSH = 10
 const MAX_CHARS_PER_FLUSH = 6000
@@ -156,7 +157,12 @@ function sendBulkLog (senderPkg, embeds, guildSettings) {
       await webhookCache.deleteWebhook(channelID)
       return await guildWebhookCacher(senderPkg.guildID, channelID)
     } else {
-      console.error('Error while sending a message over webhook!', e, senderPkg, senderPkg.embeds?.[0]?.fields)
+      const { webhookToken: _omit, ...safePkg } = senderPkg || {}
+      const safeErr = redact(e?.stack || e?.message || String(e), {
+        ...process.env,
+        ...(senderPkg?.webhookToken ? { WEBHOOK_TOKEN: String(senderPkg.webhookToken) } : {})
+      })
+      console.error('Error while sending a message over webhook!', safeErr, safePkg, safePkg.embeds?.[0]?.fields)
     }
   })
 }

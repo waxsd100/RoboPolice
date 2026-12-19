@@ -343,20 +343,27 @@ describe('webDashboard HTTP server & API', () => {
     const badPurge = await rawRequest(baseUrl, '/api/messages/purge', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ word: '' })
+      body: JSON.stringify({ guildId: '100', word: '' })
     })
     assert.equal(badPurge.status, 400)
 
-    const crossGuildDry = await rawRequest(baseUrl, '/api/messages/purge', {
+    const missingGuildPurge = await rawRequest(baseUrl, '/api/messages/purge', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ word: 'spam', matchMode: 'word', includeLive: true, dryRun: true })
     })
-    assert.equal(crossGuildDry.status, 200)
-    assert.equal(crossGuildDry.json.dryRun, true)
-    assert.equal(crossGuildDry.json.guildId, null)
-    assert.equal(crossGuildDry.json.liveScanned, true)
-    assert.equal(crossGuildDry.json.targetCount, 2)
+    assert.equal(missingGuildPurge.status, 400)
+
+    const scopedDry = await rawRequest(baseUrl, '/api/messages/purge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ guildId: '100', word: 'spam', matchMode: 'word', includeLive: true, dryRun: true })
+    })
+    assert.equal(scopedDry.status, 200)
+    assert.equal(scopedDry.json.dryRun, true)
+    assert.equal(scopedDry.json.guildId, '100')
+    assert.equal(scopedDry.json.liveScanned, true)
+    assert.equal(scopedDry.json.targetCount, 2)
     assert.equal(broadcasted.length, 1, 'dryRun must not broadcast messagesDeleted')
 
     const liveMsgs = await rawRequest(baseUrl, '/api/messages?channelId=500&includeLive=1&q=hello')
@@ -531,6 +538,28 @@ describe('webDashboard HTTP server & API', () => {
 
     const badMethod = await rawRequest(baseUrl, '/api/guilds', { method: 'DELETE' })
     assert.equal(badMethod.status, 405)
+
+    // SEC-02: reject text/plain simple-request CSRF, cross-site Sec-Fetch-Site, and mismatched Origin
+    const textPlainCsrf = await rawRequest(baseUrl, '/api/messages/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ guildId: '100', messageIds: ['9001'] })
+    })
+    assert.equal(textPlainCsrf.status, 415)
+
+    const siblingSiteCsrf = await rawRequest(baseUrl, '/api/messages/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-site' },
+      body: JSON.stringify({ guildId: '100', messageIds: ['9001'] })
+    })
+    assert.equal(siblingSiteCsrf.status, 403)
+
+    const badOriginCsrf = await rawRequest(baseUrl, '/api/messages/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.wax100.io' },
+      body: JSON.stringify({ guildId: '100', messageIds: ['9001'] })
+    })
+    assert.equal(badOriginCsrf.status, 403)
   })
 
   test('coexists with /youtube/websub and respects WEB_DASHBOARD=false', async () => {
@@ -540,7 +569,11 @@ describe('webDashboard HTTP server & API', () => {
     process.env.YOUTUBE_API_KEY = 'key'
 
     const topic = encodeURIComponent(websub.topicOf(uc))
-    const challenge = await rawRequest(baseUrl, `/youtube/websub?hub.mode=subscribe&hub.topic=${topic}&hub.challenge=xyz`)
+    const vt = websub.verifyTokenOf(uc, 'secret')
+    const unverified = await rawRequest(baseUrl, `/youtube/websub?hub.mode=subscribe&hub.topic=${topic}&hub.challenge=xyz`)
+    assert.equal(unverified.status, 404)
+
+    const challenge = await rawRequest(baseUrl, `/youtube/websub?hub.mode=subscribe&hub.topic=${topic}&hub.challenge=xyz&vt=${vt}`)
     assert.equal(challenge.status, 200)
     assert.equal(challenge.text, 'xyz')
 
@@ -548,7 +581,7 @@ describe('webDashboard HTTP server & API', () => {
     assert.equal((await rawRequest(baseUrl, '/')).status, 404)
     assert.equal((await rawRequest(baseUrl, '/api/guilds')).status, 404)
     assert.equal((await rawRequest(baseUrl, '/healthz')).status, 200)
-    assert.equal((await rawRequest(baseUrl, `/youtube/websub?hub.mode=subscribe&hub.topic=${topic}&hub.challenge=still-ok`)).status, 200)
+    assert.equal((await rawRequest(baseUrl, `/youtube/websub?hub.mode=subscribe&hub.topic=${topic}&hub.challenge=still-ok&vt=${vt}`)).status, 200)
   })
 
   test('cacheGuild safely returns null when invoked in master process without global.bot', async () => {

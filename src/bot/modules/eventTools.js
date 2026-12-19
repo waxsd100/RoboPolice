@@ -26,12 +26,16 @@ const embeddingStore = require('../../db/interfaces/postgres/embeddings')
 const { isGatewayConfigured } = require('../utils/aiGateway')
 const { embeddableText } = require('../utils/messageNoise')
 const { ownerGuildIDs } = require('../utils/priority')
+const { urlsIn, isKnownUrl } = require('../utils/linkSafety')
+const { isCreator } = require('../utils/creatorIds')
+const { hasStaffAccess } = require('../utils/staffAccess')
 const wickModeration = require('./wickModeration')
 
 const MAX_RECENT_MESSAGES = 50
 const MAX_QUESTIONS = 3
 const MAX_OPTIONS = 4
 const MAX_RESULT_CHARS = 10000
+const MAX_USER_VIDEO_SUMMARY_SECONDS = 3 * 3600
 const MESSAGE_LINK = /^https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/channels\/(\d+)\/(\d+)\/(\d+)/i
 // A link to a channel itself (no message).
 const CHANNEL_LINK = /^https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/channels\/(\d+)\/(\d+)\/?(?:[?#]|$)/i
@@ -167,11 +171,37 @@ function messageImages (m) {
 // it is not handed back to the model.
 class StopDrafting extends Error {}
 
+function parseIsoDurationSeconds (iso) {
+  const m = String(iso || '').match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i)
+  if (!m) return 0
+  return (Number(m[1]) || 0) * 3600 + (Number(m[2]) || 0) * 60 + (Number(m[3]) || 0)
+}
+
+function isPrivilegedSummarizer (member, guild) {
+  if (!member || !guild) return true
+  const id = member.id || member.user?.id
+  if (!id) return false
+  if (id === guild.ownerID || isCreator(id) || hasStaffAccess(member.roles, guild)) return true
+  return wickModeration.isModerator(member, guild)
+}
+
 // progress(text): shows the requester what a slow tool is doing. Optional.
-function createTools ({ guild, member, ask, progress = () => {}, streamerPersona = true }) {
+function createTools ({ guild, member, originChannel = null, enforceUrlProvenance = false, seedUrls = [], ask, progress = () => {}, streamerPersona = true }) {
   const streamerMode = streamerPersona !== false
   const sources = []
   let questions = 0
+  const approvedUrls = new Set(urlsIn(seedUrls))
+  const isOriginPublic = Boolean(originChannel && guild?.id && canRead(originChannel, guild.id))
+
+  function allowUrlsFrom (...items) {
+    for (const u of urlsIn(...items)) approvedUrls.add(u)
+  }
+
+  function isChannelAllowedFromOrigin (channel) {
+    if (!isOriginPublic) return true
+    if (channel?.id && originChannel?.id && String(channel.id) === String(originChannel.id)) return true
+    return canRead(channel, guild.id)
+  }
 
   async function readableChannel (channelID) {
     const channel = global.bot.getChannel(channelID)
@@ -186,6 +216,9 @@ function createTools ({ guild, member, ask, progress = () => {}, streamerPersona
       if (!joined) throw new Error('依頼者がこのプライベートスレッドを閲覧できません')
     }
     if (!canRead(channel, global.bot.user.id)) throw new Error('BOTがこのチャンネルのメッセージを閲覧できません')
+    if (!isChannelAllowedFromOrigin(channel)) {
+      throw new Error('公開チャンネルからの依頼では、閲覧制限のあるプライベートチャンネルの内容は参照できません')
+    }
     return channel
   }
 
@@ -240,6 +273,10 @@ function createTools ({ guild, member, ask, progress = () => {}, streamerPersona
   const executors = {
     async fetch_url ({ url }) {
       if (MESSAGE_LINK.test(url) || CHANNEL_LINK.test(url)) return executors.get_discord_message({ link: url })
+      if (enforceUrlProvenance && !isKnownUrl(url, [...approvedUrls])) {
+        global.logger?.warn?.(`[INJECTION]: Blocked fetch_url to unapproved URL in ${guild?.id}: ${String(url || '').slice(0, 200)}`)
+        throw new Error('依頼文・会話履歴・参照元に含まれていない外部 URL は取得できません')
+      }
       const ytVideoID = parseVideoId(url)
       if (ytVideoID) {
         const video = await lookupYouTubeVideo(ytVideoID)
@@ -323,7 +360,7 @@ function createTools ({ guild, member, ask, progress = () => {}, streamerPersona
     },
     async search_server_messages ({ query }) {
       if (!String(query || '').trim()) throw new Error('query を指定してください')
-      const channels = [...guild.channels.values()].filter(c => canRead(c, member) && canRead(c, global.bot.user.id))
+      const channels = [...guild.channels.values()].filter(c => canRead(c, member) && canRead(c, global.bot.user.id) && isChannelAllowedFromOrigin(c))
       const found = await semanticSearch.searchConversations(guild.id, channels.map(c => c.id), String(query), { limit: MAX_SERVER_CONVERSATIONS })
       const name = id => guild.members.get(id)?.username || id
       if (found.length === 0) return '意味の近いメッセージは見つかりませんでした（メッセージの埋め込みがまだ作られていない可能性があります）'
@@ -391,7 +428,7 @@ function createTools ({ guild, member, ask, progress = () => {}, streamerPersona
       if (found.length > 1) return `「${who}」に当てはまるメンバーが複数います。どの人か依頼者に確かめてください:\n${found.slice(0, MAX_MEMBER_MATCHES).map(m => `- ${displayName(m)}（@${m.username}、ID: ${m.id}）`).join('\n')}`
       const [m] = found
       const roles = (m.roles || []).map(id => guild.roles.get(id)).filter(r => r && !r.managed).sort((a, b) => (b.position ?? 0) - (a.position ?? 0)).map(r => r.name)
-      const channels = [...guild.channels.values()].filter(c => canRead(c, member) && canRead(c, global.bot.user.id))
+      const channels = [...guild.channels.values()].filter(c => canRead(c, member) && canRead(c, global.bot.user.id) && isChannelAllowedFromOrigin(c))
       // The stored messages only where reading them for this is declared (SERVER_LORE, serverLore.js).
       const rawMessages = serverLore.enabled() && channels.length ? await loreStore.memberMessages(guild.id, m.id, channels.map(c => c.id), MAX_MEMBER_MESSAGES) : []
       const messages = rawMessages.filter(r => !isUnsafeMinorContent(fromStoredContent(r.content)))
@@ -410,6 +447,23 @@ function createTools ({ guild, member, ask, progress = () => {}, streamerPersona
       ].filter(l => l !== '').join('\n')
     },
     async summarize_youtube_video ({ url }) {
+      const requestedVideoID = parseVideoId(url)
+      if (enforceUrlProvenance && requestedVideoID && !isKnownUrl(url, [...approvedUrls])) {
+        const storedVideo = typeof youtubeDB.getVideo === 'function' ? await youtubeDB.getVideo(requestedVideoID).catch(() => null) : null
+        if (!storedVideo?.channel_id) {
+          throw new Error('依頼文・会話履歴・監視チャンネルに含まれていない外部 YouTube 動画は要約できません')
+        }
+      }
+      if (requestedVideoID && member && !isPrivilegedSummarizer(member, guild)) {
+        const existingSummary = await youtubeDB.getSummary(requestedVideoID).catch(() => null)
+        if (!existingSummary) {
+          const preMeta = await lookupYouTubeVideo(requestedVideoID).catch(() => null)
+          const durSec = parseIsoDurationSeconds(preMeta?.duration)
+          if (durSec > MAX_USER_VIDEO_SUMMARY_SECONDS) {
+            throw new Error('3時間を超える長時間動画の新規要約はスタッフのみ実行できます')
+          }
+        }
+      }
       const { videoID, summary, cached } = await videoSummary.summarizeVideo(guild.id, url, {
         onStart: timeoutMs => progress(`動画の内容を読み取っています…（長い動画は数分かかります。最大 ${Math.round(timeoutMs / 60000)} 分）`)
       })
@@ -430,7 +484,7 @@ function createTools ({ guild, member, ask, progress = () => {}, streamerPersona
         throw new Error('モデレーション履歴・処罰情報の照会にはモデレーター以上の権限が必要です')
       }
       if (!String(who || '').trim()) throw new Error('対象ユーザー（member）を指定してください')
-      return wickModeration.buildModerationDossier(guild, who)
+      return wickModeration.buildModerationDossier(guild, who, { requester: member })
     }
   }
 
@@ -444,6 +498,7 @@ function createTools ({ guild, member, ask, progress = () => {}, streamerPersona
     }
     try {
       const result = String(await executors[name](args || {})).slice(0, MAX_RESULT_CHARS)
+      allowUrlsFrom(result)
       // Whatever a tool read was written by someone else: marked off as data (untrusted.js).
       return { result: wrap(name, result) }
     } catch (e) {
@@ -464,7 +519,7 @@ function createTools ({ guild, member, ask, progress = () => {}, streamerPersona
     ...(messageEmbeddingsEnabled() ? [SEARCH_SERVER_MESSAGES] : []),
     ...((streamerMode && wikiKnowledge.searchable()) ? [SEARCH_WIKI] : [])
   ]
-  return { declarations, call, sources, readMessage, readThread, progress }
+  return { declarations, call, sources, readMessage, readThread, progress, allowUrlsFrom }
 }
 
 async function scheduledEvents (guild) {
@@ -1393,4 +1448,4 @@ async function describeServer (guild, member, requestChannelID, { query = '', co
   return lines.join('\n')
 }
 
-module.exports = { worthSearching, createTools, formatMessage, formatVideo, inferVideoSort, describeServer, relatedVideos, withServerEmojis, canUseExternalEmojis, sharedOwnerEmojis, withServerChannels, namedChannels, namedMembers, requestChannelInfo, channelTheme, SHORT_TOPIC_PROMPT, searchYouTube, searchTwitch, searchSteam, MESSAGE_LINK, CHANNEL_LINK, StopDrafting }
+module.exports = { worthSearching, createTools, canRead, formatMessage, formatVideo, inferVideoSort, describeServer, relatedVideos, withServerEmojis, canUseExternalEmojis, sharedOwnerEmojis, withServerChannels, namedChannels, namedMembers, requestChannelInfo, channelTheme, SHORT_TOPIC_PROMPT, searchYouTube, searchTwitch, searchSteam, MESSAGE_LINK, CHANNEL_LINK, StopDrafting }

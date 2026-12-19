@@ -38,15 +38,21 @@ function canUserModerateChannel (guild, member, channelID) {
   const actorID = member?.user?.id || member?.id
   if (!actorID || !guild) return false
   if (guild.ownerID && String(guild.ownerID) === String(actorID)) return true
-  if (isCreator(actorID) || hasStaffAccess(member.roles, guild)) return true
+  if (isCreator(actorID)) return true
   const guildPerms = member.permissions?.json || {}
   if (guildPerms.administrator) return true
 
   const ch = guild.channels?.get?.(channelID) || guild.threads?.get?.(channelID) || global.bot?.getChannel?.(channelID)
-  if (!ch) return Boolean(guildPerms.manageMessages)
+  if (!ch) return false
   const perms = safePermissionsOf(ch, member)?.json || {}
   if (perms.administrator) return true
-  const canView = perms.viewChannel !== undefined ? Boolean(perms.viewChannel) : Boolean(perms.readMessages)
+  const hasExplicitView = perms.viewChannel !== undefined || perms.readMessages !== undefined
+  const canView = perms.viewChannel !== undefined
+    ? Boolean(perms.viewChannel)
+    : (perms.readMessages !== undefined ? Boolean(perms.readMessages) : false)
+  if (hasStaffAccess(member.roles, guild)) {
+    return hasExplicitView ? canView : typeof ch.permissionsOf !== 'function'
+  }
   return canView && Boolean(perms.manageMessages)
 }
 
@@ -255,6 +261,7 @@ async function guildHasStoredMessages (guildID) {
 module.exports = {
   name: 'purgeword',
   userPerms: ['manageMessages'],
+  channelScopedPerms: true,
   canUserModerateChannel,
   botCanDeleteInChannel,
   buildPreviewEmbed,

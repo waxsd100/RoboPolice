@@ -1,21 +1,30 @@
 const Redis = require('ioredis')
 
-function positiveInt (name, fallback) {
-  const n = Number(process.env[name])
+function positiveInt (name, fallback, env = process.env) {
+  const n = Number(env[name])
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback
 }
 
-const redis = new Redis({
-  host: process.env.REDIS_HOST || 'localhost',
-  port: process.env.REDIS_PORT ? parseInt(process.env.REDIS_PORT) : 6379,
-  username: process.env.REDIS_USER || 'default',
-  password: process.env.REDIS_PASSWORD,
-  family: 0,
-  // Bound stalled sockets so optional caches/quotas fail open instead of hanging mentions forever.
-  connectTimeout: positiveInt('REDIS_CONNECT_TIMEOUT_MS', 5000),
-  commandTimeout: positiveInt('REDIS_COMMAND_TIMEOUT_MS', 5000),
-  maxRetriesPerRequest: positiveInt('REDIS_MAX_RETRIES_PER_REQUEST', 2)
-})
+function buildRedisOptions (env = process.env) {
+  const opts = {
+    host: env.REDIS_HOST || 'localhost',
+    port: env.REDIS_PORT ? parseInt(env.REDIS_PORT, 10) : 6379,
+    username: env.REDIS_USER || 'default',
+    password: env.REDIS_PASSWORD,
+    family: 0,
+    // Bound stalled sockets so optional caches/quotas fail open instead of hanging mentions forever.
+    connectTimeout: positiveInt('REDIS_CONNECT_TIMEOUT_MS', 5000, env),
+    commandTimeout: positiveInt('REDIS_COMMAND_TIMEOUT_MS', 5000, env),
+    maxRetriesPerRequest: positiveInt('REDIS_MAX_RETRIES_PER_REQUEST', 2, env)
+  }
+  if (env.REDIS_TLS === 'true') {
+    opts.tls = { rejectUnauthorized: env.REDIS_TLS_REJECT_UNAUTHORIZED !== 'false' }
+  }
+  return opts
+}
+
+const redis = new Redis(buildRedisOptions())
+redis.buildRedisOptions = buildRedisOptions
 
 let lastErrorLogAt = 0
 redis.on('error', err => {

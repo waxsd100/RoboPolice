@@ -2259,8 +2259,10 @@ async function findCandidates (guild, suspectProfile, suspectMessages = [], {
   }
 
   // Merge banned accounts from OTHER servers without overwriting a same-server profile.
+  const { isTrustedCrossGuild } = require('./crossServerBan')
   for (const p of crossBanned) {
     if (!p?.userID || p.userID === suspectProfile.userID) continue
+    if (p.guildID && !isTrustedCrossGuild(p.guildID, guild.id)) continue
     if (!candidateMap.has(p.userID)) candidateMap.set(p.userID, p)
   }
 
@@ -2288,9 +2290,11 @@ async function findCandidates (guild, suspectProfile, suspectMessages = [], {
   if (crossBannedMsgsByAuthor.size > 0) {
     for (const [authorID, msgs] of crossBannedMsgsByAuthor) {
       if (!authorID || authorID === suspectProfile.userID || !msgs?.length) continue
-      if (!recentMsgsByAuthor.has(authorID)) recentMsgsByAuthor.set(authorID, msgs)
+      const allowedMsgs = msgs.filter(m => !m?.guildID || isTrustedCrossGuild(m.guildID, guild.id))
+      if (!allowedMsgs.length) continue
+      if (!recentMsgsByAuthor.has(authorID)) recentMsgsByAuthor.set(authorID, allowedMsgs)
       if (!candidateMap.has(authorID)) {
-        const srcGuildID = msgs[0].guildID
+        const srcGuildID = allowedMsgs[0].guildID
         const prof = srcGuildID ? await altDB.getMemberProfile(srcGuildID, authorID).catch(() => null) : null
         const gName = global.bot?.guilds?.get?.(srcGuildID)?.name || srcGuildID || '他サーバー'
         candidateMap.set(authorID, prof

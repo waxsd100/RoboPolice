@@ -574,9 +574,21 @@ function installQuotaStore () {
     if (!ends.has(key)) ends.set(key, new Date(now.getTime() + seconds * 1000))
     counts.set(key, (counts.get(key) || 0) + amount)
   }
+  const locks = new Map()
   store.increment = async key => {
     counts.set(key, (counts.get(key) || 0) + 1)
     return counts.get(key)
+  }
+  store.tryLock = async (key, token, ttlSeconds = 300) => {
+    const now = Date.now()
+    const existing = locks.get(key)
+    if (existing && existing.expiresAt > now) return false
+    locks.set(key, { token, expiresAt: now + ttlSeconds * 1000 })
+    return true
+  }
+  store.unlock = async (key, token) => {
+    const existing = locks.get(key)
+    if (existing?.token === token) locks.delete(key)
   }
   return counts
 }

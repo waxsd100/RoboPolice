@@ -217,9 +217,15 @@ module.exports = {
             resolve()
             return
           }
-          if (userPerms && userPerms.length !== 0 && interaction.member && !isCreator(actorUser.id) && !hasStaffAccess(interaction.member.roles, guild)) {
-            const userChannelPerms = (typeof channel?.permissionsOf === 'function' && safePermissionsOf(channel, interaction.member)?.json) || interaction.member?.permissions?.json || {}
-            const missingPermissions = userPerms.filter(bpName => !userChannelPerms[bpName])
+          if (userPerms && userPerms.length !== 0 && interaction.member && !isCreator(actorUser.id) && !(guild?.ownerID && String(guild.ownerID) === String(actorUser.id)) && !hasStaffAccess(interaction.member.roles, guild)) {
+            const guildLevelPerms = interaction.member?.permissions?.json || null
+            const chanLevelPerms = typeof channel?.permissionsOf === 'function' ? safePermissionsOf(channel, interaction.member)?.json : null
+            const effectiveUserPerms = command.channelScopedPerms
+              ? (chanLevelPerms || guildLevelPerms || {})
+              : (guildLevelPerms || chanLevelPerms || {})
+            const missingPermissions = effectiveUserPerms.administrator
+              ? []
+              : userPerms.filter(bpName => !effectiveUserPerms[bpName])
             if (missingPermissions.length !== 0) {
               const formatted = formatPermissions(missingPermissions, lang)
               interaction.createMessage({
