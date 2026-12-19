@@ -1080,6 +1080,29 @@ function extractReferencedDirectiveInfo (referenced) {
   return null
 }
 
+const MODEL_OVERRIDE_PERMS = ['administrator', 'manageGuild', 'manageMessages', 'moderateMembers', 'banMembers', 'manageEvents']
+
+function canOverrideModelDirective (member, guild) {
+  if (!member || !guild) return true
+  const actorId = member.id || member.user?.id
+  if (!actorId) return false
+  const { isCreator } = require('../utils/creatorIds')
+  const { hasStaffAccess } = require('../utils/staffAccess')
+  if (isCreator(actorId) || (guild.ownerID && String(guild.ownerID) === String(actorId))) return true
+  if (hasStaffAccess(member.roles, guild)) return true
+  const perms = member.permissions
+  if (!perms) return false
+  for (const p of MODEL_OVERRIDE_PERMS) {
+    if (perms.json?.[p]) return true
+    if (typeof perms.has === 'function') {
+      try {
+        if (perms.has(p)) return true
+      } catch (_) {}
+    }
+  }
+  return false
+}
+
 function uncensoredEnvModel () {
   const m = String(process.env.UNCENSORED_MODEL || '').trim()
   return m && m.toLowerCase() !== 'auto' ? m : null
@@ -1090,27 +1113,39 @@ function uncensoredR18EnvModel () {
   return m && m.toLowerCase() !== 'auto' ? m : null
 }
 
-function isAllowedUncensoredModelName (directive) {
-  const normalized = normalizeDirectiveValue(directive)
-  if (!normalized) return false
-  const custom = normalizeLocalModelId(normalized)
-  const rawLower = normalized.toLowerCase()
-  const customLower = custom.toLowerCase()
-  const known = [
+function configuredLoadableUncensoredModels () {
+  const extra = String(process.env.UNCENSORED_ALLOWED_MODELS || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean)
+  return [
     uncensoredBaseModel(),
     uncensoredR18Model(),
     uncensoredEnvModel(),
     uncensoredR18EnvModel(),
     uncensoredState.detectedModel,
-    uncensoredState.detectedR18Model
+    uncensoredState.detectedR18Model,
+    ...extra
   ].filter(Boolean)
-  if (known.some(m => {
+}
+
+function isLoadableUncensoredModel (target) {
+  const normalized = normalizeDirectiveValue(target)
+  if (!normalized) return false
+  const customLower = normalizeLocalModelId(normalized).toLowerCase()
+  const rawLower = normalized.toLowerCase()
+  return configuredLoadableUncensoredModels().some(m => {
     const ml = String(m).trim().toLowerCase()
     const nl = normalizeLocalModelId(m).toLowerCase()
     return rawLower === ml || customLower === ml || customLower === nl
-  })) {
-    return true
-  }
+  })
+}
+
+function isAllowedUncensoredModelName (directive) {
+  const normalized = normalizeDirectiveValue(directive)
+  if (!normalized) return false
+  if (isLoadableUncensoredModel(normalized)) return true
+  const custom = normalizeLocalModelId(normalized)
   const endpoint = uncensoredEndpoint()
   if (!endpoint || endpoint.gateway || !isLocalUncensoredUrl(endpoint.url)) return false
   return /^[a-z0-9][a-z0-9._:/-]*$/i.test(custom) && /(?:[-_./:]|gguf|heretic|deckard|uncensored|llama|gemma|qwen|mistral|deepseek)/i.test(custom)
@@ -1444,7 +1479,7 @@ function compactUncensoredText (text, { story = null } = {}) {
       body.length > MAX_UNCENSORED_RECENT_CHARS ? `${open}${body.slice(-MAX_UNCENSORED_RECENT_CHARS)}${close}` : whole
     )
   }
-  out = out.replace(/<\/?untrusted(?:\s+source="[^"]*")?>\n?/g, '').replace(/^\n+/, '')
+  out = out.replace(/^\n+/, '')
   if (storyMode) {
     out += `\n\n${prompts.render('chat/uncensored/story-note')}`
   }
@@ -1946,6 +1981,9 @@ async function ensureUncensoredModelLoaded (endpoint, model, headers, { r18Mode 
     const state = entry.status?.value
     if (!state || state === 'loaded') return resolvedModel
     if (state !== 'unloaded' && state !== 'loading') return resolvedModel
+    if (state === 'unloaded' && !isLoadableUncensoredModel(resolvedModel)) {
+      return resolvedModel
+    }
     if (!notified && typeof onProgress === 'function') {
       notified = true
       await Promise.resolve(onProgress('無検閲モデルを GPU にロードしています…（初回やモデル切替時は 1〜2 分ほどかかります）')).catch(() => {})
@@ -2822,11 +2860,15 @@ async function draft ({ request, referenced, recent = [], channelName, channelID
       : null
   }
   if (decision) conversation.contents.sokudanDecision = decision
-  const threadDirective = !parsed.directive ? resolveReferencedDirective(request, rawReferenced, decision) : null
+  const allowDirectiveOverride = canOverrideModelDirective(member, guild)
+  const threadDirective = (!parsed.directive && allowDirectiveOverride) ? resolveReferencedDirective(request, rawReferenced, decision) : null
   const r18 = r18Route({ request, referenced, decision })
   conversation.contents.r18Maybe = minorTerm ? false : r18.maybe
   conversation.contents.disallowUncensoredHandover = !!(minorTerm || r18.disallowHandover)
-  if (parsed.directive && applyModelDirective(conversation.contents, parsed.directive)) {
+  if (parsed.directive && !allowDirectiveOverride) {
+    global.logger?.info(`[GEMINI]: Ignored model directive "${parsed.directive}" from unprivileged user ${member?.id || 'unknown'}`)
+  }
+  if (parsed.directive && allowDirectiveOverride && applyModelDirective(conversation.contents, parsed.directive)) {
     const chosen = conversation.contents.uncensored
       ? uncensoredModel(conversation.contents)
       : (conversation.contents.deep ? deepModel() : replyModel(conversation.contents))
@@ -2884,7 +2926,8 @@ async function revise (conversation, correction) {
     }))
   })
   const allowUncensored = conversation.contents.uncensoredR18 !== false && !conversation.contents.safetyFilter
-  if (parsed.directive && applyModelDirective(conversation.contents, parsed.directive)) {
+  const allowDirectiveOverride = canOverrideModelDirective(conversation.member, conversation.guild)
+  if (parsed.directive && allowDirectiveOverride && applyModelDirective(conversation.contents, parsed.directive)) {
     const chosen = conversation.contents.uncensored
       ? uncensoredModel(conversation.contents)
       : (conversation.contents.deep ? deepModel() : replyModel(conversation.contents))
@@ -2915,4 +2958,4 @@ async function revise (conversation, correction) {
   return check(conversation, await runAgent(conversation.contents, conversation.tools, conversation.submits))
 }
 
-module.exports = { THINKING_LEVELS, SERVICE_TIERS, defaultTaskConfig, resolveTaskConfig, replyTimeoutMs, flexUsable, SAFETY_SETTINGS, STRICT_SAFETY_SETTINGS, withSafetySettings, THINK_DEEPER_DECLARATION, HAND_OVER_R18_DECLARATION, isR18Text, isExplicitR18Text, r18Route, isRefusalReply, isRefusalReplyAsync, refusalKind, STORY_REQUEST_PATTERN, adaptiveThinkingLevel, supportsMinimalThinking, normalizeThinkingLevel, minimalUnsupportedModels, compactContentsForWire, deepModel, DEFAULT_UNCENSORED_MODEL, normalizeLocalModelId, uncensoredModel, uncensoredR18Model, parseModelDirective, resolveReferencedDirective, rememberThreadModel, isUncensoredDirective, applyModelDirective, isLocalUncensoredUrl, uncensoredEndpoint, isUncensoredConfigured, isUncensoredUsable, checkUncensoredConnection, startUncensoredCheck, uncensoredState, ensureUncensoredModelLoaded, cleanUncensoredContent, compactUncensoredText, extractUncensoredAnswer, UNCENSORED_SAMPLING_PARAMS, readUncensoredResponse, callUncensored, REPLY_LENGTHS, DEFAULT_REPLY_LENGTH, PERSONAS, thinkingConfig, cachedPrefix, flushCachePurge, caches, purgedFor, promptVersion, lightModel, extractModel, DEFAULT_EXTRACT_MODEL, draft, revise, MAX_STEPS, isConfigured, toScheduledEvent, callGemini, geminiRequest, geminiSend, geminiStream, retryTimer, DEFAULT_GEMINI_MODEL, ENTITY_TYPES, GeminiError }
+module.exports = { THINKING_LEVELS, SERVICE_TIERS, defaultTaskConfig, resolveTaskConfig, replyTimeoutMs, flexUsable, SAFETY_SETTINGS, STRICT_SAFETY_SETTINGS, withSafetySettings, THINK_DEEPER_DECLARATION, HAND_OVER_R18_DECLARATION, isR18Text, isExplicitR18Text, r18Route, isRefusalReply, isRefusalReplyAsync, refusalKind, STORY_REQUEST_PATTERN, adaptiveThinkingLevel, supportsMinimalThinking, normalizeThinkingLevel, minimalUnsupportedModels, compactContentsForWire, deepModel, DEFAULT_UNCENSORED_MODEL, normalizeLocalModelId, uncensoredModel, uncensoredR18Model, canOverrideModelDirective, isLoadableUncensoredModel, parseModelDirective, resolveReferencedDirective, rememberThreadModel, isUncensoredDirective, applyModelDirective, isLocalUncensoredUrl, uncensoredEndpoint, isUncensoredConfigured, isUncensoredUsable, checkUncensoredConnection, startUncensoredCheck, uncensoredState, ensureUncensoredModelLoaded, cleanUncensoredContent, compactUncensoredText, extractUncensoredAnswer, UNCENSORED_SAMPLING_PARAMS, readUncensoredResponse, callUncensored, REPLY_LENGTHS, DEFAULT_REPLY_LENGTH, PERSONAS, thinkingConfig, cachedPrefix, flushCachePurge, caches, purgedFor, promptVersion, lightModel, extractModel, DEFAULT_EXTRACT_MODEL, draft, revise, MAX_STEPS, isConfigured, toScheduledEvent, callGemini, geminiRequest, geminiSend, geminiStream, retryTimer, DEFAULT_GEMINI_MODEL, ENTITY_TYPES, GeminiError }

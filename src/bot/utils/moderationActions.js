@@ -169,7 +169,33 @@ async function timeoutMember (guild, member, userID, { timeoutSec, reason } = {}
   }
 }
 
-// Adds a configured role after checking existence, managed flag, permission and hierarchy.
+const DANGEROUS_ROLE_PERMS = Object.freeze([
+  'administrator',
+  'manageGuild',
+  'manageRoles',
+  'manageChannels',
+  'manageWebhooks',
+  'banMembers',
+  'kickMembers',
+  'moderateMembers',
+  'mentionEveryone'
+])
+
+function hasDangerousRolePermissions (role) {
+  const perms = role?.permissions
+  if (!perms) return false
+  for (const permName of DANGEROUS_ROLE_PERMS) {
+    if (perms.json && perms.json[permName]) return true
+    if (typeof perms.has === 'function') {
+      try {
+        if (perms.has(permName)) return true
+      } catch (_) {}
+    }
+  }
+  return false
+}
+
+// Adds a configured role after checking existence, managed flag, dangerous perms, permission and hierarchy.
 async function addRole (guild, member, userID, roleID, reason) {
   const base = { applied: false, alreadyHasRole: false, roleID: roleID || null, roleName: null }
   if (!roleID) return { ...base, status: 'role_not_found' }
@@ -181,9 +207,10 @@ async function addRole (guild, member, userID, roleID, reason) {
     return { ...out, alreadyHasRole: true, status: 'already_has_role' }
   }
   if (role.managed) return { ...out, status: 'managed_role' }
+  if (hasDangerousRolePermissions(role)) return { ...out, status: 'dangerous_role_permissions' }
   if (!botHasPerm(guild, 'manageRoles')) return { ...out, status: 'missing_permission' }
   const botPos = highestRolePosition(guild, botMember(guild))
-  if (botPos >= 0 && typeof role.position === 'number' && botPos <= role.position) {
+  if (typeof role.position === 'number' && (botPos < 0 || botPos <= role.position)) {
     return { ...out, status: 'role_hierarchy' }
   }
   const why = auditReason(reason)
@@ -243,6 +270,8 @@ async function markRestricted (guildID, userID, reason, { member = null, user = 
 module.exports = {
   DISCORD_EPOCH,
   MAX_TIMEOUT_SEC,
+  DANGEROUS_ROLE_PERMS,
+  hasDangerousRolePermissions,
   clamp,
   safePermissionsOf,
   setBounded,

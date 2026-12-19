@@ -85,4 +85,11 @@ function safeLinks (text, ...sources) {
   return { text: out, removed }
 }
 
-module.exports = { safeLinks, urlsIn, hostOf }
+function isKnownUrl (url, ...sources) {
+  if (!url) return false
+  const known = urlsIn(...sources)
+  const knownVideos = new Set([...known].map(videoIdOf).filter(Boolean))
+  return isKnown(String(url), known, knownVideos)
+}
+
+module.exports = { safeLinks, urlsIn, hostOf, isKnownUrl, videoIdOf }

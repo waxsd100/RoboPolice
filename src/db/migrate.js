@@ -28,10 +28,16 @@ async function apply (client, migration) {
 
 const TRANSIENT_MIGRATE_ERROR = /Connection terminated|ETIMEDOUT|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|timeout exceeded|starting up|recovery mode|57P03/i
 const MAX_MIGRATE_ATTEMPTS = 6
-const STALE_LOCK_AGE_SEC = 30
+const STALE_LOCK_AGE_SEC = 600
+const IDLE_IN_TX_LOCK_AGE_SEC = 60
 const LOCK_RETRY_WAIT_MS = 2000
 
-async function acquireMigrationLock (client, { log = () => {}, staleLockAgeSec = STALE_LOCK_AGE_SEC, lockRetryWaitMs = LOCK_RETRY_WAIT_MS } = {}) {
+async function acquireMigrationLock (client, {
+  log = () => {},
+  staleLockAgeSec = STALE_LOCK_AGE_SEC,
+  idleInTxLockAgeSec = IDLE_IN_TX_LOCK_AGE_SEC,
+  lockRetryWaitMs = LOCK_RETRY_WAIT_MS
+} = {}) {
   const tryLock = async () => {
     const res = await client.query('SELECT pg_try_advisory_lock($1) AS acquired', [LOCK_ID])
     return Boolean(res.rows[0]?.acquired)
@@ -43,9 +49,10 @@ async function acquireMigrationLock (client, { log = () => {}, staleLockAgeSec =
   await new Promise(resolve => setTimeout(resolve, lockRetryWaitMs))
   if (await tryLock()) return
 
-  // If a previous pod was terminated mid-migration (e.g. a long CREATE INDEX on Cloud SQL),
+  // If a previous pod was terminated mid-migration (e.g. an orphaned idle-in-transaction session),
   // its orphaned PostgreSQL backend can stay alive holding LOCK_ID and block every new pod
-  // before the HTTP server starts. Terminate stale same-user lock holders so startup recovers.
+  // before the HTTP server starts. Only terminate active queries after 600s (or idle-in-transaction
+  // after 60s) so legitimate running index migrations are never killed mid-flight.
   try {
     const { rows } = await client.query(
       `SELECT a.pid, a.usename, current_user AS me, a.state,
@@ -64,9 +71,9 @@ async function acquireMigrationLock (client, { log = () => {}, staleLockAgeSec =
     for (const h of rows) {
       log(`Migration lock holder: pid=${h.pid} user=${h.usename} state=${h.state} age=${h.age_sec}s query=${JSON.stringify(h.query)}`)
       const sameUser = h.usename === h.me
-      const isStale = Number(h.age_sec) >= staleLockAgeSec ||
-        h.state === 'idle in transaction' ||
-        /CREATE INDEX/i.test(h.query || '')
+      const ageSec = Number(h.age_sec) || 0
+      const isStale = ageSec >= staleLockAgeSec ||
+        (h.state === 'idle in transaction' && ageSec >= idleInTxLockAgeSec)
       if (sameUser && isStale) {
         log(`Terminating stale migration lock holder pid=${h.pid}...`)
         await client.query('SELECT pg_terminate_backend($1)', [h.pid])
@@ -172,7 +179,7 @@ async function migrate ({
   return allApplied
 }
 
-module.exports = { migrate, migrationFiles, LOCK_ID }
+module.exports = { migrate, migrationFiles, LOCK_ID, acquireMigrationLock, STALE_LOCK_AGE_SEC, IDLE_IN_TX_LOCK_AGE_SEC }
 
 if (require.main === module) {
   require('dotenv').config()

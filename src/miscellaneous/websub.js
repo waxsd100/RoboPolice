@@ -19,6 +19,11 @@ const LEASE_SECONDS = 5 * 24 * 60 * 60
 const RENEW_EVERY_MS = 60 * 60 * 1000
 const RENEW_BEFORE_MS = 24 * 60 * 60 * 1000
 const MAX_BODY = 256 * 1024
+const CHALLENGE_RE = /^[A-Za-z0-9._~-]{1,256}$/
+const WEBSUB_HEADERS = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'Cache-Control': 'no-store'
+})
 
 const topicOf = channelID => `https://www.youtube.com/xml/feeds/videos.xml?channel_id=${channelID}`
 const channelOfTopic = topic => String(topic || '').match(/channel_id=(UC[\w-]{22})/)?.[1] || null
@@ -31,10 +36,23 @@ function callbackURL () {
   return `${process.env.YOUTUBE_WEBSUB_URL.replace(/\/+$/, '')}${PATH}`
 }
 
+function verifyTokenOf (channelID, secret = process.env.YOUTUBE_WEBSUB_SECRET) {
+  if (!secret || !channelID) return ''
+  return crypto.createHmac('sha256', secret).update(`websub-verify:${channelID}`).digest('hex').slice(0, 32)
+}
+
+function validVerifyToken (channelID, given, secret = process.env.YOUTUBE_WEBSUB_SECRET) {
+  const expectedHex = verifyTokenOf(channelID, secret)
+  if (!expectedHex || typeof given !== 'string' || !given) return false
+  const expected = Buffer.from(expectedHex, 'utf8')
+  const actual = Buffer.from(given, 'utf8')
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual)
+}
+
 // The hub signs each notification with the secret given when subscribing: X-Hub-Signature: sha1=…
 function validSignature (body, header, secret = process.env.YOUTUBE_WEBSUB_SECRET) {
   const [algorithm, given] = String(header || '').split('=')
-  if (!['sha1', 'sha256'].includes(algorithm) || !given) return false
+  if (!['sha1', 'sha256'].includes(algorithm) || !given || !secret) return false
   const expected = Buffer.from(crypto.createHmac(algorithm, secret).update(body).digest('hex'))
   const actual = Buffer.from(given)
   return expected.length === actual.length && crypto.timingSafeEqual(expected, actual)
@@ -51,23 +69,38 @@ function parseNotification (xml) {
 async function handle (req, res, { store, relay = n => broadcast({ type: 'youtubePush', ...n }) }) {
   const url = new URL(req.url, 'http://localhost')
   if (url.pathname !== PATH) {
-    res.writeHead(404).end()
+    res.writeHead(404, WEBSUB_HEADERS).end()
     return
   }
   if (req.method === 'GET') {
     // The hub confirming a (un)subscription: echo the challenge only for channels we follow (subscribe)
-    // or channels we no longer follow (unsubscribe).
+    // or channels we no longer follow (unsubscribe), gated by our HMAC verify token when configured.
     const mode = url.searchParams.get('hub.mode')
-    const channelID = channelOfTopic(url.searchParams.get('hub.topic'))
-    const challenge = url.searchParams.get('hub.challenge')
+    const topic = url.searchParams.get('hub.topic') || ''
+    const channelID = channelOfTopic(topic)
+    if (!channelID || topic !== topicOf(channelID) || (mode !== 'subscribe' && mode !== 'unsubscribe')) {
+      res.writeHead(404, WEBSUB_HEADERS).end()
+      return
+    }
+    const challenge = url.searchParams.get('hub.challenge') || ''
+    if (!CHALLENGE_RE.test(challenge)) {
+      res.writeHead(400, WEBSUB_HEADERS).end()
+      return
+    }
+    if (process.env.YOUTUBE_WEBSUB_SECRET) {
+      if (!validVerifyToken(channelID, url.searchParams.get('vt'), process.env.YOUTUBE_WEBSUB_SECRET)) {
+        res.writeHead(404, WEBSUB_HEADERS).end()
+        return
+      }
+    }
     let wanted = false
-    if (channelID && mode === 'subscribe') {
+    if (mode === 'subscribe') {
       wanted = await store.isKnownChannel(channelID)
-    } else if (channelID && mode === 'unsubscribe') {
+    } else if (mode === 'unsubscribe') {
       wanted = !(await store.isKnownChannel(channelID))
     }
-    if (!challenge || !wanted) {
-      res.writeHead(404).end()
+    if (!wanted) {
+      res.writeHead(404, WEBSUB_HEADERS).end()
       return
     }
     if (mode === 'subscribe') {
@@ -75,7 +108,7 @@ async function handle (req, res, { store, relay = n => broadcast({ type: 'youtub
       const lease = Number.isFinite(rawLease) && rawLease > 0 ? Math.min(rawLease, LEASE_SECONDS * 2) : LEASE_SECONDS
       await store.saveWebsub(channelID, new Date(Date.now() + lease * 1000))
     }
-    res.writeHead(200, { 'Content-Type': 'text/plain' }).end(challenge)
+    res.writeHead(200, { ...WEBSUB_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' }).end(challenge)
     return
   }
   if (req.method === 'POST') {
@@ -84,7 +117,8 @@ async function handle (req, res, { store, relay = n => broadcast({ type: 'youtub
     for await (const chunk of req) {
       size += chunk.length
       if (size > MAX_BODY) {
-        res.writeHead(413).end()
+        res.writeHead(413, WEBSUB_HEADERS).end()
+        req.destroy?.()
         return
       }
       chunks.push(chunk)
@@ -112,25 +146,30 @@ async function handle (req, res, { store, relay = n => broadcast({ type: 'youtub
         }
       }
     }
-    res.writeHead(204).end()
+    res.writeHead(204, WEBSUB_HEADERS).end()
     return
   }
-  res.writeHead(405).end()
+  res.writeHead(405, WEBSUB_HEADERS).end()
 }
 
 // Asks the hub to (re)subscribe a channel; the hub confirms through a GET to the callback.
-async function subscribe (channelID, fetchImpl = fetch) {
+async function subscribe (channelID, modeOrFetch = 'subscribe', maybeFetch = fetch) {
+  const mode = typeof modeOrFetch === 'string' ? modeOrFetch : 'subscribe'
+  const fetchImpl = typeof modeOrFetch === 'function' ? modeOrFetch : maybeFetch
+  const secret = process.env.YOUTUBE_WEBSUB_SECRET
+  const hubCallback = secret ? `${callbackURL()}?vt=${verifyTokenOf(channelID, secret)}` : callbackURL()
+  const params = {
+    'hub.callback': hubCallback,
+    'hub.topic': topicOf(channelID),
+    'hub.verify': 'async',
+    'hub.mode': mode,
+    'hub.lease_seconds': String(LEASE_SECONDS)
+  }
+  if (secret) params['hub.secret'] = secret
   const res = await fetchImpl(HUB, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      'hub.callback': callbackURL(),
-      'hub.topic': topicOf(channelID),
-      'hub.verify': 'async',
-      'hub.mode': 'subscribe',
-      'hub.secret': process.env.YOUTUBE_WEBSUB_SECRET,
-      'hub.lease_seconds': String(LEASE_SECONDS)
-    }),
+    body: new URLSearchParams(params),
     signal: AbortSignal.timeout(15000)
   })
   if (!res.ok && res.status !== 202) {
@@ -160,4 +199,4 @@ function startRenewLoop (store = null) {
   return timer
 }
 
-module.exports = { startRenewLoop, enabled, callbackURL, handle, subscribe, renew, broadcast, validSignature, parseNotification, topicOf, PATH }
+module.exports = { startRenewLoop, enabled, callbackURL, verifyTokenOf, handle, subscribe, renew, broadcast, validSignature, parseNotification, topicOf, PATH }

@@ -164,7 +164,7 @@
 
   function avatarHtml (url, name) {
     const safe = safeUrl(url)
-    if (safe) {
+    if (safe && /^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\//i.test(safe)) {
       return `<img class="avatar" src="${escapeHtml(safe)}" alt="" loading="lazy">`
     }
     const ch = String(name || '?').trim().charAt(0).toUpperCase() || '?'
@@ -206,7 +206,10 @@
   async function api (path, options = {}) {
     const init = {
       method: options.method || 'GET',
-      headers: { Accept: 'application/json' }
+      headers: {
+        Accept: 'application/json',
+        'X-Requested-With': 'RoboPoliceConsole'
+      }
     }
     if (options.body !== undefined) {
       init.headers['Content-Type'] = 'application/json'
@@ -427,11 +430,17 @@
       confirmLabel: `${fmtNum(items.length)}件を削除する`,
       onConfirm: async () => {
         const reason = ($('modal-delete-reason')?.value || '').trim()
-        const targetGuildId = state.guildId || (items.every(m => m.guild_id && m.guild_id === items[0]?.guild_id) ? items[0]?.guild_id : null)
+        const targetGuildId = state.guildId ||
+          (items.every(m => m.guild_id && m.guild_id === items[0]?.guild_id) ? items[0]?.guild_id : null) ||
+          (state.guilds.length === 1 ? state.guilds[0]?.id : null)
+        if (!targetGuildId) {
+          toast('複数サーバーにまたがる同時削除はできません。上部のサーバー選択で絞り込んでください', 'warn')
+          return
+        }
         const res = await api('/api/messages/delete', {
           method: 'POST',
           body: {
-            guildId: targetGuildId || null,
+            guildId: targetGuildId,
             messageIds: items.map(m => String(m.id)),
             targets: items.map(m => ({ id: String(m.id), channelId: m.channel_id || null, guildId: m.guild_id || null })),
             reason
@@ -1311,9 +1320,14 @@
           const authorId = ($('msg-author')?.value || '').trim() || null
           const daysVal = $('msg-days')?.value || ''
           const matchMode = $('msg-match-mode')?.value || 'contains'
+          const targetGuildId = state.guildId || (state.guilds.length === 1 ? state.guilds[0]?.id : null)
+          if (!targetGuildId) {
+            toast('誤削除防止のため、上部のサーバー選択から削除対象サーバーを選択してください', 'warn')
+            return
+          }
           filter.purgeLimit = purgeLimit
           const payload = {
-            guildId: state.guildId || null,
+            guildId: targetGuildId,
             word,
             channelId,
             authorId,
@@ -1970,7 +1984,7 @@
               ${data.items.map((v, idx) => {
                 const url = safeUrl(v.url)
                 return `<tr class="clickable" data-open-video="${idx}">
-                  <td style="max-width:300px"><div>${url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()"><strong>${escapeHtml(v.title || v.video_id)}</strong></a>` : `<strong>${escapeHtml(v.title || v.video_id)}</strong>`}</div><div class="small muted">${escapeHtml(v.channel_title || '外部チャンネル')} · <span class="mono">${escapeHtml(v.video_id)}</span></div></td>
+                  <td style="max-width:300px"><div>${url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(v.title || v.video_id)}</strong></a>` : `<strong>${escapeHtml(v.title || v.video_id)}</strong>`}</div><div class="small muted">${escapeHtml(v.channel_title || '外部チャンネル')} · <span class="mono">${escapeHtml(v.video_id)}</span></div></td>
                   <td>${v.has_summary ? badge('要約済', 'badge-ok') : badge('未要約', 'badge-neutral')}</td>
                   <td class="small" style="max-width:420px"><div class="truncate">${escapeHtml((v.summary || '—').slice(0, 140))}</div></td>
                   <td class="mono small muted">${fmtDate(v.published_at || v.scheduled_start)}</td>
@@ -2020,7 +2034,8 @@
     if ($('k-source')) $('k-source').addEventListener('change', apply)
     if ($('k-summary')) $('k-summary').addEventListener('change', apply)
     root.querySelectorAll('[data-open-video]').forEach(row => {
-      row.addEventListener('click', () => {
+      row.addEventListener('click', event => {
+        if (event.target?.closest?.('a')) return
         const v = (root._videos || [])[Number(row.dataset.openVideo)]
         if (!v) return
         const url = safeUrl(v.url)

@@ -14,12 +14,57 @@ use std::sync::{
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
-use zenoh::bytes::Encoding;
+use zenoh::bytes::{Encoding, ZBytes};
+
+const MAX_SCORE_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+const MAX_AVATAR_PAYLOAD_BYTES: usize = 512 * 1024;
+const MAX_IMAGE_PAYLOAD_BYTES: usize = 20 * 1024 * 1024;
+const MAX_EMOJI_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TEXT_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+
+const MAX_CONCURRENT_SCORE_QUERIES: usize = 4;
+const MAX_CONCURRENT_AVATAR_QUERIES: usize = 4;
+const MAX_CONCURRENT_IMAGE_QUERIES: usize = 2;
+const MAX_CONCURRENT_EMOJI_QUERIES: usize = 2;
+const MAX_CONCURRENT_TEXT_QUERIES: usize = 8;
+
+fn extract_bounded_payload(payload: Option<&ZBytes>, max_bytes: usize) -> Result<Vec<u8>, usize> {
+    let Some(p) = payload else {
+        return Ok(Vec::new());
+    };
+    let len = p.len();
+    if len > max_bytes {
+        return Err(len);
+    }
+    Ok(p.to_bytes().into_owned())
+}
 
 fn build_zenoh_config(
     endpoints: &[String],
 ) -> Result<zenoh::Config, Box<dyn std::error::Error + Send + Sync>> {
+    let user = env::var("ZENOH_USER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let password = env::var("ZENOH_PASSWORD").ok().filter(|s| !s.is_empty());
+
+    let transport = match (user, password) {
+        (Some(u), Some(p)) => json!({
+            "shared_memory": { "enabled": false },
+            "auth": {
+                "usrpwd": {
+                    "user": u,
+                    "password": p
+                }
+            }
+        }),
+        _ => json!({
+            "shared_memory": { "enabled": false }
+        }),
+    };
+
     let cfg = json!({
         "mode": "client",
         "connect": {
@@ -29,9 +74,7 @@ fn build_zenoh_config(
             "multicast": { "enabled": false },
             "gossip": { "enabled": false }
         },
-        "transport": {
-            "shared_memory": { "enabled": false }
-        }
+        "transport": transport
     });
     let config = zenoh::Config::from_json5(&cfg.to_string())?;
     Ok(config)
@@ -143,26 +186,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .declare_queryable("robopolice/worker/text/parse")
         .await?;
 
+    let score_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SCORE_QUERIES));
+    let avatar_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_AVATAR_QUERIES));
+    let image_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_QUERIES));
+    let emoji_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_EMOJI_QUERIES));
+    let text_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TEXT_QUERIES));
+
     let score_task = tokio::spawn(async move {
         while let Ok(query) = score_queryable.recv_async().await {
+            let sem = Arc::clone(&score_sem);
             tokio::spawn(async move {
-                let raw = query
-                    .payload()
-                    .map(|p| p.to_bytes().into_owned())
-                    .unwrap_or_default();
-                let reply_bytes = match serde_json::from_slice::<ScoreBatchRequest>(&raw) {
-                    Ok(req) => match tokio::task::spawn_blocking(move || score_batch(&req)).await {
-                        Ok(res) => serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
-                        Err(e) => {
-                            warn!("score_batch join error: {e}");
-                            br#"{"error":"worker task failed"}"#.to_vec()
-                        }
-                    },
-                    Err(e) => {
-                        warn!("invalid score-batch payload: {e}");
-                        br#"{"error":"invalid request"}"#.to_vec()
-                    }
+                let Ok(_permit) = sem.acquire().await else {
+                    return;
                 };
+                let reply_bytes =
+                    match extract_bounded_payload(query.payload(), MAX_SCORE_PAYLOAD_BYTES) {
+                        Ok(raw) => match serde_json::from_slice::<ScoreBatchRequest>(&raw) {
+                            Ok(req) => {
+                                match tokio::task::spawn_blocking(move || score_batch(&req)).await {
+                                    Ok(res) => {
+                                        serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec())
+                                    }
+                                    Err(e) => {
+                                        warn!("score_batch join error: {e}");
+                                        br#"{"error":"worker task failed"}"#.to_vec()
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                warn!("invalid score-batch payload: {e}");
+                                br#"{"error":"invalid request"}"#.to_vec()
+                            }
+                        },
+                        Err(len) => {
+                            warn!("oversized score-batch payload ({len} bytes)");
+                            br#"{"error":"payload too large","errorCode":"payload_too_large"}"#
+                                .to_vec()
+                        }
+                    };
                 if let Err(e) = query
                     .reply(query.key_expr().clone(), reply_bytes)
                     .encoding(Encoding::APPLICATION_JSON)
@@ -177,21 +238,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let avatar_task = tokio::spawn(async move {
         while let Ok(query) = avatar_queryable.recv_async().await {
             let engine = Arc::clone(&avatar_engine);
+            let sem = Arc::clone(&avatar_sem);
             tokio::spawn(async move {
-                let raw = query
-                    .payload()
-                    .map(|p| p.to_bytes().into_owned())
-                    .unwrap_or_default();
-                let reply_bytes = match serde_json::from_slice::<AvatarSimilarityRequest>(&raw) {
-                    Ok(req) => {
-                        let res = engine.evaluate_avatar_similarity(&req).await;
-                        serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec())
-                    }
-                    Err(e) => {
-                        warn!("invalid avatar/similarity payload: {e}");
-                        br#"{"error":"invalid request"}"#.to_vec()
-                    }
+                let Ok(_permit) = sem.acquire().await else {
+                    return;
                 };
+                let reply_bytes =
+                    match extract_bounded_payload(query.payload(), MAX_AVATAR_PAYLOAD_BYTES) {
+                        Ok(raw) => match serde_json::from_slice::<AvatarSimilarityRequest>(&raw) {
+                            Ok(req) => {
+                                let res = engine.evaluate_avatar_similarity(&req).await;
+                                serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec())
+                            }
+                            Err(e) => {
+                                warn!("invalid avatar/similarity payload: {e}");
+                                br#"{"error":"invalid request"}"#.to_vec()
+                            }
+                        },
+                        Err(len) => {
+                            warn!("oversized avatar/similarity payload ({len} bytes)");
+                            br#"{"error":"payload too large","errorCode":"payload_too_large"}"#
+                                .to_vec()
+                        }
+                    };
                 if let Err(e) = query
                     .reply(query.key_expr().clone(), reply_bytes)
                     .encoding(Encoding::APPLICATION_JSON)
@@ -205,25 +274,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let image_task = tokio::spawn(async move {
         while let Ok(query) = image_queryable.recv_async().await {
+            let sem = Arc::clone(&image_sem);
             tokio::spawn(async move {
-                let raw = query
-                    .payload()
-                    .map(|p| p.to_bytes().into_owned())
-                    .unwrap_or_default();
-                let reply_bytes = match serde_json::from_slice::<ImageProcessRequest>(&raw) {
-                    Ok(req) => match tokio::task::spawn_blocking(move || process_image(&req)).await
-                    {
-                        Ok(res) => serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
-                        Err(e) => {
-                            warn!("image/process join error: {e}");
-                            br#"{"error":"worker task failed"}"#.to_vec()
-                        }
-                    },
-                    Err(e) => {
-                        warn!("invalid image/process payload: {e}");
-                        br#"{"error":"invalid request","errorCode":"invalid_request"}"#.to_vec()
-                    }
+                let Ok(_permit) = sem.acquire().await else {
+                    return;
                 };
+                let reply_bytes =
+                    match extract_bounded_payload(query.payload(), MAX_IMAGE_PAYLOAD_BYTES) {
+                        Ok(raw) => match serde_json::from_slice::<ImageProcessRequest>(&raw) {
+                            Ok(req) => {
+                                match tokio::task::spawn_blocking(move || process_image(&req)).await
+                                {
+                                    Ok(res) => {
+                                        serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec())
+                                    }
+                                    Err(e) => {
+                                        warn!("image/process join error: {e}");
+                                        br#"{"error":"worker task failed"}"#.to_vec()
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                warn!("invalid image/process payload: {e}");
+                                br#"{"error":"invalid request","errorCode":"invalid_request"}"#
+                                    .to_vec()
+                            }
+                        },
+                        Err(len) => {
+                            warn!("oversized image/process payload ({len} bytes)");
+                            br#"{"error":"payload too large","errorCode":"payload_too_large"}"#
+                                .to_vec()
+                        }
+                    };
                 if let Err(e) = query
                     .reply(query.key_expr().clone(), reply_bytes)
                     .encoding(Encoding::APPLICATION_JSON)
@@ -238,21 +320,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let emoji_task = tokio::spawn(async move {
         while let Ok(query) = emoji_queryable.recv_async().await {
             let combiner = Arc::clone(&emoji_combiner);
+            let sem = Arc::clone(&emoji_sem);
             tokio::spawn(async move {
-                let raw = query
-                    .payload()
-                    .map(|p| p.to_bytes().into_owned())
-                    .unwrap_or_default();
-                let reply_bytes = match serde_json::from_slice::<EmojiCombineRequest>(&raw) {
-                    Ok(req) => {
-                        let res = combiner.combine_emojis(&req).await;
-                        serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec())
-                    }
-                    Err(e) => {
-                        warn!("invalid image/emoji-combine payload: {e}");
-                        br#"{"error":"invalid request"}"#.to_vec()
-                    }
+                let Ok(_permit) = sem.acquire().await else {
+                    return;
                 };
+                let reply_bytes =
+                    match extract_bounded_payload(query.payload(), MAX_EMOJI_PAYLOAD_BYTES) {
+                        Ok(raw) => match serde_json::from_slice::<EmojiCombineRequest>(&raw) {
+                            Ok(req) => {
+                                let res = combiner.combine_emojis(&req).await;
+                                serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec())
+                            }
+                            Err(e) => {
+                                warn!("invalid image/emoji-combine payload: {e}");
+                                br#"{"error":"invalid request"}"#.to_vec()
+                            }
+                        },
+                        Err(len) => {
+                            warn!("oversized image/emoji-combine payload ({len} bytes)");
+                            br#"{"error":"payload too large","errorCode":"payload_too_large"}"#
+                                .to_vec()
+                        }
+                    };
                 if let Err(e) = query
                     .reply(query.key_expr().clone(), reply_bytes)
                     .encoding(Encoding::APPLICATION_JSON)
@@ -266,24 +356,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let text_task = tokio::spawn(async move {
         while let Ok(query) = text_queryable.recv_async().await {
+            let sem = Arc::clone(&text_sem);
             tokio::spawn(async move {
-                let raw = query
-                    .payload()
-                    .map(|p| p.to_bytes().into_owned())
-                    .unwrap_or_default();
-                let reply_bytes = match serde_json::from_slice::<TextParseRequest>(&raw) {
-                    Ok(req) => match tokio::task::spawn_blocking(move || parse_text(&req)).await {
-                        Ok(res) => serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
-                        Err(e) => {
-                            warn!("text/parse join error: {e}");
-                            br#"{"error":"worker task failed"}"#.to_vec()
-                        }
-                    },
-                    Err(e) => {
-                        warn!("invalid text/parse payload: {e}");
-                        br#"{"error":"invalid request"}"#.to_vec()
-                    }
+                let Ok(_permit) = sem.acquire().await else {
+                    return;
                 };
+                let reply_bytes =
+                    match extract_bounded_payload(query.payload(), MAX_TEXT_PAYLOAD_BYTES) {
+                        Ok(raw) => match serde_json::from_slice::<TextParseRequest>(&raw) {
+                            Ok(req) => {
+                                match tokio::task::spawn_blocking(move || parse_text(&req)).await {
+                                    Ok(res) => {
+                                        serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec())
+                                    }
+                                    Err(e) => {
+                                        warn!("text/parse join error: {e}");
+                                        br#"{"error":"worker task failed"}"#.to_vec()
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                warn!("invalid text/parse payload: {e}");
+                                br#"{"error":"invalid request"}"#.to_vec()
+                            }
+                        },
+                        Err(len) => {
+                            warn!("oversized text/parse payload ({len} bytes)");
+                            br#"{"error":"payload too large","errorCode":"payload_too_large"}"#
+                                .to_vec()
+                        }
+                    };
                 if let Err(e) = query
                     .reply(query.key_expr().clone(), reply_bytes)
                     .encoding(Encoding::APPLICATION_JSON)

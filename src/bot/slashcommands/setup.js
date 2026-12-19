@@ -272,20 +272,39 @@ function getMemberChannelPerms (interaction) {
     {}
 }
 
+function getMemberGuildPerms (interaction) {
+  const member = interaction.member
+  if (!member) return {}
+  if (member.permissions?.json) return member.permissions.json
+  return getMemberChannelPerms(interaction)
+}
+
 function mayCheckOrChangeLogs (interaction) {
   const member = interaction.member
   if (!member?.user) return false
   if (isCreator(member.user.id)) return true
   const guild = global.bot.guilds?.get?.(interaction.guildID)
   if (guild && (guild.ownerID === member.user.id || hasStaffAccess(member.roles, guild))) return true
-  const perms = getMemberChannelPerms(interaction)
-  return Boolean(perms.manageWebhooks && perms.manageChannels && perms.viewAuditLog)
+  const perms = getMemberGuildPerms(interaction)
+  return Boolean(perms.administrator || perms.manageGuild || (perms.manageWebhooks && perms.manageChannels && perms.viewAuditLog))
 }
 
 function mayViewStatus (interaction) {
   if (mayCheckOrChangeLogs(interaction)) return true
-  const perms = getMemberChannelPerms(interaction)
+  const perms = getMemberGuildPerms(interaction)
   return Boolean(perms.manageGuild || perms.manageChannels || perms.manageWebhooks || perms.viewAuditLog || perms.administrator)
+}
+
+async function replyLogPermDenied (interaction, asEdit = false) {
+  const msg = pick(interaction, {
+    ja: '❌ 監査ログの出力設定を変更するには、サーバー全体の権限（サーバー管理、または チャンネルの管理＋ウェブフックの管理＋監査ログの表示）が必要です。',
+    en: '❌ Changing server log settings requires server-wide permissions (Manage Server, or Manage Channels + Manage Webhooks + View Audit Log).'
+  })
+  if (asEdit && typeof interaction.editOriginalMessage === 'function') {
+    await interaction.editOriginalMessage({ content: msg, embeds: [], components: [] }).catch(() => {})
+  } else {
+    await interaction.createMessage({ content: msg, flags: Eris.Constants.MessageFlags.EPHEMERAL }).catch(() => {})
+  }
 }
 
 function groupLogsByChannel (guildSettings, lang) {
@@ -320,6 +339,9 @@ function groupLogsByChannel (guildSettings, lang) {
 async function handlePresetSetup (interaction, opts = {}) {
   const followupUUID = uuidv4()
   const asEdit = Boolean(opts.asEdit)
+  if (!mayCheckOrChangeLogs(interaction)) {
+    return replyLogPermDenied(interaction, asEdit)
+  }
   const guildSettings = await ensureGuildSettings(interaction.guildID)
   if (!guildSettings) {
     const msg = pick(interaction, {
@@ -474,6 +496,9 @@ async function handlePresetSetup (interaction, opts = {}) {
 async function handleIndividualSetup (interaction, opts = {}) {
   const followupUUID = uuidv4()
   const asEdit = Boolean(opts.asEdit)
+  if (!mayCheckOrChangeLogs(interaction)) {
+    return replyLogPermDenied(interaction, asEdit)
+  }
   const guildSettings = await ensureGuildSettings(interaction.guildID)
   if (!guildSettings) {
     const msg = pick(interaction, {
@@ -1080,8 +1105,7 @@ async function handleStatusSetup (interaction, { asEdit = false, initialNote = n
     }
 
     const watchedIds = [
-      `${id}:preset`,
-      `${id}:individual`,
+      ...(canEditLogs ? [`${id}:preset`, `${id}:individual`] : []),
       `${id}:assistant`,
       ...(logsHereCount > 0 && mayCheckOrChangeLogs(interaction) ? [`${id}:stophere`] : []),
       ...(creator ? [`${id}:dev`] : [])

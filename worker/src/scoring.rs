@@ -16,6 +16,12 @@ const BURST_WINDOW_MS: i64 = 20 * 1000;
 const CROSS_DELETE_REPOST_WINDOW_MS: i64 = 10 * 60 * 1000;
 const SELF_DELETE_REPOST_WINDOW_MS: i64 = 3 * 60 * 1000;
 const RAPID_DELETE_WINDOW_MS: i64 = 5 * 60 * 1000;
+const MAX_SCORE_BATCH_ITEMS: usize = 512;
+const MAX_MESSAGES_PER_AUTHOR: usize = 256;
+const MAX_IMPOSTOR_AUTHORS: usize = 32;
+const MAX_CENTROID_DIM: usize = 4096;
+const MAX_MESSAGE_CONTENT_BYTES: usize = 16 * 1024;
+const MAX_NAME_BYTES: usize = 512;
 
 static GENERIC_URL_HOSTS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     HashSet::from([
@@ -568,7 +574,19 @@ fn katakana_to_hiragana(s: &str) -> String {
         .collect()
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn normalize_name(s: &str) -> (String, String) {
+    let s = truncate_utf8(s, MAX_NAME_BYTES);
     let nfkc: String = s.nfkc().collect();
     let lowered = katakana_to_hiragana(nfkc.to_lowercase().trim());
     let cleaned = RE_NAME_STRIP.replace_all(&lowered, "").into_owned();
@@ -684,6 +702,7 @@ fn name_similarity(a: Option<&Profile>, b: Option<&Profile>) -> (f64, Option<(St
 }
 
 fn strip_noise(text: &str) -> String {
+    let text = truncate_utf8(text, MAX_MESSAGE_CONTENT_BYTES);
     let no_url = RE_URL_NOISE.replace_all(text, " ");
     let no_mention = RE_MENTION_NOISE.replace_all(&no_url, " ");
     no_mention.trim().to_string()
@@ -979,12 +998,13 @@ fn extract_emojis(messages: &[Message]) -> (IndexSet<String>, IndexSet<String>) 
     let mut all = IndexSet::new();
     let mut custom = IndexSet::new();
     for m in messages {
-        for mat in RE_CUSTOM_EMOJI.find_iter(&m.content) {
+        let content = truncate_utf8(&m.content, MAX_MESSAGE_CONTENT_BYTES);
+        for mat in RE_CUSTOM_EMOJI.find_iter(content) {
             let s = mat.as_str().to_string();
             custom.insert(s.clone());
             all.insert(s);
         }
-        let stripped = RE_CUSTOM_EMOJI.replace_all(&m.content, " ");
+        let stripped = RE_CUSTOM_EMOJI.replace_all(content, " ");
         for ch in stripped.chars() {
             if is_extended_pictographic(ch) {
                 all.insert(ch.to_string());
@@ -1000,7 +1020,8 @@ fn extract_mentioned_users(
 ) -> IndexSet<String> {
     let mut targets = IndexSet::new();
     for m in messages {
-        for cap in RE_MENTION_TARGET.captures_iter(&m.content) {
+        let content = truncate_utf8(&m.content, MAX_MESSAGE_CONTENT_BYTES);
+        for cap in RE_MENTION_TARGET.captures_iter(content) {
             if let Some(id_m) = cap.get(1) {
                 let id = id_m.as_str();
                 if !exclude_ids.contains(id) {
@@ -1078,7 +1099,8 @@ fn normalize_url_anchor(raw_url: &str) -> Option<String> {
 fn extract_url_domains(messages: &[Message]) -> IndexSet<String> {
     let mut domains = IndexSet::new();
     for m in messages {
-        for mat in RE_RAW_URL.find_iter(&m.content) {
+        let content = truncate_utf8(&m.content, MAX_MESSAGE_CONTENT_BYTES);
+        for mat in RE_RAW_URL.find_iter(content) {
             if let Some(anchor) = normalize_url_anchor(mat.as_str()) {
                 domains.insert(anchor);
             }
@@ -1869,37 +1891,49 @@ pub fn score_pair_with_tables(
         .candidate_profile_ref
         .and_then(|i| profiles.get(i))
         .or(item.candidate_profile.as_ref());
-    let suspect_messages: &[Message] = item
+    let raw_suspect_messages: &[Message] = item
         .suspect_messages_ref
         .and_then(|i| message_lists.get(i))
         .map(Vec::as_slice)
         .unwrap_or(item.suspect_messages.as_slice());
-    let candidate_messages: &[Message] = item
+    let suspect_messages =
+        &raw_suspect_messages[..raw_suspect_messages.len().min(MAX_MESSAGES_PER_AUTHOR)];
+    let raw_candidate_messages: &[Message] = item
         .candidate_messages_ref
         .and_then(|i| message_lists.get(i))
         .map(Vec::as_slice)
         .unwrap_or(item.candidate_messages.as_slice());
+    let candidate_messages =
+        &raw_candidate_messages[..raw_candidate_messages.len().min(MAX_MESSAGES_PER_AUTHOR)];
     let suspect_centroid: Option<&[f64]> = item
         .suspect_centroid_ref
         .and_then(|i| centroids.get(i))
         .or(item.suspect_centroid.as_ref())
-        .map(Vec::as_slice);
+        .map(Vec::as_slice)
+        .filter(|c| c.len() <= MAX_CENTROID_DIM);
     let candidate_centroid: Option<&[f64]> = item
         .candidate_centroid_ref
         .and_then(|i| centroids.get(i))
         .or(item.candidate_centroid.as_ref())
-        .map(Vec::as_slice);
+        .map(Vec::as_slice)
+        .filter(|c| c.len() <= MAX_CENTROID_DIM);
     let impostor_slices: Option<Vec<&[Message]>> =
         if let Some(refs) = item.impostor_messages_refs.as_ref() {
             Some(
                 refs.iter()
                     .filter_map(|&i| message_lists.get(i).map(Vec::as_slice))
+                    .take(MAX_IMPOSTOR_AUTHORS)
+                    .map(|s| &s[..s.len().min(MAX_MESSAGES_PER_AUTHOR)])
                     .collect(),
             )
         } else {
-            item.impostor_messages
-                .as_ref()
-                .map(|lists| lists.iter().map(Vec::as_slice).collect())
+            item.impostor_messages.as_ref().map(|lists| {
+                lists
+                    .iter()
+                    .take(MAX_IMPOSTOR_AUTHORS)
+                    .map(|v| &v[..v.len().min(MAX_MESSAGES_PER_AUTHOR)])
+                    .collect()
+            })
         };
     let impostor_messages: Option<&[&[Message]]> = impostor_slices.as_deref();
 
@@ -2672,8 +2706,13 @@ pub fn score_pair_with_tables(
 
 pub fn score_batch(req: &ScoreBatchRequest) -> ScoreBatchResponse {
     let started = Instant::now();
-    let results: Vec<ScorePairResult> = if req.items.len() <= 1 {
-        req.items
+    let items = if req.items.len() > MAX_SCORE_BATCH_ITEMS {
+        &req.items[..MAX_SCORE_BATCH_ITEMS]
+    } else {
+        &req.items
+    };
+    let results: Vec<ScorePairResult> = if items.len() <= 1 {
+        items
             .iter()
             .map(|it| {
                 score_pair_with_tables(
@@ -2686,7 +2725,7 @@ pub fn score_batch(req: &ScoreBatchRequest) -> ScoreBatchResponse {
             })
             .collect()
     } else {
-        req.items
+        items
             .par_iter()
             .map(|it| {
                 score_pair_with_tables(

@@ -497,7 +497,8 @@ describe('draft', () => {
     // conversation says 続き: neither makes a greeting a story.
     const chat = compactUncensoredText(await promptOf('やあ', { text: 'A: おはよう', count: 2 }))
     assert.doesNotMatch(chat, /※執筆時の注意/)
-    assert.doesNotMatch(chat, /\n{3,}|<untrusted|## 話し方|## 返事の長さ/)
+    assert.match(chat, /<untrusted source="conversation">/)
+    assert.doesNotMatch(chat, /\n{3,}|<untrusted source="server">|## 話し方|## 返事の長さ/)
     // An R18 request is not a story for that alone.
     assert.doesNotMatch(compactUncensoredText(await promptOf('やあ'), { r18Mode: true }), /※執筆時の注意/)
     for (const text of [
@@ -1436,7 +1437,7 @@ describe('explicit cache and thinking', () => {
     assert.doesNotMatch(cloudRunBody.messages[0].content, /一切適用しません|ぼかした版を代わりに書く|下ネタ・大人向けの依頼/)
     assert.match(cloudRunBody.messages[0].content, /省略・ぼかし・フェードアウト（朝チュンなど）をせず/)
     assert.match(cloudRunBody.messages[0].content, /未成年（に見える人物）を性的に扱うものは一切書かない/)
-    assert.doesNotMatch(cloudRunBody.messages.at(-1).content, /<untrusted/)
+    assert.match(cloudRunBody.messages.at(-1).content, /<untrusted source="request">/)
     assert.match(cloudRunBody.messages[0].content, /## 小説・描写のルール（この依頼は小説・物語の創作）[\s\S]*文字数の上限はありません/)
 
     // 1b. The same R18 model, but not asked for a story: the server's reply length holds, and

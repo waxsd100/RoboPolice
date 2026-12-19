@@ -11,10 +11,98 @@ const securityShieldSettings = require('../../db/interfaces/postgres/securityShi
 const { EMBED_COLORS } = require('../utils/constants')
 const { getEmbedFooter } = require('../utils/embeds')
 const { isGatewayConfigured } = require('../utils/aiGateway')
+const { isCreator } = require('../utils/creatorIds')
+const { safePermissionsOf } = require('../utils/permissions')
+const { highestRolePosition, hasDangerousRolePermissions } = require('../utils/moderationActions')
 const { langOf, pick } = require('../utils/i18n')
 
 const EPHEMERAL = Eris.Constants.MessageFlags.EPHEMERAL
 const NO_PINGS = { everyone: false, roles: false, users: false }
+
+function isPublicChannelInteraction (interaction, guild) {
+  const ch = interaction?.channel || (interaction?.channelID && guild?.channels?.get?.(interaction.channelID)) || null
+  if (!ch || !guild?.id || typeof ch.permissionsOf !== 'function') return false
+  const everyonePerms = safePermissionsOf(ch, guild.id)?.json
+  if (!everyonePerms) return false
+  if (everyonePerms.viewChannel !== undefined) return Boolean(everyonePerms.viewChannel)
+  if (everyonePerms.readMessages !== undefined) return Boolean(everyonePerms.readMessages)
+  return false
+}
+
+function wrapEphemeralIfPublic (interaction, guild) {
+  if (!isPublicChannelInteraction(interaction, guild)) return interaction
+  return new Proxy(interaction, {
+    get (target, prop, receiver) {
+      if (prop === 'defer') {
+        return function (flags) {
+          return target.defer(flags ?? EPHEMERAL)
+        }
+      }
+      if (prop === 'createMessage') {
+        return function (payload, file) {
+          if (payload && typeof payload === 'object' && payload.flags === undefined) {
+            return target.createMessage({ ...payload, flags: EPHEMERAL }, file)
+          }
+          return target.createMessage(payload, file)
+        }
+      }
+      const val = Reflect.get(target, prop, receiver)
+      return typeof val === 'function' ? val.bind(target) : val
+    }
+  })
+}
+
+function memberHasGuildPerm (member, permName) {
+  const perms = member?.permissions
+  if (!perms) return false
+  if (perms.json && (perms.json.administrator || perms.json[permName])) return true
+  if (typeof perms.has === 'function') {
+    try {
+      return Boolean(perms.has('administrator') || perms.has(permName))
+    } catch (_) {}
+  }
+  return false
+}
+
+function validatePunishmentRoleChoice (interaction, guild, roleID, lang) {
+  if (!roleID) return null
+  const role = guild?.roles?.get?.(String(roleID)) || null
+  if (!role) {
+    return lang === 'en'
+      ? `Role \`${roleID}\` was not found in this server.`
+      : `指定ロール \`${roleID}\` はこのサーバーに見つかりませんでした。`
+  }
+  if (role.managed) {
+    return lang === 'en'
+      ? `<@&${roleID}> is a managed/integration role and cannot be used as an automated punishment role.`
+      : `<@&${roleID}> は連携/管理ロールのため処罰ロールに設定できません。`
+  }
+  if (hasDangerousRolePermissions(role)) {
+    return lang === 'en'
+      ? `<@&${roleID}> holds administrative or moderation permissions and cannot be used as an automated punishment role.`
+      : `<@&${roleID}> には管理系権限（管理者・サーバー管理・ロール管理・BAN 等）が含まれるため、自動処罰ロールには設定できません。`
+  }
+
+  const member = interaction?.member
+  const actorId = member?.user?.id || member?.id || interaction?.user?.id || null
+  const isOwnerOrCreator = (actorId && isCreator(actorId)) || (guild?.ownerID && actorId && String(guild.ownerID) === String(actorId))
+  if (!isOwnerOrCreator && member && (member.permissions != null || Array.isArray(member.roles))) {
+    if (member.permissions != null && !memberHasGuildPerm(member, 'manageRoles')) {
+      return lang === 'en'
+        ? 'You need the server-wide **Manage Roles** permission to configure a punishment role.'
+        : '処罰ロールを設定するには、サーバー全体の **ロールの管理** 権限が必要です。'
+    }
+    if (Array.isArray(member.roles) && typeof role.position === 'number') {
+      const actorPos = highestRolePosition(guild, member)
+      if (actorPos <= role.position) {
+        return lang === 'en'
+          ? `<@&${roleID}> is at or above your highest role position and cannot be configured by you.`
+          : `<@&${roleID}> はあなたの最高ロールと同じか上位にあるため、処罰ロールに設定できません。`
+      }
+    }
+  }
+  return null
+}
 
 function parseUserID (raw) {
   if (!raw) return null
@@ -575,25 +663,20 @@ async function handleTagRule (interaction, guild, group) {
       }).catch(() => {})
     }
 
-    const saved = await serverTagRules.upsertRule(guild.id, validated.value)
-
-    const warnings = []
-    if (saved.action === 'role') {
-      const role = guild.roles?.get?.(saved.roleId)
-      if (!role) {
-        warnings.push(lang === 'en'
-          ? `⚠️ Role \`${saved.roleId}\` was not found in this server.`
-          : `⚠️ 指定ロール \`${saved.roleId}\` はこのサーバーに見つかりませんでした。`)
-      } else if (role.managed) {
-        warnings.push(lang === 'en'
-          ? `⚠️ <@&${saved.roleId}> is a managed/integration role and cannot be assigned by bots.`
-          : `⚠️ <@&${saved.roleId}> は連携/管理ロールのため BOT から付与できません。`)
+    if (validated.value.action === 'role') {
+      const roleErr = validatePunishmentRoleChoice(interaction, guild, validated.value.roleId, lang)
+      if (roleErr) {
+        return interaction.createMessage({
+          content: lang === 'en' ? `❌ Role rejected: ${roleErr}` : `❌ ロール設定エラー: ${roleErr}`,
+          flags: EPHEMERAL
+        }).catch(() => {})
       }
     }
 
+    const saved = await serverTagRules.upsertRule(guild.id, validated.value)
+
     const descLines = [
       serverTagGuard.formatRuleSummary(saved, lang),
-      ...warnings,
       lang === 'en'
         ? '\nRun `/altcheck tagscan` to scan existing members immediately.'
         : '\n既存メンバーにも適用する場合は `/altcheck tagscan` を実行してください。'
@@ -602,7 +685,7 @@ async function handleTagRule (interaction, guild, group) {
     return interaction.createMessage({
       embeds: [{
         title: lang === 'en' ? '✅ Server Tag Watch Rule Saved' : '✅ サーバータグ監視ルールを保存しました',
-        color: warnings.length ? EMBED_COLORS.YELLOW_ORANGE : EMBED_COLORS.GREEN,
+        color: EMBED_COLORS.GREEN,
         description: clamp(descLines.join('\n'), 4000),
         footer: getEmbedFooter(global.bot.user),
         timestamp: new Date()
@@ -805,23 +888,23 @@ async function handleTokenGuard (interaction, guild, group) {
     if (typeof scanAttachments === 'boolean') patch.scanAttachments = scanAttachments
 
     try {
+      const currentCfg = await tokenBombSettings.getSettings(guild.id)
+      const effectiveAction = patch.action ?? currentCfg.action
+      const effectiveRoleId = patch.roleId !== undefined ? tokenBombSettings.parseRoleId(patch.roleId) : currentCfg.roleId
+      if (effectiveAction === 'delete_role' || patch.roleId !== undefined) {
+        if (effectiveRoleId) {
+          const roleErr = validatePunishmentRoleChoice(interaction, guild, effectiveRoleId, lang)
+          if (roleErr) {
+            return interaction.createMessage({
+              content: lang === 'en' ? `❌ Role rejected: ${roleErr}` : `❌ ロール設定エラー: ${roleErr}`,
+              flags: EPHEMERAL
+            }).catch(() => {})
+          }
+        }
+      }
       const saved = await tokenBombSettings.upsertSettings(guild.id, patch)
       const embed = buildTokenGuardStatusEmbed(guild, saved, lang)
       embed.title = lang === 'en' ? '✅ Token Bombing Guard Settings Updated' : '✅ トークン爆撃荒らし対策の設定を保存しました'
-      if (saved.action === 'delete_role' && saved.roleId) {
-        const targetRole = guild.roles?.get?.(saved.roleId)
-        if (!targetRole) {
-          embed.color = EMBED_COLORS.YELLOW_ORANGE
-          embed.description += lang === 'en'
-            ? `\n⚠️ Role \`${saved.roleId}\` was not found in this server.`
-            : `\n⚠️ 指定ロール \`${saved.roleId}\` はこのサーバーに見つかりませんでした。`
-        } else if (targetRole.managed) {
-          embed.color = EMBED_COLORS.YELLOW_ORANGE
-          embed.description += lang === 'en'
-            ? `\n⚠️ <@&${saved.roleId}> is a managed/integration role and cannot be assigned by bots.`
-            : `\n⚠️ <@&${saved.roleId}> は連携/管理ロールのため BOT から付与できません。`
-        }
-      }
       return interaction.createMessage({ embeds: [embed], allowedMentions: NO_PINGS }).catch(() => {})
     } catch (err) {
       return interaction.createMessage({
@@ -1023,17 +1106,20 @@ module.exports = {
     shield: { userPerms: ['manageGuild'] }
   },
   parseUserID,
-  func: async interaction => {
-    const guild = global.bot?.guilds?.get?.(interaction.guildID)
+  validatePunishmentRoleChoice,
+  isPublicChannelInteraction,
+  func: async rawInteraction => {
+    const guild = global.bot?.guilds?.get?.(rawInteraction.guildID)
     if (!guild) {
-      return interaction.createMessage({
-        content: pick(interaction, {
+      return rawInteraction.createMessage({
+        content: pick(rawInteraction, {
           ja: 'サーバー情報を取得できませんでした。少し待ってから再度お試しください。',
           en: 'Could not load server information. Please try again shortly.'
         }),
         flags: EPHEMERAL
       }).catch(() => {})
     }
+    const interaction = wrapEphemeralIfPublic(rawInteraction, guild)
     const sub = getSubcommand(interaction)
     switch (sub?.name) {
       case 'find':

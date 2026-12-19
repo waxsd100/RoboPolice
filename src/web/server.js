@@ -23,11 +23,38 @@ const MIME_TYPES = {
   '.png': 'image/png',
   '.ico': 'image/x-icon'
 }
-const SECURITY_HEADERS = {
+const CSP_POLICY = [
+  "default-src 'none'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' data: https://cdn.discordapp.com https://media.discordapp.net",
+  "connect-src 'self'",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'self'"
+].join('; ')
+
+const SECURITY_HEADERS = Object.freeze({
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'same-origin',
-  'X-Frame-Options': 'DENY'
-}
+  'X-Frame-Options': 'DENY',
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+  'Content-Security-Policy': CSP_POLICY
+})
+
+const SSE_HEADERS = Object.freeze({
+  'Content-Type': 'text/event-stream; charset=utf-8',
+  'Cache-Control': 'no-cache, no-transform',
+  Connection: 'keep-alive',
+  'X-Accel-Buffering': 'no',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'same-origin',
+  'X-Frame-Options': 'DENY',
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains'
+})
+
+const MAX_SSE_CLIENTS = 32
 
 function isEnabled () {
   return process.env.WEB_DASHBOARD !== 'false'
@@ -38,7 +65,7 @@ function portOf () {
   return Number.isInteger(n) && n > 0 && n <= 65535 ? n : 8080
 }
 
-function resolveStaticFile (pathname, publicDir = PUBLIC_DIR) {
+function resolveStaticCandidate (pathname, publicDir = PUBLIC_DIR) {
   let decoded
   try {
     decoded = decodeURIComponent(pathname)
@@ -48,6 +75,12 @@ function resolveStaticFile (pathname, publicDir = PUBLIC_DIR) {
   const rel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '')
   const candidate = path.resolve(publicDir, rel)
   if (!candidate.startsWith(publicDir + path.sep) && candidate !== publicDir) return null
+  return candidate
+}
+
+function resolveStaticFile (pathname, publicDir = PUBLIC_DIR) {
+  const candidate = resolveStaticCandidate(pathname, publicDir)
+  if (!candidate) return null
   try {
     const stat = fs.statSync(candidate)
     if (stat.isFile()) return candidate
@@ -55,11 +88,21 @@ function resolveStaticFile (pathname, publicDir = PUBLIC_DIR) {
   return null
 }
 
-function serveFile (res, filePath, method = 'GET') {
+async function resolveStaticFileAsync (pathname, publicDir = PUBLIC_DIR) {
+  const candidate = resolveStaticCandidate(pathname, publicDir)
+  if (!candidate) return null
+  try {
+    const stat = await fs.promises.stat(candidate)
+    if (stat.isFile()) return candidate
+  } catch (_) {}
+  return null
+}
+
+async function serveFile (res, filePath, method = 'GET') {
   const ext = path.extname(filePath).toLowerCase()
   const contentType = MIME_TYPES[ext] || 'application/octet-stream'
   const isHtml = ext === '.html'
-  const buf = fs.readFileSync(filePath)
+  const buf = await fs.promises.readFile(filePath)
   res.writeHead(200, {
     ...SECURITY_HEADERS,
     'Content-Type': contentType,
@@ -81,7 +124,7 @@ function disabledZenohStatus () {
   }
 }
 
-function createHandler ({ apiHandler = null, websubStore = null, websubRelay = undefined, zenohHub = null, disabledStreams = null, publicDir = PUBLIC_DIR } = {}) {
+function createHandler ({ apiHandler = null, websubStore = null, websubRelay = undefined, zenohHub = null, disabledStreams = null, publicDir = PUBLIC_DIR, maxSseClients = MAX_SSE_CLIENTS } = {}) {
   const handleApi = apiHandler || createApiHandler()
   let cachedYoutubeStore = websubStore
   const getYoutubeStore = () => {
@@ -127,14 +170,15 @@ function createHandler ({ apiHandler = null, websubStore = null, websubRelay = u
     if (pathname === '/api/events/stream') {
       if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
       if (zenohHub) {
+        if (zenohHub.getStatus().clientCount >= maxSseClients) {
+          return sendJson(res, 503, { error: 'Too many active event streams' })
+        }
         zenohHub.attachClient(req, res, { guildId: url.searchParams.get('guildId') || null })
       } else {
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive',
-          'X-Accel-Buffering': 'no'
-        })
+        if (disabledStreams && disabledStreams.size >= maxSseClients) {
+          return sendJson(res, 503, { error: 'Too many active event streams' })
+        }
+        res.writeHead(200, SSE_HEADERS)
         res.flushHeaders?.()
         res.write(`retry: 30000\nevent: snapshot\ndata: ${JSON.stringify({ enabled: false, connected: false, statuses: { bot: null, worker: null }, feed: [] })}\n\n`)
         if (disabledStreams) {
@@ -164,17 +208,17 @@ function createHandler ({ apiHandler = null, websubStore = null, websubRelay = u
       return
     }
 
-    const staticFile = resolveStaticFile(pathname, publicDir)
+    const staticFile = await resolveStaticFileAsync(pathname, publicDir)
     if (staticFile) {
-      serveFile(res, staticFile, method)
+      await serveFile(res, staticFile, method)
       return
     }
 
     // SPA fallback for client-side paths without file extensions (e.g. /alerts, /settings)
     if (!path.extname(pathname)) {
-      const indexFile = path.join(publicDir, 'index.html')
-      if (fs.existsSync(indexFile)) {
-        serveFile(res, indexFile, method)
+      const indexFile = await resolveStaticFileAsync('/', publicDir)
+      if (indexFile) {
+        await serveFile(res, indexFile, method)
         return
       }
     }
@@ -192,6 +236,8 @@ function createServer (options = {}) {
       if (!res.headersSent) res.writeHead(500, SECURITY_HEADERS).end('Internal Server Error')
     })
   })
+  server.headersTimeout = 15000
+  server.requestTimeout = 30000
   server.on('close', () => {
     for (const r of disabledStreams) {
       try { r.end() } catch (_) {}
@@ -256,4 +302,4 @@ function start (options = {}) {
   return server
 }
 
-module.exports = { start, createServer, createHandler, isEnabled, portOf, resolveStaticFile, PUBLIC_DIR }
+module.exports = { start, createServer, createHandler, isEnabled, portOf, resolveStaticFile, PUBLIC_DIR, SECURITY_HEADERS, MAX_SSE_CLIENTS }
