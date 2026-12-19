@@ -16,6 +16,8 @@ const deleteDB = require('../../db/interfaces/postgres/delete')
 const altDB = require('../../db/interfaces/postgres/altDetection')
 const messageBatcher = require('../../db/messageBatcher')
 const zenoh = require('../../miscellaneous/zenoh')
+const workerListener = require('../../miscellaneous/workerlistener')
+const botDeleteRegistry = require('../utils/botDeleteRegistry')
 const { snowflakeToMs, SNOWFLAKE_RE } = require('../utils/snowflake')
 const { clamp } = require('../utils/textClean')
 
@@ -691,6 +693,17 @@ async function deleteMessagesFromDiscord ({
     throw err
   }
 
+  // Notify bot deletion registry BEFORE calling Discord API (both in-process for /purgeword
+  // workers and via cluster IPC when called from the master Web Console process) so the
+  // incoming MESSAGE_DELETE / MESSAGE_DELETE_BULK gateway event records `deleted_by = 'purge'`
+  // (検索削除) immediately instead of racing Discord's audit log or falling back to `self` / `bulk`.
+  const targetIds = deduped.map(d => d.id)
+  const effectiveModeratorID = moderatorID || bot?.user?.id || global.bot?.user?.id || null
+  botDeleteRegistry.markBotDeleted(targetIds, { deletedBy: 'purge', moderatorID: effectiveModeratorID })
+  if (typeof workerListener?.broadcast === 'function') {
+    workerListener.broadcast({ type: 'botDeletingMessages', ids: targetIds, deletedBy: 'purge', moderatorID: effectiveModeratorID })
+  }
+
   // Group by channel to maximize bulk-delete efficiency.
   const byChannel = new Map()
   for (const item of deduped) {
@@ -822,11 +835,23 @@ async function deleteMessagesFromDiscord ({
     channelResults.push(chStat)
   }
 
-  // Preserve moderator-deleted snapshots before removing from `messages` (idempotent NOT EXISTS).
+  // Unmark any targets we failed to delete (e.g. 403 Missing Permissions) so a subsequent
+  // self-deletion by the author is not misattributed to a moderator.
+  const succeededSet = new Set([...deletedIds, ...alreadyDeletedIds])
+  const failedIds = targetIds.filter(id => !succeededSet.has(id))
+  if (failedIds.length > 0) {
+    botDeleteRegistry.unmarkBotDeleted(failedIds)
+    if (typeof workerListener?.broadcast === 'function') {
+      workerListener.broadcast({ type: 'botUnmarkDeletingMessages', ids: failedIds })
+    }
+  }
+
+  // Preserve search-purged snapshots before removing from `messages` (idempotent NOT EXISTS
+  // + upgrades any snapshot row inserted milliseconds earlier by the worker's messageDelete/Bulk).
   if (deletedIds.length > 0 && typeof altDBImpl?.snapshotMessagesBeforeDelete === 'function') {
     await altDBImpl.snapshotMessagesBeforeDelete(deletedIds, {
-      deletedBy: 'moderator',
-      moderatorID: moderatorID || null
+      deletedBy: 'purge',
+      moderatorID: effectiveModeratorID
     }).catch(e => {
       global.logger?.warn?.(`[WORD-PURGE]: snapshotMessagesBeforeDelete failed: ${e.message}`)
     })

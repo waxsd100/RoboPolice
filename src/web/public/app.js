@@ -53,6 +53,9 @@
   const DELETED_BY_LABEL = {
     self: ['本人削除', 'badge-warn'],
     moderator: ['モデレーター削除', 'badge-danger'],
+    bot: ['Bot削除', 'badge-info'],
+    purge: ['検索削除', 'badge-accent'],
+    bulk: ['一括削除', 'badge-accent'],
     unknown: ['削除/編集', 'badge-neutral']
   }
 
@@ -1015,6 +1018,7 @@
       ? data.items.map(m => {
         if (isSnap) {
           const [dLbl, dCls] = DELETED_BY_LABEL[m.deleted_by] || DELETED_BY_LABEL.unknown
+          const actorIdPrefix = m.deleted_by === 'bot' ? 'Bot' : ((m.deleted_by === 'purge' || m.deleted_by === 'bulk') ? '実行' : 'Mod')
           return `
             <tr class="clickable" data-open-profile-guild="${escapeHtml(m.guild_id || '')}" data-open-profile-user="${escapeHtml(m.author_id || '')}">
               <td>
@@ -1027,7 +1031,7 @@
                 <div>${escapeHtml(m.guild_name || m.guild_id || '—')}</div>
                 <div class="muted">#${escapeHtml(m.channel_name || m.channel_id || '不明')}</div>
               </td>
-              <td>${badge(m.event_type === 'edited' ? '編集前' : dLbl, m.event_type === 'edited' ? 'badge-info' : dCls)}${m.moderator_id ? `<div class="user-id">Mod: ${escapeHtml(m.moderator_id)}</div>` : ''}</td>
+              <td>${badge(m.event_type === 'edited' ? '編集前' : dLbl, m.event_type === 'edited' ? 'badge-info' : dCls)}${m.moderator_id ? `<div class="user-id">${actorIdPrefix}: ${escapeHtml(m.moderator_id)}</div>` : ''}</td>
               <td style="max-width:480px"><div class="msg-text">${highlightSnippet(m.content || '', filter.q, filter.matchMode)}</div></td>
               <td class="mono small muted">${fmtDate(m.event_ts)}</td>
             </tr>`

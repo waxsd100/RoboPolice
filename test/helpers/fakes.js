@@ -1133,6 +1133,7 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
     }
     return { upserted, unbanned: unbannedCount }
   }
+  const actorRank = actor => ({ unknown: 0, self: 1, bulk: 2, moderator: 2, bot: 3, purge: 4 }[actor] ?? 0)
   store.recordMessageSnapshot = async (guildID, {
     messageID,
     authorID,
@@ -1146,8 +1147,15 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
   }) => {
     const clean = String(content || '').trim()
     if (!guildID || !messageID || !authorID || !clean) return false
-    if (eventType === 'deleted' && state.snapshots.some(s => s.guildID === guildID && s.messageID === messageID && s.eventType === 'deleted')) {
-      return false
+    if (eventType === 'deleted') {
+      const existing = state.snapshots.find(s => s.guildID === guildID && s.messageID === messageID && s.eventType === 'deleted')
+      if (existing) {
+        if (actorRank(deletedBy) > actorRank(existing.deletedBy)) {
+          existing.deletedBy = deletedBy || 'unknown'
+        }
+        if (!existing.moderatorID && moderatorID) existing.moderatorID = moderatorID
+        return false
+      }
     }
     state.snapshots.push({
       guildID,
@@ -1167,7 +1175,9 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
     let updated = false
     for (const s of state.snapshots) {
       if (s.guildID === guildID && s.messageID === messageID && s.eventType === 'deleted') {
-        s.deletedBy = deletedBy || 'unknown'
+        if (actorRank(deletedBy) > actorRank(s.deletedBy)) {
+          s.deletedBy = deletedBy || 'unknown'
+        }
         if (moderatorID) s.moderatorID = moderatorID
         updated = true
       }
@@ -1204,6 +1214,14 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
           moderatorID: moderatorID || null,
           editedBefore: false
         })
+      }
+    }
+    if (actorRank(deletedBy) >= 2) {
+      for (const s of state.snapshots) {
+        if (ids.has(s.messageID) && s.eventType === 'deleted') {
+          if (actorRank(deletedBy) > actorRank(s.deletedBy)) s.deletedBy = deletedBy
+          if (moderatorID) s.moderatorID = moderatorID
+        }
       }
     }
     return captured

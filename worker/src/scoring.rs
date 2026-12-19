@@ -1797,7 +1797,10 @@ fn analyze_self_delete_behavior(messages: &[Message]) -> SelfDeleteSummary {
     for m in messages {
         if m.deleted {
             deleted_count += 1;
-            if m.deleted_by.as_deref() == Some("moderator") {
+            if matches!(
+                m.deleted_by.as_deref(),
+                Some("moderator" | "bot" | "purge" | "bulk")
+            ) {
                 mod_deleted_count += 1;
                 mod_deleted_list.push(m);
             } else {
@@ -2580,6 +2583,9 @@ pub fn score_pair_with_tables(
         raw += 45.0;
         let del_kind = match best.deletion_actor.as_str() {
             "moderator" => "モデレーター削除→別アカウントで再投稿",
+            "bot" => "Bot削除→別アカウントで再投稿",
+            "purge" => "検索削除→別アカウントで再投稿",
+            "bulk" => "一括削除→別アカウントで再投稿",
             "self" => "本人削除→別アカウントで再投稿",
             _ => "削除→別アカウントで再投稿",
         };

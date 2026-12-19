@@ -743,7 +743,8 @@ async function buildModerationDossier (guild, who) {
 
   const relatedAlerts = (recentAlerts || []).filter(a => a.suspectUserID === userID || a.candidateUserID === userID).slice(0, 5)
   const safeMessages = (dbMessages || []).filter(m => m?.content && !isUnsafeMinorContent(m.content))
-  const deletedByModCount = safeMessages.filter(m => m.deleted && m.deletedBy === 'moderator').length
+  const isStaffOrBotDelete = actor => actor === 'moderator' || actor === 'bot' || actor === 'purge' || actor === 'bulk'
+  const deletedByModCount = safeMessages.filter(m => m.deleted && isStaffOrBotDelete(m.deletedBy)).length
   const deletedBySelfCount = safeMessages.filter(m => m.deleted && m.deletedBy === 'self').length
 
   const displayName = liveMember
@@ -851,6 +852,9 @@ async function buildModerationDossier (guild, who) {
       let tag = ''
       if (m.deleted) {
         if (m.deletedBy === 'moderator') tag = '[モデレーター削除済み] '
+        else if (m.deletedBy === 'bot') tag = '[Bot削除済み] '
+        else if (m.deletedBy === 'purge') tag = '[検索削除済み] '
+        else if (m.deletedBy === 'bulk') tag = '[一括削除済み] '
         else if (m.deletedBy === 'self') tag = '[本人削除済み] '
         else tag = '[削除済み] '
       } else if (m.editedBefore) {

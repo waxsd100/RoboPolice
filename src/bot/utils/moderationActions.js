@@ -111,11 +111,15 @@ function isUnknownMemberError (err) {
   return err?.code === 10007 || isHttp404(err) || /unknown member/i.test(String(err?.message || ''))
 }
 
+const botDeleteRegistry = require('./botDeleteRegistry')
+
 // Deletes a message given an Eris Message or `{ channelID, messageID }`.
 async function deleteMessage (target, reason = 'RoboPolice') {
   const channelID = target?.channel?.id || target?.channelID || target?.channel_id || null
   const messageID = target?.messageID || target?.id || null
   const why = auditReason(reason)
+  const botUserID = global.bot?.user?.id || null
+  if (messageID) botDeleteRegistry.markBotDeleted([messageID], { deletedBy: 'bot', moderatorID: botUserID })
   try {
     if (typeof target?.delete === 'function') {
       await target.delete(why)
@@ -124,11 +128,13 @@ async function deleteMessage (target, reason = 'RoboPolice') {
     } else if (channelID && messageID && typeof global.bot?.requestHandler?.request === 'function') {
       await global.bot.requestHandler.request('DELETE', `/channels/${channelID}/messages/${messageID}`, true, { reason: why })
     } else {
+      if (messageID) botDeleteRegistry.unmarkBotDeleted([messageID])
       return { deleted: false, status: 'no_api' }
     }
     return { deleted: true, status: 'deleted' }
   } catch (err) {
     if (isUnknownMessageError(err)) return { deleted: true, status: 'already_deleted' }
+    if (messageID) botDeleteRegistry.unmarkBotDeleted([messageID])
     global.logger?.warn?.(`[MODERATION]: Failed to delete message ${messageID}: ${err?.message}`)
     return { deleted: false, status: 'api_error', error: String(err?.message || '') }
   }
