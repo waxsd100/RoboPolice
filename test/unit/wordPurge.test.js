@@ -177,7 +177,7 @@ describe('wordPurge.searchMatchingMessages', () => {
     assert.deepEqual(plainParams, ['%ロリ%'])
   })
 
-  test('searchIndexes builds concurrently outside transactions, drops invalid indexes, and caches readiness', async () => {
+  test('searchIndexes prioritizes B-tree and C-speed GIN indexes (pg_bigm/pg_trgm), drops invalid indexes, and caches readiness', async () => {
     const searchIndexes = require('../../src/db/searchIndexes')
     searchIndexes.resetCacheForTest()
 
@@ -187,6 +187,10 @@ describe('wordPurge.searchMatchingMessages', () => {
       async query (sql, params) {
         executed.push({ sql, params })
         if (sql.includes('pg_try_advisory_lock')) return { rows: [{ acquired: true }] }
+        if (sql.includes('FROM pg_extension')) {
+          // Simulate Cloud SQL where pg_trgm is available (trusted) and pg_bigm is unavailable
+          return { rows: params[0] === 'pg_trgm' ? [{ '?column?': 1 }] : [] }
+        }
         if (sql.includes('FROM pg_class c')) {
           const idx = params[0]
           if (idx === 'alt_message_snapshots_event_ts') return { rows: [{ indisvalid: true, indisready: true }] }
@@ -199,25 +203,96 @@ describe('wordPurge.searchMatchingMessages', () => {
     }
     const fakePool = {
       async getPostgresClient () { return fakeClient },
-      async query () { return { rows: [{ indisvalid: false, indisready: false }] } }
+      async query () { return { rows: [] } }
     }
 
     const res = await searchIndexes.ensureSearchIndexes({ poolImpl: fakePool })
     assert.equal(res.acquired, true)
+    assert.equal(res.hasPgBigm, false)
+    assert.equal(res.hasPgTrgm, true)
     assert.deepEqual(res.skipped, ['alt_message_snapshots_event_ts'])
     assert.deepEqual(res.built, [
-      'alt_message_snapshots_content_bigrams',
       'messages_guild_ts',
+      'messages_content_trgm',
+      'alt_message_snapshots_content_trgm',
+      'alt_message_snapshots_content_bigrams',
       'messages_content_bigrams'
     ])
     assert.equal(executed.some(e => e.sql === 'BEGIN'), false, 'CONCURRENTLY must never run inside BEGIN/COMMIT')
+    assert.ok(executed.some(e => e.sql.includes("maintenance_work_mem = '128MB'")))
     assert.ok(executed.some(e => e.sql.includes('DROP INDEX CONCURRENTLY IF EXISTS "messages_content_bigrams"')))
-    assert.ok(executed.some(e => e.sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS messages_content_bigrams')))
+    assert.ok(executed.some(e => e.sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS messages_content_trgm')))
     assert.ok(executed.some(e => e.sql === 'ANALYZE messages'))
     assert.equal(fakeClient.connectionParameters.query_timeout, 45000, 'restores query_timeout on release')
 
     // Readiness cache is now true without hitting DB again
     assert.equal(await searchIndexes.isBigramIndexReady('messages', { poolImpl: fakePool }), true)
+
+    // Verify pg_bigm and trgm predicate generation
+    const bigmParams = []
+    const bigmSql = wordPurge.buildStoredContentPredicate('m.content', 'ロリ', 'contains', bigmParams, { indexMode: 'pg_bigm' })
+    assert.equal(bigmSql, 'lower(m.content) LIKE lower($1)')
+    assert.deepEqual(bigmParams, ['%ロリ%'])
+
+    const trgmExactParams = []
+    const trgmExactSql = wordPurge.buildStoredContentPredicate('m.content', 'スパム', 'exact', trgmExactParams, { indexMode: 'trgm' })
+    assert.ok(trgmExactSql.includes('ILIKE $1') && trgmExactSql.includes('lower(btrim(m.content)) = lower($2)'))
+    assert.deepEqual(trgmExactParams, ['%スパム%', 'スパム'])
+
+    searchIndexes.resetCacheForTest()
+  })
+
+  test('queries.searchMessages falls back to recent indexed windows (90d) instead of 504 when unindexed full scan times out', async (t) => {
+    const searchIndexes = require('../../src/db/searchIndexes')
+    searchIndexes.resetCacheForTest()
+    t.mock.method(searchIndexes, 'getTextIndexMode', async () => 'none')
+    t.mock.method(searchIndexes, 'getSearchIndexStatus', async () => ({
+      mode: 'none',
+      ready: false,
+      trgmReady: false,
+      guildTsReady: true,
+      building: true,
+      buildingIndex: 'messages_content_trgm',
+      phase: 'building index',
+      progressPct: 42
+    }))
+
+    const attempts = []
+    t.mock.method(pool, 'inTransaction', async work => {
+      const fakeClient = {
+        async query (sql, params) {
+          if (sql.startsWith('SET LOCAL statement_timeout')) return { rows: [] }
+          attempts.push({ sql, params })
+          // First attempt (all-time, no INTERVAL '1 day') times out with 57014
+          if (!sql.includes("INTERVAL '1 day'")) {
+            const err = new Error('canceling statement due to statement timeout')
+            err.code = '57014'
+            throw err
+          }
+          return {
+            rows: [{
+              id: '400000000000000099',
+              guild_id: '111111111111111111',
+              guild_name: 'メイン',
+              channel_id: '222222222222222222',
+              channel_name: 'general',
+              author_id: '333333333333333333',
+              content: 'ロリ発言テスト',
+              ts: new Date().toISOString(),
+              attachment_urls: []
+            }]
+          }
+        }
+      }
+      return work(fakeClient)
+    })
+
+    const res = await queries.searchMessages({ guildID: '111111111111111111', q: 'ロリ' })
+    assert.equal(attempts.length, 2)
+    assert.equal(res.fallbackDays, 90)
+    assert.equal(res.items.length, 1)
+    assert.equal(res.searchIndex.building, true)
+    assert.equal(res.searchIndex.progressPct, 42)
     searchIndexes.resetCacheForTest()
   })
 

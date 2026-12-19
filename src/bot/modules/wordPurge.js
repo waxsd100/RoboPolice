@@ -120,31 +120,63 @@ function hasBigramSupport (term) {
   return [...String(term || '').split(String.fromCharCode(1)).join('')].length >= 2
 }
 
+function hasTrigramSupport (term) {
+  return [...String(term || '')].length >= 3
+}
+
 // Builds a SQL predicate matching both raw text and `toStoredContent`-escaped text stored in
 // PostgreSQL `messages` / `alt_message_snapshots` (e.g. URLs `https:\/\/...`, `foo\_bar`).
-// For >=2-character terms when the backing bigram GIN index is ready (`useBigrams: true`),
-// pairs `robopolice_bigrams(...) @> robopolice_bigrams($p)` with the exact `ILIKE` /
-// `lower(btrim(...))` check so 2-char CJK words (e.g. "ロリ") and longer words/URLs use
-// the GIN index instead of scanning the heap. While the index is still building in the
-// background (`useBigrams: false`), omits the bigram expression to avoid unindexed per-row work.
-function buildStoredContentPredicate (columnSql, search, mode, params, { useBigrams = true } = {}) {
+// Adapts automatically to the fastest ready text GIN index:
+//   - `pg_bigm`: pure-C `lower(col) LIKE lower($p)` (default `\` escape) accelerates >=1-char terms
+//   - `bigrams`: `robopolice_bigrams(col) @> robopolice_bigrams($p)` accelerates >=2-char terms
+//   - `trgm`: `col ILIKE $p ESCAPE '\'` (also paired in exact mode for >=3-char) uses pg_trgm GIN
+//   - `none`: plain `ILIKE` / `lower(btrim(...))` without unindexed per-row function overhead
+function buildStoredContentPredicate (columnSql, search, mode, params, { useBigrams = undefined, indexMode = undefined } = {}) {
   const stored = toStoredContent(search)
   const hasDistinctStored = Boolean(stored && stored !== 'None' && stored !== search)
+  const effectiveMode = indexMode || (useBigrams === false ? 'none' : 'bigrams')
 
   const branchSql = term => {
-    const useBigram = useBigrams && hasBigramSupport(term)
-    if (mode === 'exact') {
+    if (effectiveMode === 'pg_bigm') {
+      params.push(`%${escapeLike(term)}%`)
+      const pLike = `$${params.length}`
+      if (mode === 'exact') {
+        params.push(term)
+        const pEq = `$${params.length}`
+        return `(lower(${columnSql}) LIKE lower(${pLike}) AND lower(btrim(${columnSql})) = lower(${pEq}))`
+      }
+      return `lower(${columnSql}) LIKE lower(${pLike})`
+    }
+
+    if (effectiveMode === 'bigrams' && hasBigramSupport(term)) {
+      if (mode === 'exact') {
+        params.push(term)
+        const pTerm = `$${params.length}`
+        return `(robopolice_bigrams(${columnSql}) @> robopolice_bigrams(${pTerm}) AND lower(btrim(${columnSql})) = lower(${pTerm}))`
+      }
+      params.push(`%${escapeLike(term)}%`)
+      const pLike = `$${params.length}`
       params.push(term)
       const pTerm = `$${params.length}`
-      if (!useBigram) return `lower(btrim(${columnSql})) = lower(${pTerm})`
-      return `(robopolice_bigrams(${columnSql}) @> robopolice_bigrams(${pTerm}) AND lower(btrim(${columnSql})) = lower(${pTerm}))`
+      return `(robopolice_bigrams(${columnSql}) @> robopolice_bigrams(${pTerm}) AND ${columnSql} ILIKE ${pLike} ESCAPE '\\')`
     }
+
+    if (mode === 'exact') {
+      if (effectiveMode === 'trgm' && hasTrigramSupport(term)) {
+        params.push(`%${escapeLike(term)}%`)
+        const pLike = `$${params.length}`
+        params.push(term)
+        const pEq = `$${params.length}`
+        return `(${columnSql} ILIKE ${pLike} ESCAPE '\\' AND lower(btrim(${columnSql})) = lower(${pEq}))`
+      }
+      params.push(term)
+      const pTerm = `$${params.length}`
+      return `lower(btrim(${columnSql})) = lower(${pTerm})`
+    }
+
     params.push(`%${escapeLike(term)}%`)
     const pLike = `$${params.length}`
-    if (!useBigram) return `${columnSql} ILIKE ${pLike} ESCAPE '\\'`
-    params.push(term)
-    const pTerm = `$${params.length}`
-    return `(robopolice_bigrams(${columnSql}) @> robopolice_bigrams(${pTerm}) AND ${columnSql} ILIKE ${pLike} ESCAPE '\\')`
+    return `${columnSql} ILIKE ${pLike} ESCAPE '\\'`
   }
 
   const primary = branchSql(search)
@@ -398,10 +430,10 @@ async function searchMatchingMessages ({
     params.push(safeDays)
     conds.push(`m.ts >= now() - ($${params.length}::int * INTERVAL '1 day')`)
   }
-  const bigramReady = useBigrams !== undefined
-    ? Boolean(useBigrams)
-    : (poolImpl === pool ? await searchIndexes.isBigramIndexReady('messages') : true)
-  conds.push(buildStoredContentPredicate('m.content', clean, mode, params, { useBigrams: bigramReady }))
+  const indexMode = useBigrams !== undefined
+    ? (useBigrams ? 'bigrams' : 'none')
+    : (poolImpl === pool ? await searchIndexes.getTextIndexMode('messages') : 'bigrams')
+  conds.push(buildStoredContentPredicate('m.content', clean, mode, params, { indexMode }))
 
   const where = `WHERE ${conds.join(' AND ')}`
   const buildEnrichedQuery = limitOffsetClause => `
