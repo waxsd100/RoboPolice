@@ -284,7 +284,7 @@ installStreamerStyleStore()
 // { guildID: true } for servers that show the debug line, tokenLimits { guildID: { '5h', week,
 // flexAt } } for a server's own limits. Installed when this file loads, so no test reaches a real
 // database.
-function installReplyLengthStore (lengths = {}, personas = {}, debugFooters = {}, tokenLimits = {}, models = {}, aiModels = {}, embeddings = {}, safety = {}) {
+function installReplyLengthStore (lengths = {}, personas = {}, debugFooters = {}, tokenLimits = {}, models = {}, aiModels = {}, embeddings = {}, safety = {}, congestionFastReplies = {}) {
   const store = require('../../src/db/interfaces/postgres/replySettings')
   const { isOwnerGuild } = require('../../src/bot/utils/priority')
   const taskModelsOf = guildID => {
@@ -303,6 +303,7 @@ function installReplyLengthStore (lengths = {}, personas = {}, debugFooters = {}
       replyLength: lengths[guildID] || null,
       streamerPersona: personas[guildID] !== false,
       debugFooter: debugFooters[guildID] === true,
+      congestionFastReply: congestionFastReplies[guildID] !== false,
       tokenLimits: { '5h': null, week: null, flexAt: null, unlimited: false, ...tokenLimits[guildID] },
       replyModel: tasks.reply?.model || null,
       replyThinking: tasks.reply?.thinking || null,
@@ -364,7 +365,8 @@ function installReplyLengthStore (lengths = {}, personas = {}, debugFooters = {}
   store.setReplyLength = async (guildID, length) => { lengths[guildID] = length }
   store.setStreamerPersona = async (guildID, enabled) => { personas[guildID] = enabled }
   store.setDebugFooter = async (guildID, enabled) => { debugFooters[guildID] = enabled }
-  return { lengths, personas, debugFooters, tokenLimits, models, aiModels, embeddings, safety }
+  store.setCongestionFastReply = async (guildID, enabled) => { congestionFastReplies[guildID] = Boolean(enabled) }
+  return { lengths, personas, debugFooters, congestionFastReplies, tokenLimits, models, aiModels, embeddings, safety }
 }
 installReplyLengthStore()
 

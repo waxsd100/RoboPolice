@@ -868,6 +868,16 @@ function creatorMenuRow (interaction, customId) {
           label: pick(interaction, { ja: 'デバッグフッター: オフ', en: 'Debug footer: Off' }),
           description: pick(interaction, { ja: '返信末尾のデバッグ表示を非表示にする', en: 'Hide model and token usage footer' }),
           value: 'debug:off'
+        },
+        {
+          label: pick(interaction, { ja: '混雑時の即答切替（Flex・思考解除）: オン', en: 'Fast reply on congestion: On' }),
+          description: pick(interaction, { ja: 'AI混雑時にFlex推論と深い思考をやめてすぐ返答する', en: 'Drop Flex & heavy thinking on congestion to reply fast' }),
+          value: 'fast:on'
+        },
+        {
+          label: pick(interaction, { ja: '混雑時の即答切替（Flex・思考解除）: オフ', en: 'Fast reply on congestion: Off' }),
+          description: pick(interaction, { ja: 'AI混雑時もFlex・思考レベルを維持して待機リトライする', en: 'Keep Flex & thinking level and wait through retries' }),
+          value: 'fast:off'
         }
       ]
     }]
@@ -892,6 +902,10 @@ async function applyCreatorChoice (interaction, guildID, choice) {
   if (choice === 'debug:on' || choice === 'debug:off') {
     await replySettings.setDebugFooter(guildID, choice === 'debug:on')
     return pick(interaction, { ja: '✅ デバッグフッター設定を更新しました。', en: '✅ Updated debug footer setting.' })
+  }
+  if (choice === 'fast:on' || choice === 'fast:off') {
+    await replySettings.setCongestionFastReply(guildID, choice === 'fast:on')
+    return pick(interaction, { ja: '✅ 混雑時の即答切替（Flex・思考解除）設定を更新しました。', en: '✅ Updated congestion fast-reply setting.' })
   }
   return null
 }
@@ -986,11 +1000,13 @@ async function handleStatusSetup (interaction, { asEdit = false, initialNote = n
           ja: [
             `・ベクトル化: メッセージ **${onOff(ai.embedMessages)}** ／ 絵文字 **${onOff(ai.embedEmojis)}**`,
             `・セーフティ: フィルタ **${onOff(ai.safetyFilter)}** ／ R18引き継ぎ **${onOff(ai.uncensoredR18)}**`,
+            `・混雑時の即答切替（Flex・思考解除）: **${onOff(ai.congestionFastReply !== false)}**`,
             `・デバッグフッター: **${onOff(ai.debugFooter)}**（モデル変更は \`${process.env.GLOBAL_BOT_PREFIX || '%'}replymodel\`、上限変更は \`${process.env.GLOBAL_BOT_PREFIX || '%'}tokenlimit\`）`
           ].join('\n'),
           en: [
             `・Embeddings: messages **${onOff(ai.embedMessages)}** / emojis **${onOff(ai.embedEmojis)}**`,
             `・Safety: filter **${onOff(ai.safetyFilter)}** / R18 handover **${onOff(ai.uncensoredR18)}**`,
+            `・Fast reply on congestion (drop Flex/thinking): **${onOff(ai.congestionFastReply !== false)}**`,
             `・Debug footer: **${onOff(ai.debugFooter)}** (change models via \`${process.env.GLOBAL_BOT_PREFIX || '%'}replymodel\`, limits via \`${process.env.GLOBAL_BOT_PREFIX || '%'}tokenlimit\`)`
           ].join('\n')
         })

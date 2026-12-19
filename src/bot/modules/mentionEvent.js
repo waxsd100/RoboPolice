@@ -739,8 +739,8 @@ async function handle (message) {
       // /replylength, /persona, %debugfooter, %tokenlimit, %safety; without them (or the database) as by default.
       const { isOwnerGuild } = require('../utils/priority')
       const owner = isOwnerGuild(guild.id)
-      const { replyLength, streamerPersona, debugFooter, tokenLimits, replyModel, replyThinking, aiModels, safetyFilter = !owner, uncensoredR18 = owner } = await replySettingsStore.getReplySettings(guild.id)
-        .catch(() => ({ replyLength: null, streamerPersona: true, debugFooter: false, tokenLimits: {}, safetyFilter: !owner, uncensoredR18: owner }))
+      const { replyLength, streamerPersona, debugFooter, congestionFastReply = true, tokenLimits, replyModel, replyThinking, aiModels, safetyFilter = !owner, uncensoredR18 = owner } = await replySettingsStore.getReplySettings(guild.id)
+        .catch(() => ({ replyLength: null, streamerPersona: true, debugFooter: false, congestionFastReply: true, tokenLimits: {}, safetyFilter: !owner, uncensoredR18: owner }))
       // The same as draft: with the safety filter on, nothing goes to the uncensored model.
       const allowUncensored = Boolean(uncensoredR18) && !safetyFilter
       // Per user across every server, in tokens, against this server's limits (mentionQuota.js). Near
@@ -756,6 +756,12 @@ async function handle (message) {
         if (notifiedLoadFlex || usage.flex) return
         notifiedLoadFlex = true
         return reply.edit({ content: '利用が集中しているため、低速モード（Flex）で考えています…（数分かかることがあります）', allowedMentions: NO_MENTIONS }).catch(() => {})
+      }
+      let notifiedFastFallback = false
+      usage.onFastFallback = () => {
+        if (notifiedFastFallback) return
+        notifiedFastFallback = true
+        return reply.edit({ content: 'AI が混み合っているため、低速モード（Flex）・深い思考をやめてすぐ返答します…', allowedMentions: NO_MENTIONS }).catch(() => {})
       }
       usage.onWait = ms => reply.edit({ content: `AI が混み合っているため、${Math.ceil(ms / 1000)} 秒待ってから再試行します…`, allowedMentions: NO_MENTIONS }).catch(() => {})
       const member = message.member
@@ -856,6 +862,7 @@ async function handle (message) {
         streamerPersona,
         safetyFilter: !!safetyFilter,
         uncensoredR18: allowUncensored,
+        congestionFastReply: congestionFastReply !== false,
         model: replyModel || null,
         thinking: replyThinking || null,
         tier: aiModels?.reply?.tier || null,

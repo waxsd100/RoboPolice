@@ -27,7 +27,7 @@ function formatTaskLine (task, override = {}) {
   return `- \`${task}\`（${AI_TASK_LABELS[task]}）: ${model} / 思考:${thinking} / ティア:${tier}`
 }
 
-function describe ({ replyModel, replyThinking, aiModels = {} }) {
+function describe ({ replyModel, replyThinking, aiModels = {}, congestionFastReply = true }) {
   const defReply = defaultTaskConfig('reply')
   const rModel = aiModels?.reply?.model || replyModel
   const rThinking = aiModels?.reply?.thinking || replyThinking
@@ -38,17 +38,21 @@ function describe ({ replyModel, replyThinking, aiModels = {} }) {
     `- モデル: ${rModel || defReply.model}${rModel ? '（このサーバーの設定）' : '（既定）'}`,
     `- 思考の深さ: ${rThinking || defReply.thinking}${rThinking ? '（このサーバーの設定）' : '（既定）'}`,
     `- 推論ティア: ${rTier || defReply.tier}${rTier ? '（このサーバーの設定）' : '（既定）'}`,
+    `- 混雑時の即答切替（Flex・深い思考解除）: ${congestionFastReply !== false ? 'オン' : 'オフ'}`,
     '',
     '用途別のAIモデル設定:',
     ...AI_TASKS.map(t => formatTaskLine(t, t === 'reply' ? { model: rModel, thinking: rThinking, tier: rTier } : aiModels?.[t])),
     '',
     `\`${prefix}replymodel [用途] model <モデル>\` / \`thinking <${THINKING_LEVELS.join('|')}>\`` +
       ` / \`tier <${SERVICE_TIERS.join('|')}>\` / \`default\` で変えられます（用途省略時は \`reply\`）。`,
+    `\`${prefix}replymodel fast <on|off>\` で混雑時のFlex・深い思考解除（即答切替）を切り替えられます。`,
     `用途: ${AI_TASKS.map(t => `\`${t}\``).join('、')}`,
     `使えるモデル: ${replyModels().map(m => `\`${m}\``).join('、')}`,
     '（強いモデルに任せるとき（think_deeper）のモデルは変わりません。混み合っているときは思考の深さが下がります）'
   ].join('\n')
 }
+
+const FAST_ALIASES = new Set(['fast', 'fastreply', 'fastfallback', 'congestion'])
 
 module.exports = {
   func: async (message, suffix) => {
@@ -58,6 +62,14 @@ module.exports = {
     try {
       const show = async () => describe(await store.getReplySettings(guildID))
       if (!tokens.length) return say(await show())
+      if (FAST_ALIASES.has(tokens[0])) {
+        const raw = tokens[1]
+        if (!['on', 'off', 'default'].includes(raw)) {
+          return say(`\`on\`・\`off\` か \`default\` を指定してください。\n${await show()}`)
+        }
+        await store.setCongestionFastReply(guildID, raw !== 'off')
+        return say(`混雑時の即答切替（Flex・深い思考解除）を${raw !== 'off' ? 'オン' : 'オフ'}にしました。次の実行から反映されます。\n${await show()}`)
+      }
       let task = 'reply'
       let rest = tokens
       if (AI_TASKS.includes(tokens[0])) {
@@ -70,7 +82,7 @@ module.exports = {
         return say(`\`${task}\`（${AI_TASK_LABELS[task]}）を既定に戻しました。\n${await show()}`)
       }
       if (!['model', 'thinking', 'tier'].includes(name)) {
-        return say(`\`model\` か \`thinking\` を指定してください（\`tier\` や用途名 ${AI_TASKS.map(t => `\`${t}\``).join('・')} も指定できます）。\n${await show()}`)
+        return say(`\`model\` か \`thinking\` を指定してください（\`tier\`・\`fast\` や用途名 ${AI_TASKS.map(t => `\`${t}\``).join('・')} も指定できます）。\n${await show()}`)
       }
       let value = null
       if (raw !== 'default') {

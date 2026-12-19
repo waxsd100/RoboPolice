@@ -5,7 +5,7 @@ const { test, describe, before, after, beforeEach, afterEach } = require('node:t
 const assert = require('node:assert/strict')
 // Load first: it sets the environment the bot modules read when they are required.
 const {
-  createGuild, createMember, installBot, installYouTubeStore, installQuotaStore, configureGateway, installGemini, call, submit, lastToolResponses, startServer
+  createGuild, createMember, installBot, installYouTubeStore, installQuotaStore, installReplyLengthStore, configureGateway, installGemini, call, submit, lastToolResponses, startServer
 } = require('../helpers/fakes')
 const Eris = require('eris')
 const sharp = require('sharp')
@@ -1067,6 +1067,35 @@ describe('mention → event / forum post (integration)', () => {
     await done
     const line = logged.mock.calls.map(c => c.arguments[0]).find(m => /^Mention drafting in 100/.test(m))
     assert.equal(line, 'Mention drafting in 100: 3 Gemini request(s), 1 retried after HTTP 429')
+  })
+
+  test('Flex congestion drops Flex & deep thinking immediately without waiting when congestionFastReply is enabled, and notifies the requester', async (t) => {
+    const { retryTimer } = require('../../src/bot/modules/eventDrafter')
+    const sleeps = []
+    t.mock.method(retryTimer, 'sleep', async ms => { sleeps.push(ms) })
+    t.mock.method(global.logger, 'info', () => {})
+    installReplyLengthStore({}, {}, {}, {}, {}, { 100: { reply: { model: null, thinking: 'high', tier: 'flex' } } }, {}, {}, { 100: true })
+    try {
+      const { channel, replies } = createChannel()
+      const requests = []
+      global.fetch = async (url, init) => {
+        const body = JSON.parse(init.body)
+        requests.push({ url, body })
+        if (body.serviceTier === 'flex') return { ok: false, status: 503, headers: { get: () => null }, text: async () => 'no flex capacity' }
+        return { ok: true, json: async () => ({ candidates: [{ content: { role: 'model', parts: [call('submit_chat_reply', { text: 'すぐ答えたよ' })] } }] }) }
+      }
+      await mentionEvent.handle(mention(channel, '<@BOT> 解説して'))
+      assert.deepEqual(sleeps, [], 'no retry sleep when dropping Flex')
+      assert.equal(requests.length, 2)
+      assert.equal(requests[0].body.serviceTier, 'flex')
+      assert.equal(requests[1].body.serviceTier, undefined)
+      assert.equal(requests[1].body.generationConfig.thinkingConfig.thinkingLevel, 'low')
+      assert.ok(replies[0].history.some(s => s.content === 'AI が混み合っているため、低速モード（Flex）・深い思考をやめてすぐ返答します…'))
+      assert.ok(!replies[0].history.some(s => /秒待ってから再試行します/.test(s.content || '')))
+      assert.equal(replies[0].state.content, 'すぐ答えたよ')
+    } finally {
+      installReplyLengthStore()
+    }
   })
 
   test('the draft still works when the server profile cannot be built', async (t) => {
