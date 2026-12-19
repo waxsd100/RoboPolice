@@ -79,6 +79,7 @@ async function init () {
     } else if (msg?.type === 'botDeletingMessages' && Array.isArray(msg.ids)) {
       const botDeleteRegistry = require('./utils/botDeleteRegistry')
       botDeleteRegistry.markBotDeleted(msg.ids, {
+        deletedBy: msg.deletedBy || 'bot',
         moderatorID: msg.moderatorID || global.bot?.user?.id || null
       })
     } else if (msg?.type === 'botUnmarkDeletingMessages' && Array.isArray(msg.ids)) {

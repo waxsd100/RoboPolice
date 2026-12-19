@@ -1133,6 +1133,7 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
     }
     return { upserted, unbanned: unbannedCount }
   }
+  const actorRank = actor => ({ unknown: 0, self: 1, bulk: 2, moderator: 2, bot: 3, purge: 4 }[actor] ?? 0)
   store.recordMessageSnapshot = async (guildID, {
     messageID,
     authorID,
@@ -1149,10 +1150,10 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
     if (eventType === 'deleted') {
       const existing = state.snapshots.find(s => s.guildID === guildID && s.messageID === messageID && s.eventType === 'deleted')
       if (existing) {
-        if (deletedBy === 'moderator' && (existing.deletedBy !== 'moderator' || (!existing.moderatorID && moderatorID))) {
-          existing.deletedBy = 'moderator'
-          if (moderatorID) existing.moderatorID = moderatorID
+        if (actorRank(deletedBy) > actorRank(existing.deletedBy)) {
+          existing.deletedBy = deletedBy || 'unknown'
         }
+        if (!existing.moderatorID && moderatorID) existing.moderatorID = moderatorID
         return false
       }
     }
@@ -1174,7 +1175,7 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
     let updated = false
     for (const s of state.snapshots) {
       if (s.guildID === guildID && s.messageID === messageID && s.eventType === 'deleted') {
-        if (!(s.deletedBy === 'moderator' && deletedBy !== 'moderator')) {
+        if (actorRank(deletedBy) > actorRank(s.deletedBy)) {
           s.deletedBy = deletedBy || 'unknown'
         }
         if (moderatorID) s.moderatorID = moderatorID
@@ -1215,10 +1216,10 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
         })
       }
     }
-    if (deletedBy === 'moderator') {
+    if (actorRank(deletedBy) >= 2) {
       for (const s of state.snapshots) {
         if (ids.has(s.messageID) && s.eventType === 'deleted') {
-          s.deletedBy = 'moderator'
+          if (actorRank(deletedBy) > actorRank(s.deletedBy)) s.deletedBy = deletedBy
           if (moderatorID) s.moderatorID = moderatorID
         }
       }

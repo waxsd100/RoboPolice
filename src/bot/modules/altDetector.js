@@ -1554,9 +1554,14 @@ function scorePair ({
   if (crossDeleteReposts.length > 0) {
     const best = crossDeleteReposts[0]
     raw += 45
-    const delKind = best.deletionActor === 'moderator'
-      ? 'モデレーター削除→別アカウントで再投稿'
-      : (best.deletionActor === 'self' ? '本人削除→別アカウントで再投稿' : '削除→別アカウントで再投稿')
+    const delKindMap = {
+      moderator: 'モデレーター削除→別アカウントで再投稿',
+      bot: 'Bot削除→別アカウントで再投稿',
+      purge: '検索削除→別アカウントで再投稿',
+      bulk: '一括削除→別アカウントで再投稿',
+      self: '本人削除→別アカウントで再投稿'
+    }
+    const delKind = delKindMap[best.deletionActor] || '削除→別アカウントで再投稿'
     signals.push(`アカウント間での「${delKind}」を検知（${formatDurationJa(Math.max(60000, best.deltaMs))}以内に類似度${Math.round(best.similarity * 100)}%の内容を再投稿）`)
   }
 
@@ -1692,7 +1697,7 @@ function analyzeSelfDeleteBehavior (messages = []) {
     if (!m) continue
     if (m.deleted) {
       deletedCount++
-      if (m.deletedBy === 'moderator') {
+      if (m.deletedBy === 'moderator' || m.deletedBy === 'bot' || m.deletedBy === 'purge' || m.deletedBy === 'bulk') {
         modDeletedCount++
         modDeletedList.push(m)
       } else {
@@ -2597,9 +2602,14 @@ function formatMessagesBlock (messages, source) {
     const ts = m.ts ? formatDateIso(m.ts) : '不明'
     let tag = ''
     if (m.deleted) {
-      tag = m.deletedBy === 'moderator'
-        ? '[モデレーター削除済み] '
-        : (m.deletedBy === 'self' ? '[本人削除済み] ' : '[削除済み] ')
+      const tagMap = {
+        moderator: '[モデレーター削除済み] ',
+        bot: '[Bot削除済み] ',
+        purge: '[検索削除済み] ',
+        bulk: '[一括削除済み] ',
+        self: '[本人削除済み] '
+      }
+      tag = tagMap[m.deletedBy] || '[削除済み] '
     } else if (m.editedBefore) {
       tag = '[編集前] '
     }
@@ -3591,12 +3601,22 @@ async function detectDeletionActorFromAuditLog (guild, { authorID, channelID = n
       if (modID && modID === authorID) {
         return { deletedBy: 'self', moderatorID: null }
       }
-      return { deletedBy: 'moderator', moderatorID: modID }
+      const isBotActor = Boolean(e.user?.bot) || (Boolean(modID) && modID === global.bot?.user?.id)
+      return { deletedBy: isBotActor ? 'bot' : 'moderator', moderatorID: modID }
     }
     if (prevCount === undefined) recordAuditDeleteCount(key, count)
   }
   return { deletedBy: 'self', moderatorID: null }
 }
+
+const DELETED_BY_RANK = Object.freeze({
+  unknown: 0,
+  self: 1,
+  bulk: 2,
+  moderator: 2,
+  bot: 3,
+  purge: 4
+})
 
 async function onMessageDelete (message, cachedMessage = null, { at = new Date(), auditDelayMs = 800 } = {}) {
   if (!message?.id) return { saved: false }
@@ -3611,7 +3631,7 @@ async function onMessageDelete (message, cachedMessage = null, { at = new Date()
   const isBot = Boolean(message.author?.bot)
   if (isBot) return { saved: false }
 
-  const initialDeletedBy = botDel ? 'moderator' : 'unknown'
+  const initialDeletedBy = botDel ? (botDel.deletedBy || 'bot') : 'unknown'
   const initialModeratorID = botDel ? (botDel.moderatorID || global.bot?.user?.id || null) : null
 
   const guild = message.channel?.guild || (guildID ? global.bot?.guilds?.get?.(guildID) : null)
@@ -3623,7 +3643,7 @@ async function onMessageDelete (message, cachedMessage = null, { at = new Date()
       at
     })
     if (memRecord) {
-      if (!(memRecord.deletedBy === 'moderator' && actor.deletedBy !== 'moderator')) {
+      if ((DELETED_BY_RANK[actor.deletedBy] ?? 0) > (DELETED_BY_RANK[memRecord.deletedBy] ?? 0)) {
         memRecord.deletedBy = actor.deletedBy
       }
       if (actor.moderatorID) memRecord.moderatorID = actor.moderatorID
@@ -3635,7 +3655,7 @@ async function onMessageDelete (message, cachedMessage = null, { at = new Date()
   }
 
   const scheduleOrRunActor = async (targetGuildID, targetMsgID, targetAuthorID, targetChannelID, memRecord) => {
-    if (botDel) return { deletedBy: 'moderator', moderatorID: initialModeratorID }
+    if (botDel) return { deletedBy: initialDeletedBy, moderatorID: initialModeratorID }
     if (auditDelayMs <= 0) {
       return applyActor(targetGuildID, targetMsgID, targetAuthorID, targetChannelID, memRecord)
     }
@@ -3703,21 +3723,46 @@ async function onMessageDeleteBulk (messages, { at = new Date() } = {}) {
   const ids = messages.map(m => m?.id).filter(Boolean)
   let saved = 0
 
-  // Bulk deletion requires Manage Messages (moderator purge / BAN message delete), so classify as moderator.
-  const copied = await altDB.snapshotMessagesBeforeDelete(ids, { deletedBy: 'moderator', eventTs: at }).catch(() => [])
+  // Preserve exact actor if RoboPolice's search/word purge initiated this bulk delete (`purge`),
+  // otherwise classify Discord bulk deletions as `bulk` (一括削除).
+  const actorById = new Map()
+  const groups = new Map()
+  for (const id of ids) {
+    const botDel = botDeleteRegistry.consumeBotDeleted(id)
+    const actor = botDel
+      ? { deletedBy: botDel.deletedBy || 'purge', moderatorID: botDel.moderatorID || global.bot?.user?.id || null }
+      : { deletedBy: 'bulk', moderatorID: null }
+    actorById.set(id, actor)
+    const gk = `${actor.deletedBy}:${actor.moderatorID || ''}`
+    let g = groups.get(gk)
+    if (!g) {
+      g = { ...actor, ids: [] }
+      groups.set(gk, g)
+    }
+    g.ids.push(id)
+  }
+
   const copiedIds = new Set()
-  for (const row of copied) {
-    copiedIds.add(row.id)
-    saved++
-    rememberDeletedMessage(row.guildID, {
-      id: row.id,
-      authorID: row.authorID,
-      channelID: row.channelID,
-      content: row.content,
-      originalTs: row.ts,
-      deletedTs: at,
-      deletedBy: 'moderator'
-    }, at)
+  for (const g of groups.values()) {
+    const copied = await altDB.snapshotMessagesBeforeDelete(g.ids, {
+      deletedBy: g.deletedBy,
+      moderatorID: g.moderatorID,
+      eventTs: at
+    }).catch(() => [])
+    for (const row of copied) {
+      copiedIds.add(row.id)
+      saved++
+      rememberDeletedMessage(row.guildID, {
+        id: row.id,
+        authorID: row.authorID,
+        channelID: row.channelID,
+        content: row.content,
+        originalTs: row.ts,
+        deletedTs: at,
+        deletedBy: g.deletedBy,
+        moderatorID: g.moderatorID
+      }, at)
+    }
   }
 
   // Also capture messages still only in our in-memory ring buffer (e.g. ignored channels or
@@ -3733,6 +3778,7 @@ async function onMessageDeleteBulk (messages, { at = new Date() } = {}) {
     const content = String(seen?.content || m.content || '').trim()
     if (!guildID || !authorID || !content) continue
     const originalTs = seen?.ts || (m.timestamp ? new Date(m.timestamp) : null)
+    const actor = actorById.get(m.id) || { deletedBy: 'bulk', moderatorID: null }
     rememberDeletedMessage(guildID, {
       id: m.id,
       authorID,
@@ -3740,14 +3786,16 @@ async function onMessageDeleteBulk (messages, { at = new Date() } = {}) {
       content,
       originalTs,
       deletedTs: at,
-      deletedBy: 'moderator'
+      deletedBy: actor.deletedBy,
+      moderatorID: actor.moderatorID
     }, at)
     const ok = await altDB.recordMessageSnapshot(guildID, {
       messageID: m.id,
       authorID,
       channelID,
       eventType: 'deleted',
-      deletedBy: 'moderator',
+      deletedBy: actor.deletedBy,
+      moderatorID: actor.moderatorID,
       content,
       originalTs,
       eventTs: at

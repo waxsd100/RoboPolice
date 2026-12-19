@@ -1069,21 +1069,33 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
       })
       // Never downgrade an already-confirmed moderator deletion back to self/unknown (e.g. delayed audit-log race)
       assert.equal(await altDB.updateSnapshotDeletionActor('g_alt', 'alt_m1', { deletedBy: 'self' }), true)
-      // And snapshotMessagesBeforeDelete(moderator) upgrades an already-inserted unknown/self snapshot row
+      // And snapshotMessagesBeforeDelete('purge') upgrades an already-inserted self/bulk snapshot row (and never downgrades to bulk/self)
       await altDB.recordMessageSnapshot('g_alt', {
         messageID: 'alt_m_race',
         authorID: 'u_banned',
         channelID: 'c1',
         eventType: 'deleted',
         deletedBy: 'self',
-        content: 'Bot削除と競合した発言',
+        content: '検索削除と競合した発言',
         originalTs: new Date()
       })
-      await altDB.snapshotMessagesBeforeDelete(['alt_m_race'], { deletedBy: 'moderator', moderatorID: 'bot_mod_1' })
+      await altDB.snapshotMessagesBeforeDelete(['alt_m_race'], { deletedBy: 'purge', moderatorID: 'bot_mod_1' })
+      assert.equal(await altDB.updateSnapshotDeletionActor('g_alt', 'alt_m_race', { deletedBy: 'bulk' }), true)
+      await altDB.recordMessageSnapshot('g_alt', {
+        messageID: 'alt_m_bot',
+        authorID: 'u_banned',
+        channelID: 'c1',
+        eventType: 'deleted',
+        deletedBy: 'bot',
+        moderatorID: 'bot_auto_1',
+        content: 'Bot自動削除された発言',
+        originalTs: new Date()
+      })
 
       const withDeleted = await altDB.getMemberMessages('g_alt', 'u_banned')
       assert.ok(withDeleted.some(m => m.deleted && m.deletedBy === 'moderator' && m.moderatorID === 'mod_1' && m.content === 'それマジ草なんだが'), 'mod-deleted message still returned with actor and never downgraded to self')
-      assert.ok(withDeleted.some(m => m.deleted && m.deletedBy === 'moderator' && m.moderatorID === 'bot_mod_1' && m.content === 'Bot削除と競合した発言'), 'raced snapshot upgraded to moderator')
+      assert.ok(withDeleted.some(m => m.deleted && m.deletedBy === 'purge' && m.moderatorID === 'bot_mod_1' && m.content === '検索削除と競合した発言'), 'raced snapshot upgraded to purge and not downgraded to bulk')
+      assert.ok(withDeleted.some(m => m.deleted && m.deletedBy === 'bot' && m.moderatorID === 'bot_auto_1' && m.content === 'Bot自動削除された発言'), 'bot-deleted snapshot persisted')
       assert.ok(withDeleted.some(m => m.deleted && m.deletedBy === 'self' && m.content === '自己削除のテスト発言'), 'self-deleted message updated with actor')
       assert.ok(withDeleted.some(m => m.editedBefore && m.content === '編集前の危険な発言'), 'pre-edit snapshot returned')
       const withoutDeleted = await altDB.getMemberMessages('g_alt', 'u_banned', { includeDeleted: false })

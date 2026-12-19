@@ -695,13 +695,13 @@ async function deleteMessagesFromDiscord ({
 
   // Notify bot deletion registry BEFORE calling Discord API (both in-process for /purgeword
   // workers and via cluster IPC when called from the master Web Console process) so the
-  // incoming MESSAGE_DELETE gateway event records `deleted_by = 'moderator'` immediately
-  // instead of racing Discord's audit log and falling back to `self` (本人削除).
+  // incoming MESSAGE_DELETE / MESSAGE_DELETE_BULK gateway event records `deleted_by = 'purge'`
+  // (検索削除) immediately instead of racing Discord's audit log or falling back to `self` / `bulk`.
   const targetIds = deduped.map(d => d.id)
   const effectiveModeratorID = moderatorID || bot?.user?.id || global.bot?.user?.id || null
-  botDeleteRegistry.markBotDeleted(targetIds, { moderatorID: effectiveModeratorID })
+  botDeleteRegistry.markBotDeleted(targetIds, { deletedBy: 'purge', moderatorID: effectiveModeratorID })
   if (typeof workerListener?.broadcast === 'function') {
-    workerListener.broadcast({ type: 'botDeletingMessages', ids: targetIds, moderatorID: effectiveModeratorID })
+    workerListener.broadcast({ type: 'botDeletingMessages', ids: targetIds, deletedBy: 'purge', moderatorID: effectiveModeratorID })
   }
 
   // Group by channel to maximize bulk-delete efficiency.
@@ -846,11 +846,11 @@ async function deleteMessagesFromDiscord ({
     }
   }
 
-  // Preserve moderator-deleted snapshots before removing from `messages` (idempotent NOT EXISTS
-  // + upgrades any snapshot row inserted milliseconds earlier by the worker's messageDelete).
+  // Preserve search-purged snapshots before removing from `messages` (idempotent NOT EXISTS
+  // + upgrades any snapshot row inserted milliseconds earlier by the worker's messageDelete/Bulk).
   if (deletedIds.length > 0 && typeof altDBImpl?.snapshotMessagesBeforeDelete === 'function') {
     await altDBImpl.snapshotMessagesBeforeDelete(deletedIds, {
-      deletedBy: 'moderator',
+      deletedBy: 'purge',
       moderatorID: effectiveModeratorID
     }).catch(e => {
       global.logger?.warn?.(`[WORD-PURGE]: snapshotMessagesBeforeDelete failed: ${e.message}`)

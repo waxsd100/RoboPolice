@@ -332,7 +332,7 @@ describe('wordPurge.deleteMessagesFromDiscord', () => {
     assert.equal(order.length, 2)
     assert.equal(order[0][0], 'snapshot')
     assert.deepEqual(order[0][1], [r1, r2, old1, singleRecent])
-    assert.deepEqual(order[0][2], { deletedBy: 'moderator', moderatorID: '700000000000000001' })
+    assert.deepEqual(order[0][2], { deletedBy: 'purge', moderatorID: '700000000000000001' })
     assert.equal(order[1][0], 'deleteDB')
     assert.deepEqual(order[1][1], [r1, r2, old1, singleRecent])
   })

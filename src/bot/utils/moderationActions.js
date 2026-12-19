@@ -119,7 +119,7 @@ async function deleteMessage (target, reason = 'RoboPolice') {
   const messageID = target?.messageID || target?.id || null
   const why = auditReason(reason)
   const botUserID = global.bot?.user?.id || null
-  if (messageID) botDeleteRegistry.markBotDeleted([messageID], { moderatorID: botUserID })
+  if (messageID) botDeleteRegistry.markBotDeleted([messageID], { deletedBy: 'bot', moderatorID: botUserID })
   try {
     if (typeof target?.delete === 'function') {
       await target.delete(why)
