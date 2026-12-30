@@ -1,5 +1,6 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
+const { fetch: undiciFetch } = require('undici')
 const sokudan = require('../../src/bot/utils/sokudan')
 const { polish } = require('../../src/bot/modules/replyPolish')
 const { draft, revise, adaptiveThinkingLevel, isRefusalReplyAsync, compactUncensoredText, r18Route, refusalKind, isR18Text } = require('../../src/bot/modules/eventDrafter')
@@ -16,6 +17,8 @@ function resetDecisionEnv () {
   delete process.env.GEMINI_DECISION_R18_THRESHOLD
   delete process.env.GEMINI_DECISION_DEEP_THRESHOLD
   delete process.env.GEMINI_DECISION_STORY_THRESHOLD
+  delete process.env.GEMINI_DECISION_OMIKUJI_THRESHOLD
+  delete process.env.GEMINI_DECISION_OMIKUJI_MAYBE_THRESHOLD
   delete process.env.GEMINI_DECISION_R18_ROUTE_THRESHOLD
   delete process.env.GEMINI_DECISION_REFUSAL_THRESHOLD
   delete process.env.GEMINI_DECISION_POLISH_THRESHOLD
@@ -143,7 +146,7 @@ test('Use Case 1: draft() pre-routes euphemistic R18 requests to uncensored R18 
     process.env.UNCENSORED_R18_MODEL = 'r18-uncensored'
 
     global.fetch = async (url, init) => {
-      if (String(url).startsWith(uncensoredSrv.url)) return origFetch(url, init)
+      if (String(url).startsWith(uncensoredSrv.url)) return undiciFetch(url, init)
       if (DECISIONS_PATH.test(String(url))) {
         return {
           ok: true,
@@ -314,7 +317,7 @@ test('Use Case 2b: revise() switches to uncensored R18 mode when Decisions API d
     process.env.GEMINI_STREAM = 'false'
 
     global.fetch = async (url, init) => {
-      if (String(url).startsWith(uncensoredSrv.url)) return origFetch(url, init)
+      if (String(url).startsWith(uncensoredSrv.url)) return undiciFetch(url, init)
       if (DECISIONS_PATH.test(String(url))) {
         return {
           ok: true,
@@ -447,7 +450,7 @@ test('Use Case 2b (E2E): runAgent() hands over to uncensored R18 model when Gemi
     process.env.GEMINI_STREAM = 'false'
 
     global.fetch = async (url, init) => {
-      if (String(url).startsWith(uncensoredSrv.url)) return origFetch(url, init)
+      if (String(url).startsWith(uncensoredSrv.url)) return undiciFetch(url, init)
       if (DECISIONS_PATH.test(String(url))) {
         const parsed = JSON.parse(init.body)
         if (parsed.questions.refusal) {
@@ -781,7 +784,7 @@ test('a refusal or a block goes to the uncensored model only when it may be abou
     process.env.UNCENSORED_R18_MODEL = 'r18-uncensored'
     process.env.GEMINI_STREAM = 'false'
     global.fetch = async (url, init) => {
-      if (String(url).startsWith(uncensoredSrv.url)) return origFetch(url, init)
+      if (String(url).startsWith(uncensoredSrv.url)) return undiciFetch(url, init)
       if (DECISIONS_PATH.test(String(url))) {
         const parsed = JSON.parse(init.body)
         if (parsed.questions.refusal) {
@@ -985,6 +988,54 @@ test('Use Case 4: normalizeDecisionInput and screenAltCandidate send multimodal 
     assert.equal(high.verdict, 'possible_alt')
     assert.equal(high.confidence, 64)
     assert.equal(high.shouldEscalate, true)
+  } finally {
+    global.fetch = origFetch
+    resetDecisionEnv()
+  }
+})
+
+test('classifyMentionRequest sends is_omikuji, applies threshold, and returns null when omitted', async () => {
+  configureGateway()
+  resetDecisionEnv()
+  const origFetch = global.fetch
+  const seen = []
+  let omikujiAnswer = { type: 'noul', noul: 0.78 }
+
+  global.fetch = async (url, init) => {
+    seen.push(JSON.parse(init.body))
+    const answers = {
+      intent: { type: 'choice', choice: 'chat', confidence: 0.94 },
+      needs_deep: { type: 'noul', noul: 0.05 },
+      is_r18: { type: 'noul', noul: 0.01 },
+      is_story: { type: 'noul', noul: 0.02 },
+      complexity: { type: 'score', score: 0.6 }
+    }
+    if (omikujiAnswer !== undefined) answers.is_omikuji = omikujiAnswer
+    return { ok: true, json: async () => ({ answers }) }
+  }
+
+  try {
+    process.env.GEMINI_DECISION_API = 'true'
+
+    const yes = await sokudan.classifyMentionRequest('今年の運勢を占って')
+    assert.match(seen[0].questions.is_omikuji.instructions, /おみくじを引くこと・運勢や吉凶を占ってほしいこと/)
+    assert.equal(yes.isOmikuji, true)
+    assert.equal(yes.omikujiProb, 0.78)
+
+    omikujiAnswer = { type: 'noul', noul: 0.35 }
+    const no = await sokudan.classifyMentionRequest('大吉と中吉ってどっちが上？')
+    assert.equal(no.isOmikuji, false)
+    assert.equal(no.omikujiProb, 0.35)
+
+    process.env.GEMINI_DECISION_OMIKUJI_THRESHOLD = '0.3'
+    const lowered = await sokudan.classifyMentionRequest('運試ししたいな')
+    assert.equal(lowered.isOmikuji, true)
+    assert.equal(lowered.omikujiProb, 0.35)
+
+    omikujiAnswer = undefined
+    const missing = await sokudan.classifyMentionRequest('こんにちは')
+    assert.equal(missing.isOmikuji, null)
+    assert.equal(missing.omikujiProb, null)
   } finally {
     global.fetch = origFetch
     resetDecisionEnv()

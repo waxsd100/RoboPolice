@@ -1067,4 +1067,111 @@ describe('describeServer: what the server is like', () => {
     assert.match(slim, /<:local_only:200000000000000001>/)
     assert.doesNotMatch(slim, /nobaman_owner|配信者の名言|コミュニティの知識|### YouTube|### Twitch|### Steam/)
   })
+
+  test('draw_omikuji gates on configuration, deduplicates in-turn calls, persists per guild+user, and returns saved URL', async (t) => {
+    const { fetch: undiciFetch } = require('undici')
+    const { installOmikujiStore, startServer } = require('../helpers/fakes')
+    const prevUrl = process.env.OMIKUJI_API_URL
+    const prevKey = process.env.OMIKUJI_API_KEY
+    const prevFetch = global.fetch
+    let hits = 0
+    const srv = await startServer((req, res) => {
+      hits++
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ text: `第${hits}番大吉、良い日になる。` }))
+    })
+    global.fetch = undiciFetch
+    t.after(() => {
+      srv.close()
+      global.fetch = prevFetch
+      installOmikujiStore()
+      if (prevUrl === undefined) delete process.env.OMIKUJI_API_URL
+      else process.env.OMIKUJI_API_URL = prevUrl
+      if (prevKey === undefined) delete process.env.OMIKUJI_API_KEY
+      else process.env.OMIKUJI_API_KEY = prevKey
+    })
+
+    installOmikujiStore()
+    delete process.env.OMIKUJI_API_KEY
+    const disabledTools = createTools({ guild, member, ask: async () => '' })
+    assert.ok(!disabledTools.declarations.some(d => d.name === 'draw_omikuji'))
+    const disabledRes = await disabledTools.call('draw_omikuji', {})
+    assert.match(disabledRes.error, /設定されていません/)
+
+    process.env.OMIKUJI_API_URL = `${srv.url}/webapi/noby.json`
+    process.env.OMIKUJI_API_KEY = 'tool-test-key'
+
+    // Offered in both streamerPersona=true and false modes.
+    const streamerTools = createTools({ guild, member, ask: async () => '', streamerPersona: true })
+    assert.ok(streamerTools.declarations.some(d => d.name === 'draw_omikuji'))
+    const botTools = createTools({ guild, member, ask: async () => '', streamerPersona: false })
+    assert.ok(botTools.declarations.some(d => d.name === 'draw_omikuji'))
+
+    // First call hits API; second call in same turn reuses pending result.
+    const first = await botTools.call('draw_omikuji', {})
+    assert.match(first.result, /新規取得/)
+    assert.match(first.result, /\*\*第1番大吉\*\*/)
+    assert.equal(hits, 1)
+
+    const repeated = await botTools.call('draw_omikuji', {})
+    assert.match(repeated.result, /\*\*第1番大吉\*\*/)
+    assert.equal(hits, 1, 'second call in the same turn does not hit the API again')
+
+    // Commit persists the draw; a new turn returns cached result & URL without calling API.
+    const savedUrl = `https://discord.com/channels/${guild.id}/201/999`
+    await botTools.commitOmikuji(savedUrl)
+
+    const nextTurn = createTools({ guild, member, ask: async () => '' })
+    const cached = await nextTurn.call('draw_omikuji', {})
+    assert.match(cached.result, /すでに引き済み/)
+    assert.ok(cached.result.includes(savedUrl))
+    assert.match(cached.result, /\*\*第1番大吉\*\*/)
+    assert.equal(hits, 1, 'cached draw does not call external API')
+
+    // Another user draws independently.
+    const otherUserTools = createTools({ guild, member: createMember({ id: '999' }), ask: async () => '' })
+    const otherDraw = await otherUserTools.call('draw_omikuji', {})
+    assert.match(otherDraw.result, /新規取得/)
+    assert.match(otherDraw.result, /\*\*第2番大吉\*\*/)
+    assert.equal(hits, 2)
+
+    // Same user in another guild draws independently.
+    const otherGuild = createGuild({ id: '200', channels: [{ id: '301', name: 'general', readers: [REQUESTER, 'BOT'] }] })
+    const otherGuildTools = createTools({ guild: otherGuild, member, ask: async () => '' })
+    const otherGuildDraw = await otherGuildTools.call('draw_omikuji', {})
+    assert.match(otherGuildDraw.result, /新規取得/)
+    assert.match(otherGuildDraw.result, /\*\*第3番大吉\*\*/)
+    assert.equal(hits, 3)
+
+    // setOmikujiToolEnabled(false) removes declaration and blocks tool call.
+    otherGuildTools.setOmikujiToolEnabled(false)
+    assert.ok(!otherGuildTools.declarations.some(d => d.name === 'draw_omikuji'))
+    const gatedErr = await otherGuildTools.call('draw_omikuji', {})
+    assert.match(gatedErr.error, /設定されていません/)
+
+    // prepareOmikuji pre-fetches even when tool is disabled, deduplicates, commits, and returns already_drawn on next turn.
+    const prep1 = await otherGuildTools.prepareOmikuji()
+    assert.equal(prep1.status, 'drawn')
+    assert.match(prep1.text, /\*\*第3番大吉\*\*/)
+    assert.equal(hits, 3, 'prepareOmikuji reuses pending draw from the same turn')
+    const otherUrl = `https://discord.com/channels/${otherGuild.id}/301/555`
+    await otherGuildTools.commitOmikuji(otherUrl)
+
+    const prepNext = createTools({ guild: otherGuild, member, ask: async () => '', allowOmikuji: false })
+    assert.ok(!prepNext.declarations.some(d => d.name === 'draw_omikuji'))
+    const prepCached = await prepNext.prepareOmikuji()
+    assert.equal(prepCached.status, 'already_drawn')
+    assert.equal(prepCached.messageUrl, otherUrl)
+    assert.match(prepCached.text, /すでに引き済み/)
+    assert.equal(hits, 3)
+
+    // API failure in prepareOmikuji returns status: 'error' without throwing.
+    const thirdGuild = createGuild({ id: '300', channels: [{ id: '401', name: 'general', readers: [REQUESTER, 'BOT'] }] })
+    global.fetch = async () => ({ ok: false, status: 503 })
+    const errTools = createTools({ guild: thirdGuild, member, ask: async () => '' })
+    const prepErr = await errTools.prepareOmikuji()
+    assert.equal(prepErr.status, 'error')
+    assert.match(prepErr.text, /状態: 取得失敗/)
+    assert.match(prepErr.text, /HTTP 503/)
+  })
 })

@@ -4,7 +4,7 @@ const { SUBMIT_CHANNEL_POST_DECLARATION, toChannelPost } = require('./channelPos
 const { withoutCharCount } = require('../utils/textClean')
 const { wrap } = require('../utils/untrusted')
 const { urlsIn } = require('../utils/linkSafety')
-const { Agent } = require('undici')
+const { Agent, fetch: undiciFetch } = require('undici')
 const { gatewayURL, gatewayAuthHeaders, geminiHeaders, isGatewayConfigured, hasDefaultEndpoint, customBase } = require('../utils/aiGateway')
 const { textChunks } = require('../utils/jsonItems')
 const geminiLoad = require('../utils/geminiLoad')
@@ -161,7 +161,7 @@ const replyLengthOf = length => REPLY_LENGTHS[length] ? length : DEFAULT_REPLY_L
 // what stays the same from one request to the next (the server's setting and information) leads,
 // so a prompt cache can cover as much as possible, and what is new each time (the time, the
 // conversation, the request) follows.
-function buildPrompt ({ request, referenced, recent = [], channelName, channelID, channelInfo = null, server, forum, images, edit, channels = [], people = [], now }) {
+function buildPrompt ({ request, referenced, recent = [], channelName, channelID, channelInfo = null, server, forum, images, edit, channels = [], people = [], omikuji = null, now }) {
   const lines = []
   if (server) lines.push('## このサーバーの情報（最新）', wrap('server', server))
   if (channels.length) lines.push(...(lines.length ? [''] : []), '## 依頼や会話に出てくるチャンネル', wrap('channels', channels.join('\n')))
@@ -183,6 +183,7 @@ function buildPrompt ({ request, referenced, recent = [], channelName, channelID
   } else if (referenced) {
     lines.push('', '## 依頼メッセージの返信先', wrap('conversation', referenced.text))
   }
+  if (omikuji) lines.push('', '## おみくじ結果（システムが取得済み）', wrap('omikuji', omikuji))
   lines.push('', `現在日時: ${formatNow(now)}（${TIMEZONE}）`,
     '', `## 依頼メッセージ（${[...String(request || '')].length}文字）`,
     request ? wrap('request', request) : (!referenced && images.length ? '（本文なし。添付された画像を見て返事や作成をしてください）' : '（本文なし。返信先のメッセージから作成）'))
@@ -212,6 +213,7 @@ const BLOCKING_FINISH_REASONS = ['SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'S
 // bodyTimeout), whatever the AbortSignal says. Gemini answers only once it is done, so a call
 // allowed longer than that needs its own dispatcher with matching limits.
 const FETCH_DEFAULT_TIMEOUT_MS = 5 * 60 * 1000
+const NATIVE_FETCH = globalThis.fetch
 const longCallAgents = new Map()
 function dispatcherFor (timeoutMs) {
   if (timeoutMs <= FETCH_DEFAULT_TIMEOUT_MS) return undefined
@@ -219,6 +221,14 @@ function dispatcherFor (timeoutMs) {
     longCallAgents.set(timeoutMs, new Agent({ headersTimeout: timeoutMs, bodyTimeout: timeoutMs }))
   }
   return longCallAgents.get(timeoutMs)
+}
+
+// Node 22's built-in fetch bundles undici v6 and rejects Agent dispatchers from newer undici
+// major versions (v7/v8+). Use the installed undici.fetch whenever a custom dispatcher is
+// attached and global.fetch has not been replaced by a test fake.
+function fetchWithDispatcher (url, init) {
+  const fn = init?.dispatcher && global.fetch === NATIVE_FETCH ? undiciFetch : global.fetch
+  return fn(url, init)
 }
 
 // HTTP 429 is retried: from AI Gateway's own rate limit (requests per interval, set on the gateway)
@@ -402,7 +412,7 @@ async function geminiSend (method, path, { timeoutMs = 30 * 1000 } = {}) {
 // A GET to the Gemini API (`path` under v1beta) whose response is read as it streams in (a batch's
 // results): resolves to the fetch Response, its body not yet read.
 async function geminiStream (path, { timeoutMs = 10 * 60 * 1000 } = {}) {
-  const res = await fetch(gatewayURL(`google-ai-studio/v1beta/${path}`), {
+  const res = await fetchWithDispatcher(gatewayURL(`google-ai-studio/v1beta/${path}`), {
     method: 'GET',
     headers: geminiHeaders(),
     signal: AbortSignal.timeout(timeoutMs),
@@ -511,7 +521,7 @@ async function geminiAttempts (path, body, { timeoutMs = GEMINI_TIMEOUT_MS, purp
   for (let attempt = 0; ; attempt++) {
     if (usage) usage.requests++
     sent.attempts = (sent.attempts || 0) + 1
-    res = await fetch(url, {
+    res = await fetchWithDispatcher(url, {
       method: 'POST',
       headers,
       signal: AbortSignal.timeout(timeoutMs),
@@ -1563,7 +1573,7 @@ async function checkUncensoredConnection ({ timeoutMs = UNCENSORED_CHECK_TIMEOUT
     if (!endpoint.gateway && /\/chat\/completions$/.test(endpoint.url)) {
       const modelsUrl = endpoint.url.replace(/\/chat\/completions$/, '/models')
       const probeTimeout = isLocalUncensoredUrl(endpoint.url) ? timeoutMs : Math.min(timeoutMs, UNCENSORED_MODELS_TIMEOUT_MS)
-      const modelsRes = await fetch(modelsUrl, {
+      const modelsRes = await fetchWithDispatcher(modelsUrl, {
         method: 'GET',
         headers: uncensoredHeaders(endpoint),
         signal: AbortSignal.timeout(probeTimeout),
@@ -1582,7 +1592,7 @@ async function checkUncensoredConnection ({ timeoutMs = UNCENSORED_CHECK_TIMEOUT
       }
     }
     if (!verified) {
-      const res = await fetch(endpoint.url, {
+      const res = await fetchWithDispatcher(endpoint.url, {
         method: 'POST',
         headers: uncensoredHeaders(endpoint),
         signal: AbortSignal.timeout(timeoutMs),
@@ -1962,7 +1972,7 @@ async function ensureUncensoredModelLoaded (endpoint, model, headers, { r18Mode 
     let list = null
     try {
       const probeTimeout = Math.min(30 * 1000, Math.max(5000, deadline - Date.now()))
-      const res = await fetch(modelsUrl, {
+      const res = await fetchWithDispatcher(modelsUrl, {
         method: 'GET',
         headers,
         signal: AbortSignal.timeout(probeTimeout),
@@ -1992,7 +2002,7 @@ async function ensureUncensoredModelLoaded (endpoint, model, headers, { r18Mode 
       loadRequested = true
       unloadedPollsSinceLoad = 0
       const loadTimeout = Math.min(240 * 1000, Math.max(30 * 1000, deadline - Date.now()))
-      const res = await fetch(primaryLoadUrl, {
+      const res = await fetchWithDispatcher(primaryLoadUrl, {
         method: 'POST',
         headers,
         signal: AbortSignal.timeout(loadTimeout),
@@ -2001,7 +2011,7 @@ async function ensureUncensoredModelLoaded (endpoint, model, headers, { r18Mode 
       }).catch(() => null)
       if (res && (res.status === 404 || res.status === 405) && fallbackLoadUrl !== primaryLoadUrl) {
         await res.text?.().catch(() => {})
-        await fetch(fallbackLoadUrl, {
+        await fetchWithDispatcher(fallbackLoadUrl, {
           method: 'POST',
           headers,
           signal: AbortSignal.timeout(loadTimeout),
@@ -2129,7 +2139,7 @@ async function callUncensored (contents, declarations, allowed = null, { timeout
     for (let attempt = 0; ; attempt++) {
       if (usage) usage.requests++
       sent.attempts = attempt + 1
-      r = await fetch(endpoint.url, {
+      r = await fetchWithDispatcher(endpoint.url, {
         method: 'POST',
         headers,
         signal: AbortSignal.timeout(timeoutMs),
@@ -2781,7 +2791,7 @@ const eventTools = () => require('./eventTools')
 
 // model, thinking, tier: the server's own model, thinking level and tier (%replymodel); null for the default.
 
-async function draft ({ request, referenced, recent = [], channelName, channelID, server, forum = null, images = [], pictures = [], edit = null, replyLength = null, streamerPersona = true, safetyFilter = false, uncensoredR18 = true, congestionFastReply, model = null, thinking = null, tier = null, decision, guild, member, tools, now = new Date() }) {
+async function draft ({ request, referenced, recent = [], channelName, channelID, server, forum = null, images = [], pictures = [], edit = null, omikuji = null, replyLength = null, streamerPersona = true, safetyFilter = false, uncensoredR18 = true, congestionFastReply, model = null, thinking = null, tier = null, decision, guild, member, tools, now = new Date() }) {
   const parsed = parseModelDirective(request)
   const attachedPics = pictures.filter(p => p.attachment)
   if (parsed.directive) {
@@ -2812,7 +2822,7 @@ async function draft ({ request, referenced, recent = [], channelName, channelID
     : []
   const shown = [...emojiShown, ...attachedShown]
   const conversation = {
-    contents: [{ role: 'user', parts: [{ text: buildPrompt({ request, referenced, recent, channelName, channelID, channelInfo: channelID ? eventTools().requestChannelInfo(channelID, guild) : null, server, forum, images, edit, channels: member ? eventTools().namedChannels([request, referenced?.text], guild, member) : [], people: member ? eventTools().namedMembers([request, referenced?.text], guild, member) : [], now }) }, ...shown] }],
+    contents: [{ role: 'user', parts: [{ text: buildPrompt({ request, referenced, recent, channelName, channelID, channelInfo: channelID ? eventTools().requestChannelInfo(channelID, guild) : null, server, forum, images, edit, channels: member ? eventTools().namedChannels([request, referenced?.text], guild, member) : [], people: member ? eventTools().namedMembers([request, referenced?.text], guild, member) : [], omikuji, now }) }, ...shown] }],
     guild,
     member,
     tools,
@@ -2958,4 +2968,4 @@ async function revise (conversation, correction) {
   return check(conversation, await runAgent(conversation.contents, conversation.tools, conversation.submits))
 }
 
-module.exports = { THINKING_LEVELS, SERVICE_TIERS, defaultTaskConfig, resolveTaskConfig, replyTimeoutMs, flexUsable, SAFETY_SETTINGS, STRICT_SAFETY_SETTINGS, withSafetySettings, THINK_DEEPER_DECLARATION, HAND_OVER_R18_DECLARATION, isR18Text, isExplicitR18Text, r18Route, isRefusalReply, isRefusalReplyAsync, refusalKind, STORY_REQUEST_PATTERN, adaptiveThinkingLevel, supportsMinimalThinking, normalizeThinkingLevel, minimalUnsupportedModels, compactContentsForWire, deepModel, DEFAULT_UNCENSORED_MODEL, normalizeLocalModelId, uncensoredModel, uncensoredR18Model, canOverrideModelDirective, isLoadableUncensoredModel, parseModelDirective, resolveReferencedDirective, rememberThreadModel, isUncensoredDirective, applyModelDirective, isLocalUncensoredUrl, uncensoredEndpoint, isUncensoredConfigured, isUncensoredUsable, checkUncensoredConnection, startUncensoredCheck, uncensoredState, ensureUncensoredModelLoaded, cleanUncensoredContent, compactUncensoredText, extractUncensoredAnswer, UNCENSORED_SAMPLING_PARAMS, readUncensoredResponse, callUncensored, REPLY_LENGTHS, DEFAULT_REPLY_LENGTH, PERSONAS, thinkingConfig, cachedPrefix, flushCachePurge, caches, purgedFor, promptVersion, lightModel, extractModel, DEFAULT_EXTRACT_MODEL, draft, revise, MAX_STEPS, isConfigured, toScheduledEvent, callGemini, geminiRequest, geminiSend, geminiStream, retryTimer, DEFAULT_GEMINI_MODEL, ENTITY_TYPES, GeminiError }
+module.exports = { THINKING_LEVELS, SERVICE_TIERS, defaultTaskConfig, resolveTaskConfig, replyTimeoutMs, flexUsable, SAFETY_SETTINGS, STRICT_SAFETY_SETTINGS, withSafetySettings, THINK_DEEPER_DECLARATION, HAND_OVER_R18_DECLARATION, isR18Text, isExplicitR18Text, r18Route, isRefusalReply, isRefusalReplyAsync, refusalKind, STORY_REQUEST_PATTERN, adaptiveThinkingLevel, supportsMinimalThinking, normalizeThinkingLevel, minimalUnsupportedModels, compactContentsForWire, deepModel, DEFAULT_UNCENSORED_MODEL, normalizeLocalModelId, uncensoredModel, uncensoredR18Model, canOverrideModelDirective, isLoadableUncensoredModel, parseModelDirective, resolveReferencedDirective, rememberThreadModel, isUncensoredDirective, applyModelDirective, isLocalUncensoredUrl, uncensoredEndpoint, isUncensoredConfigured, isUncensoredUsable, checkUncensoredConnection, startUncensoredCheck, uncensoredState, ensureUncensoredModelLoaded, cleanUncensoredContent, compactUncensoredText, extractUncensoredAnswer, UNCENSORED_SAMPLING_PARAMS, readUncensoredResponse, callUncensored, fetchWithDispatcher, REPLY_LENGTHS, DEFAULT_REPLY_LENGTH, PERSONAS, thinkingConfig, cachedPrefix, flushCachePurge, caches, purgedFor, promptVersion, lightModel, extractModel, DEFAULT_EXTRACT_MODEL, draft, revise, MAX_STEPS, isConfigured, toScheduledEvent, callGemini, geminiRequest, geminiSend, geminiStream, retryTimer, DEFAULT_GEMINI_MODEL, ENTITY_TYPES, GeminiError }

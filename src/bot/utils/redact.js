@@ -28,7 +28,7 @@ const PATTERNS = [
   // Credentials in URLs: scheme://user:pass@host
   [/(\b[a-z][a-z\d+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi, '$1[REDACTED]@'],
   // key=value pairs and JSON fields whose name says they are secret
-  [/((?:api[_-]?key|private[_-]?key|token|secret|password|passwd|authorization|x-goog-api-key|cf-aig-authorization)["']?\s*[:=]\s*["']?)[^\s"'&,}]+/gi, '$1[REDACTED]']
+  [/((?:api[_-]?key|appkey|private[_-]?key|token|secret|password|passwd|authorization|x-goog-api-key|cf-aig-authorization)["']?\s*[:=]\s*["']?)[^\s"'&,}]+/gi, '$1[REDACTED]']
 ]
 
 function secretEnvValues (env) {

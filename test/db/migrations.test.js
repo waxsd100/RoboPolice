@@ -158,7 +158,7 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       assert.equal((await q('SELECT to_regclass($1) AS t', [old]))[0].t, null, old)
     }
     const tableCount = (await q("SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'"))[0].n
-    assert.equal(tableCount, 31)
+    assert.equal(tableCount, 32)
   })
 
   test('lists in columns stay ordered on their parent rows; names are kept once; IDs refer to their rows', async () => {
@@ -459,6 +459,7 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
 
   test('what a server stores refers to it; rows of servers the bot left are dropped', async () => {
     await q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action, role_id, delay_min_sec, delay_max_sec) VALUES ('g1', 'guild_id', '999999999999999999', 'role', '888888888888888888', 30, 300)")
+    await q("INSERT INTO omikuji_draws (guild_id, user_id, result, message_url) VALUES ('g1', 'u1', '**第1番大吉**', 'https://discord.com/channels/g1/c1/m1')")
     await assert.rejects(q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action, role_id) VALUES ('g1', 'guild_id', '111111111111111111', 'role', NULL)"), /check/)
     await assert.rejects(q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action, delay_min_sec, delay_max_sec) VALUES ('g1', 'tag_text', 'bad', 'alert', 100, 50)"), /check/)
     await assert.rejects(q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action, role_id) VALUES ('g1', 'tag_text', 'abc', 'alert', '888888888888888888')"), /check/, 'alert rules never carry a role')
@@ -476,12 +477,14 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
     assert.deepEqual((await q("SELECT id FROM messages WHERE guild_id = 'g1'")), [])
     assert.deepEqual((await q("SELECT guild_id FROM guild_server_tag_rules WHERE guild_id = 'g1'")), [])
     assert.deepEqual((await q("SELECT guild_id FROM guild_security_settings WHERE guild_id = 'g1'")), [])
+    assert.deepEqual((await q("SELECT guild_id FROM omikuji_draws WHERE guild_id = 'g1'")), [])
     assert.deepEqual((await q("SELECT guild_id FROM youtube_live_events WHERE guild_id = 'g1'")), [])
     assert.deepEqual((await q("SELECT guild_id FROM gemini_batches WHERE guild_id = 'g1'")), [])
     assert.deepEqual((await q('SELECT video_id FROM youtube_videos WHERE summary_batch IS NOT NULL')), [])
     await assert.rejects(q("INSERT INTO youtube_live_events (guild_id, video_id, event_id, status) VALUES ('nowhere', 'v1', 'e', 'scheduled')"), /foreign key/)
     await assert.rejects(q("INSERT INTO guild_server_tag_rules (guild_id, match_type, match_value, action) VALUES ('nowhere', 'tag_text', 'abc', 'alert')"), /foreign key/)
     await assert.rejects(q("INSERT INTO guild_security_settings (guild_id) VALUES ('nowhere')"), /foreign key/)
+    await assert.rejects(q("INSERT INTO omikuji_draws (guild_id, user_id, result, message_url) VALUES ('nowhere', 'u1', 'x', 'https://discord.com/channels/1/2/3')"), /foreign key/)
   })
 
   test('security settings: JS field defaults equal the column DEFAULTs and the two stores split the columns', async () => {
