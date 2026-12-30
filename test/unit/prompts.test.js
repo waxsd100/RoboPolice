@@ -87,13 +87,14 @@ test('sokudan questions: instructions, choices in the given order, and score lev
     needs_deep: { type: 'noul' },
     is_r18: { type: 'noul' },
     is_story: { type: 'noul' },
+    is_omikuji: { type: 'noul' },
     complexity: { type: 'score', levels: 3 }
   })
   assert.equal(q.intent.instructions, 'この依頼メッセージがBOTに何を求めているか選んでください。')
   assert.deepEqual(Object.keys(q.intent.criteria), ['event', 'chat', 'forum'])
   assert.equal(q.needs_deep.criteria, undefined)
   assert.equal(q.complexity.criteria.length, 3)
-  assert.throws(() => prompts.questions('mention', { intent: { type: 'choice', choices: ['chat', 'event', 'forum'] }, needs_deep: { type: 'noul' }, is_r18: { type: 'noul' }, is_story: { type: 'noul' }, complexity: { type: 'score', levels: 3 } }), /must list "intent" choices as chat, event, forum/)
+  assert.throws(() => prompts.questions('mention', { intent: { type: 'choice', choices: ['chat', 'event', 'forum'] }, needs_deep: { type: 'noul' }, is_r18: { type: 'noul' }, is_story: { type: 'noul' }, is_omikuji: { type: 'noul' }, complexity: { type: 'score', levels: 3 } }), /must list "intent" choices as chat, event, forum/)
   assert.throws(() => prompts.questions('refusal', { refusal: { type: 'noul' }, other: { type: 'noul' } }), /no "## other" section/)
 })
 

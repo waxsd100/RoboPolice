@@ -72,4 +72,15 @@ describe('redact', () => {
     assert.doesNotMatch(out, /cf-client-id-123456/)
     assert.doesNotMatch(out, /sec%2Fret%2Bval%3D123/)
   })
+
+  test('masks appkey query parameter and OMIKUJI_API_KEY env value', () => {
+    const omikujiEnv = { OMIKUJI_API_KEY: 'noby-secret-value-456' }
+    assert.equal(
+      redact('https://app.cotogoto.ai/webapi/noby.json?text=hi&appkey=other-secret-key', {}),
+      'https://app.cotogoto.ai/webapi/noby.json?text=hi&appkey=[REDACTED]'
+    )
+    const out = redact(`failed calling with ${omikujiEnv.OMIKUJI_API_KEY}`, omikujiEnv)
+    assert.doesNotMatch(out, /noby-secret-value-456/)
+    assert.match(out, /\[REDACTED:OMIKUJI_API_KEY\]/)
+  })
 })
