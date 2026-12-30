@@ -30,6 +30,8 @@ const { urlsIn, isKnownUrl } = require('../utils/linkSafety')
 const { isCreator } = require('../utils/creatorIds')
 const { hasStaffAccess } = require('../utils/staffAccess')
 const wickModeration = require('./wickModeration')
+const omikuji = require('../utils/omikuji')
+const omikujiStore = require('../../db/interfaces/postgres/omikuji')
 
 const MAX_RECENT_MESSAGES = 50
 const MAX_QUESTIONS = 3
@@ -62,6 +64,8 @@ const GET_MODERATION_DOSSIER = tool('get_moderation_dossier', { parameters: OBJE
 const FIND_GAME = tool('find_game', { parameters: OBJECT({ name: STRING, name_en: STRING }, ['name']) })
 
 const SEARCH_WIKI = tool('search_wiki', { parameters: OBJECT({ query: STRING }, ['query']) })
+
+const DRAW_OMIKUJI = tool('draw_omikuji')
 
 const STREAMER_TOOLS = new Set(['search_youtube', 'search_twitch', 'search_steam', 'search_wiki'])
 
@@ -192,6 +196,8 @@ function createTools ({ guild, member, originChannel = null, enforceUrlProvenanc
   let questions = 0
   const approvedUrls = new Set(urlsIn(seedUrls))
   const isOriginPublic = Boolean(originChannel && guild?.id && canRead(originChannel, guild.id))
+  const omikujiEnabled = Boolean(guild?.id && member?.id && omikuji.isConfigured())
+  let pendingOmikuji = null
 
   function allowUrlsFrom (...items) {
     for (const u of urlsIn(...items)) approvedUrls.add(u)
@@ -485,7 +491,38 @@ function createTools ({ guild, member, originChannel = null, enforceUrlProvenanc
       }
       if (!String(who || '').trim()) throw new Error('対象ユーザー（member）を指定してください')
       return wickModeration.buildModerationDossier(guild, who, { requester: member })
+    },
+    async draw_omikuji () {
+      if (!omikujiEnabled) {
+        throw new Error('このBOTではおみくじ機能が設定されていません')
+      }
+      if (pendingOmikuji) {
+        return `状態: 新規取得（今回引いたおみくじ結果）\n結果:\n${pendingOmikuji.result}`
+      }
+      const existing = await omikujiStore.getDraw(guild.id, member.id)
+      if (existing) {
+        return [
+          '状態: すでに引き済み（このサーバーでは1人1回まで）',
+          existing.message_url ? `前回の結果のメッセージURL: ${existing.message_url}` : '',
+          existing.result ? `前回引いたおみくじ結果:\n${existing.result}` : ''
+        ].filter(Boolean).join('\n')
+      }
+      const drawn = await omikuji.fetchOmikuji()
+      pendingOmikuji = { guildID: guild.id, userID: member.id, result: drawn.formatted }
+      return `状態: 新規取得（今回引いたおみくじ結果）\n結果:\n${drawn.formatted}`
     }
+  }
+
+  async function commitOmikuji (messageUrl) {
+    if (!pendingOmikuji) return null
+    const toSave = pendingOmikuji
+    pendingOmikuji = null
+    return omikujiStore.saveDraw({
+      guildID: toSave.guildID,
+      userID: toSave.userID,
+      result: toSave.result,
+      messageUrl: String(messageUrl || '')
+    })
   }
 
   // Errors go back to the model as the tool result, so it can tell the user what it couldn't read
@@ -495,6 +532,9 @@ function createTools ({ guild, member, originChannel = null, enforceUrlProvenanc
     if (!executors[name] || (!streamerMode && STREAMER_TOOLS.has(name))) return { error: `不明なツールです: ${name}` }
     if (name === 'get_moderation_dossier' && !canModerate) {
       return { error: 'モデレーション履歴・処罰情報の照会にはモデレーター以上の権限が必要です' }
+    }
+    if (name === 'draw_omikuji' && !omikujiEnabled) {
+      return { error: 'このBOTではおみくじ機能が設定されていません' }
     }
     try {
       const result = String(await executors[name](args || {})).slice(0, MAX_RESULT_CHARS)
@@ -515,11 +555,12 @@ function createTools ({ guild, member, originChannel = null, enforceUrlProvenanc
     FIND_GAME,
     ABOUT_MEMBER,
     GET_SERVER_RULES,
+    ...(omikujiEnabled ? [DRAW_OMIKUJI] : []),
     ...(canModerate ? [GET_MODERATION_DOSSIER] : []),
     ...(messageEmbeddingsEnabled() ? [SEARCH_SERVER_MESSAGES] : []),
     ...((streamerMode && wikiKnowledge.searchable()) ? [SEARCH_WIKI] : [])
   ]
-  return { declarations, call, sources, readMessage, readThread, progress, allowUrlsFrom }
+  return { declarations, call, sources, readMessage, readThread, progress, allowUrlsFrom, commitOmikuji }
 }
 
 async function scheduledEvents (guild) {

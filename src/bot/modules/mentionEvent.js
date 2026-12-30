@@ -948,6 +948,12 @@ async function handle (message) {
             outcome = { kind: 'chat', response: content }
             const chunks = splitChatMessages(content, debugFooter ? tokenFooter(usage) : '')
             await reply.edit({ content: chunks[0], embeds: chunks.length === 1 ? embeds : [], components: [], allowedMentions: NO_MENTIONS })
+            if (reply?.id) {
+              const replyUrl = `https://discord.com/channels/${guild.id}/${reply.channel?.id || message.channel.id}/${reply.id}`
+              await tools.commitOmikuji?.(replyUrl).catch(e => {
+                global.logger?.warn?.(`Could not save omikuji draw in ${guild.id}: ${e.message}`)
+              })
+            }
             const sentIds = [message.id, reply?.id]
             let prevId = reply?.id || message.id
             for (let i = 1; i < chunks.length; i++) {
