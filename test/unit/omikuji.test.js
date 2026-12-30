@@ -165,7 +165,37 @@ describe('omikuji utility', () => {
       () => omikuji.fetchOmikuji({
         fetchImpl: async () => ({ ok: true, json: async () => ({ text: '   ' }) })
       }),
-      err => /有効な結果を取得できませんでした/.test(err.message) && !err.message.includes(secret)
+      err => /有効な結果を取得できませんでした/.test(err.message) && err.detail === 'keys=text' && !err.message.includes(secret)
+    )
+
+    await assert.rejects(
+      () => omikuji.fetchOmikuji({
+        fetchImpl: async () => ({
+          ok: true,
+          json: async () => ({ errors: [{ code: 20, message: `Invalid or expired token (${secret})` }] })
+        })
+      }),
+      err => /認証に失敗しました/.test(err.message) && err.apiCode === 20 && /code=20: Invalid or expired token \(\[REDACTED\]\)/.test(err.detail) && !err.detail.includes(secret)
+    )
+
+    await assert.rejects(
+      () => omikuji.fetchOmikuji({
+        fetchImpl: async () => ({
+          ok: true,
+          json: async () => ({ errors: [{ code: 21, message: 'Rate limit exceeded' }] })
+        })
+      }),
+      err => /利用上限に達しました/.test(err.message) && err.apiCode === 21 && err.detail === 'code=21: Rate limit exceeded'
+    )
+
+    await assert.rejects(
+      () => omikuji.fetchOmikuji({
+        fetchImpl: async () => ({
+          ok: true,
+          json: async () => ({ errors: [{ code: 10, message: 'parameter is required' }] })
+        })
+      }),
+      err => /パラメータが不足/.test(err.message) && err.apiCode === 10 && err.detail === 'code=10: parameter is required'
     )
 
     delete process.env.OMIKUJI_API_KEY

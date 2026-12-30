@@ -221,6 +221,7 @@ describe('extractFacts', () => {
     const { generationConfig, contents, serviceTier } = requests[0].body
     assert.match(requests[0].url, /gemini-3\.1-flash-lite:generateContent/)
     assert.equal(serviceTier, 'flex')
+    assert.ok(requests[0].dispatcher, 'Flex extraction uses a long-timeout dispatcher (> 5 min)')
     assert.equal(generationConfig.thinkingConfig.thinkingLevel, 'minimal')
     assert.equal(generationConfig.responseMimeType, 'application/json')
     assert.deepEqual(generationConfig.responseSchema.items.properties.kind.enum, ['character', 'quote', 'term'])

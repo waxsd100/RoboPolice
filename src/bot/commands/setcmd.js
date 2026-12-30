@@ -11,7 +11,8 @@ module.exports = {
         message.channel.createMessage({ content: `✅ このサーバーに ${guildCommands.length} 件のスラッシュコマンドを登録しました（すぐ反映されます）。`, messageReference: { messageID: message.id } })
         global.logger.info(`Guild set ${guildCommands.length} slash commands successfully`)
       } else if (scope === 'global') {
-        await global.bot.bulkEditCommands(commands)
+        const { bulkEditGlobalCommands } = require('../utils/syncSlashCommands')
+        await bulkEditGlobalCommands(global.bot, commands)
         message.channel.createMessage({ content: `✅ グローバルに ${commands.length} 件のスラッシュコマンドを登録しました。`, messageReference: { messageID: message.id } })
         global.logger.info(`Globally set ${commands.length} slash commands successfully`)
       } else {

@@ -3,7 +3,7 @@
 // model decides it needs a video's contents (a video was linked, or a question is about what a
 // video says): it is far costlier than reading titles and descriptions.
 const prompts = require('../utils/prompts')
-const { callGemini, DEFAULT_GEMINI_MODEL, GeminiError, lightModel, resolveTaskConfig, retryTimer, thinkingConfig } = require('./eventDrafter')
+const { callGemini, DEFAULT_GEMINI_MODEL, FLEX_EXTRA_MS, GeminiError, lightModel, resolveTaskConfig, retryTimer, thinkingConfig } = require('./eventDrafter')
 const youtubeDB = require('../../db/interfaces/postgres/youtube')
 const youtube = require('../utils/youtube')
 const { parseVideoId, durationSeconds } = youtube
@@ -105,7 +105,6 @@ function summaryRequest (videoID, prompt = PROMPT, clip = null, custom = null) {
 // back so completed batch/clip work is not discarded over a lightweight merge call.
 // Clipped YouTube URLs intermittently return a transient HTTP 400 INVALID_ARGUMENT on ingestion,
 // so a clip is retried once before stepping down to smaller parts.
-const FLEX_EXTRA_MS = 15 * 60 * 1000
 const FLEX_RETRIES = 2
 const STANDARD_RATE_RETRIES = 5
 function flexFallbackEnabled () {

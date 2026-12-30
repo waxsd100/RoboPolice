@@ -15,7 +15,7 @@ const altDB = require('../../db/interfaces/postgres/altDetection')
 const send = require('./webhooksender')
 const cacheGuild = require('../utils/cacheGuild')
 const { ALL_EVENTS, EMBED_COLORS } = require('../utils/constants')
-const { callGemini, resolveTaskConfig } = require('./eventDrafter')
+const { callGemini, resolveTaskConfig, FLEX_EXTRA_MS } = require('./eventDrafter')
 const { isGatewayConfigured } = require('../utils/aiGateway')
 const backgroundQueue = require('../utils/backgroundQueue')
 const prompts = require('../utils/prompts')
@@ -2983,6 +2983,7 @@ async function analyzeWithGemini ({
   const effectiveThinking = /gemini-[3-9]/.test(model) && (!curLevel || curLevel === 'minimal' || curLevel === 'low')
     ? { thinkingConfig: { thinkingLevel: 'medium' } }
     : thinking
+  const useFlex = Boolean(background && flex)
   const invoke = () => callGemini(model, {
     contents: [{ role: 'user', parts }],
     generationConfig: {
@@ -2993,9 +2994,9 @@ async function analyzeWithGemini ({
       ...effectiveThinking
     }
   }, {
-    timeoutMs: 60 * 1000,
+    timeoutMs: 60 * 1000 + (useFlex ? FLEX_EXTRA_MS : 0),
     purpose: 'altDetector',
-    ...(background && flex ? { flex: true } : {})
+    ...(useFlex ? { flex: true } : {})
   })
 
   try {

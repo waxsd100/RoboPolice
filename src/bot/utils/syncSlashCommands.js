@@ -28,6 +28,8 @@ function normalizeOption (o) {
   }
 }
 
+const ENTRY_POINT_COMMAND_TYPE = 4
+
 function normalizeCommand (cmd) {
   return {
     name: cmd.name,
@@ -38,15 +40,59 @@ function normalizeCommand (cmd) {
   }
 }
 
+function preserveEntryPointCommand (cmd) {
+  const out = { name: cmd.name, type: ENTRY_POINT_COMMAND_TYPE }
+  const fields = [
+    'id',
+    'name_localizations',
+    'description',
+    'description_localizations',
+    'handler',
+    'default_member_permissions',
+    'nsfw',
+    'integration_types',
+    'contexts'
+  ]
+  for (const field of fields) {
+    if (cmd[field] !== undefined) out[field] = cmd[field]
+  }
+  if (out.contexts === undefined && cmd.dm_permission !== undefined && cmd.dm_permission !== null) {
+    out.dm_permission = cmd.dm_permission
+  }
+  return out
+}
+
+function mergeWithEntryPoints (desired, existing) {
+  if (!Array.isArray(existing) || desired.some(c => c?.type === ENTRY_POINT_COMMAND_TYPE)) {
+    return desired
+  }
+  const entryPoints = existing
+    .filter(c => c?.type === ENTRY_POINT_COMMAND_TYPE && c.name)
+    .map(preserveEntryPointCommand)
+  return entryPoints.length ? [...desired, ...entryPoints] : desired
+}
+
 function commandsMatch (existing, desired) {
-  if (!Array.isArray(existing) || existing.length !== desired.length) return false
-  const byName = new Map(existing.map(c => [c.name, normalizeCommand(c)]))
+  if (!Array.isArray(existing)) return false
+  const manageEntryPoints = desired.some(c => c?.type === ENTRY_POINT_COMMAND_TYPE)
+  const comparable = manageEntryPoints ? existing : existing.filter(c => c?.type !== ENTRY_POINT_COMMAND_TYPE)
+  if (comparable.length !== desired.length) return false
+  const byName = new Map(comparable.map(c => [`${c.type || 1}:${c.name}`, normalizeCommand(c)]))
   for (const cmd of desired) {
-    const current = byName.get(cmd.name)
+    const current = byName.get(`${cmd.type || 1}:${cmd.name}`)
     if (!current) return false
     if (JSON.stringify(current) !== JSON.stringify(normalizeCommand(cmd))) return false
   }
   return true
+}
+
+async function bulkEditGlobalCommands (bot = global.bot, desired = commands, existing = null) {
+  let current = existing
+  if (!Array.isArray(current) && typeof bot?.getCommands === 'function') {
+    current = await bot.getCommands()
+  }
+  const payload = mergeWithEntryPoints(desired, current)
+  return bot.bulkEditCommands(payload)
 }
 
 async function syncGlobalSlashCommands (bot = global.bot) {
@@ -55,7 +101,7 @@ async function syncGlobalSlashCommands (bot = global.bot) {
   try {
     const existing = await bot.getCommands()
     if (commandsMatch(existing, commands)) return false
-    await bot.bulkEditCommands(commands)
+    await bulkEditGlobalCommands(bot, commands, existing)
     global.logger?.info?.(`[SLASH COMMANDS]: Automatically synced ${commands.length} global slash commands`)
     return true
   } catch (e) {
@@ -64,4 +110,11 @@ async function syncGlobalSlashCommands (bot = global.bot) {
   }
 }
 
-module.exports = { syncGlobalSlashCommands, commandsMatch, normalizeCommand }
+module.exports = {
+  ENTRY_POINT_COMMAND_TYPE,
+  syncGlobalSlashCommands,
+  bulkEditGlobalCommands,
+  mergeWithEntryPoints,
+  commandsMatch,
+  normalizeCommand
+}

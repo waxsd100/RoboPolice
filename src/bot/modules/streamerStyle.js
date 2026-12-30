@@ -525,7 +525,7 @@ function cleanProfileText (content) {
 }
 
 async function synthesizeInitialProfile (corpus, { trainPairs = corpus.dialoguePairs, evalReplySet = new Set(), guildID = null } = {}) {
-  const { callGemini, resolveTaskConfig } = require('./eventDrafter')
+  const { callGemini, resolveTaskConfig, FLEX_EXTRA_MS } = require('./eventDrafter')
   const { model, thinking, flex } = await resolveTaskConfig('light', guildID)
   // Exclude held-out DPRF eval replies from Pass 1 so the simulation step is truly out-of-sample.
   const utterances = evalReplySet.size
@@ -545,7 +545,7 @@ async function synthesizeInitialProfile (corpus, { trainPairs = corpus.dialogueP
   const content = await callGemini(model, {
     contents: [{ role: 'user', parts: [{ text: promptText }] }],
     generationConfig: { temperature: 0.2, ...thinking }
-  }, { timeoutMs: 2 * 60 * 1000, purpose: 'streamerStyle', ...(flex ? { flex: true } : {}) })
+  }, { timeoutMs: 2 * 60 * 1000 + (flex ? FLEX_EXTRA_MS : 0), purpose: 'streamerStyle', ...(flex ? { flex: true } : {}) })
   return cleanProfileText(content)
 }
 
@@ -569,7 +569,7 @@ function parseSimulatedReplies (rawText) {
 // DPRF Pass 2: generates simulated replies for held-out partner prompts using ONLY the initial
 // profile, in a single batched JSON call.
 async function simulateReplies (profile, evalPairs, guildID = null) {
-  const { callGemini, resolveTaskConfig } = require('./eventDrafter')
+  const { callGemini, resolveTaskConfig, FLEX_EXTRA_MS } = require('./eventDrafter')
   const { model, thinking, flex } = await resolveTaskConfig('light', guildID)
   const promptText = prompts.render('persona/simulate', {
     profile,
@@ -599,7 +599,7 @@ async function simulateReplies (profile, evalPairs, guildID = null) {
       },
       ...thinking
     }
-  }, { timeoutMs: 2 * 60 * 1000, purpose: 'streamerStyle-simulate', ...(flex ? { flex: true } : {}) })
+  }, { timeoutMs: 2 * 60 * 1000 + (flex ? FLEX_EXTRA_MS : 0), purpose: 'streamerStyle-simulate', ...(flex ? { flex: true } : {}) })
   const raw = (content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('')
   return parseSimulatedReplies(raw)
 }
@@ -618,7 +618,7 @@ async function refineProfile (initialProfile, corpus, evalPairs, simulatedMap, g
     ].join('\n'))
   }
   if (rows.length < 2) return initialProfile
-  const { callGemini, resolveTaskConfig } = require('./eventDrafter')
+  const { callGemini, resolveTaskConfig, FLEX_EXTRA_MS } = require('./eventDrafter')
   const { model, thinking, flex } = await resolveTaskConfig('light', guildID)
   const promptText = prompts.render('persona/refine', {
     profile: initialProfile,
@@ -628,7 +628,7 @@ async function refineProfile (initialProfile, corpus, evalPairs, simulatedMap, g
   const content = await callGemini(model, {
     contents: [{ role: 'user', parts: [{ text: promptText }] }],
     generationConfig: { temperature: 0.2, ...thinking }
-  }, { timeoutMs: 2 * 60 * 1000, purpose: 'streamerStyle-refine', ...(flex ? { flex: true } : {}) })
+  }, { timeoutMs: 2 * 60 * 1000 + (flex ? FLEX_EXTRA_MS : 0), purpose: 'streamerStyle-refine', ...(flex ? { flex: true } : {}) })
   const refined = cleanProfileText(content)
   return refined.length >= 40 ? refined : initialProfile
 }

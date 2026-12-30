@@ -25,7 +25,8 @@ module.exports = {
         await reply(`このサーバーに ${all.length} 件のスラッシュコマンドを登録しました`)
         global.logger.info(`Guild set ${all.length} slash commands successfully`)
       } else if (scope === 'global') {
-        await global.bot.bulkEditCommands(commands)
+        const { bulkEditGlobalCommands } = require('../utils/syncSlashCommands')
+        await bulkEditGlobalCommands(global.bot, commands)
         await reply(`${commands.length} 件のスラッシュコマンドをグローバルに登録しました`)
         global.logger.info(`Globally set ${commands.length} slash commands successfully`)
       } else {
