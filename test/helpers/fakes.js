@@ -1340,17 +1340,18 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
     }
     return matches.sort((a, b) => b.similarity - a.similarity).slice(0, limit)
   }
-  store.hasRecentOffender = async (guildID, { days = 30, includeCrossGuild = false } = {}) => {
-    const since = Date.now() - days * 86400 * 1000
+  store.hasRecentOffender = async (guildID, { days = 30, includeCrossGuild = false, now = null } = {}) => {
+    const nowMs = now != null ? new Date(now).getTime() : Date.now()
+    const since = nowMs - days * 86400 * 1000
     for (const p of state.profiles.values()) {
       if (p.guildID === guildID) {
         if (p.status === 'restricted') return true
         if (p.status === 'banned' || p.status === 'kicked') {
-          const ref = p.statusAt ? new Date(p.statusAt).getTime() : (p.updatedAt ? new Date(p.updatedAt).getTime() : Date.now())
+          const ref = p.statusAt ? new Date(p.statusAt).getTime() : (p.updatedAt ? new Date(p.updatedAt).getTime() : nowMs)
           if (ref >= since) return true
         }
       } else if (includeCrossGuild && p.status === 'banned') {
-        const ref = p.statusAt ? new Date(p.statusAt).getTime() : (p.updatedAt ? new Date(p.updatedAt).getTime() : Date.now())
+        const ref = p.statusAt ? new Date(p.statusAt).getTime() : (p.updatedAt ? new Date(p.updatedAt).getTime() : nowMs)
         if (ref >= since) return true
       }
     }

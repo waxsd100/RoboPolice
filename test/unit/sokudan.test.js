@@ -1,5 +1,6 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
+const { fetch: undiciFetch } = require('undici')
 const sokudan = require('../../src/bot/utils/sokudan')
 const { polish } = require('../../src/bot/modules/replyPolish')
 const { draft, revise, adaptiveThinkingLevel, isRefusalReplyAsync, compactUncensoredText, r18Route, refusalKind, isR18Text } = require('../../src/bot/modules/eventDrafter')
@@ -145,7 +146,7 @@ test('Use Case 1: draft() pre-routes euphemistic R18 requests to uncensored R18 
     process.env.UNCENSORED_R18_MODEL = 'r18-uncensored'
 
     global.fetch = async (url, init) => {
-      if (String(url).startsWith(uncensoredSrv.url)) return origFetch(url, init)
+      if (String(url).startsWith(uncensoredSrv.url)) return undiciFetch(url, init)
       if (DECISIONS_PATH.test(String(url))) {
         return {
           ok: true,
@@ -316,7 +317,7 @@ test('Use Case 2b: revise() switches to uncensored R18 mode when Decisions API d
     process.env.GEMINI_STREAM = 'false'
 
     global.fetch = async (url, init) => {
-      if (String(url).startsWith(uncensoredSrv.url)) return origFetch(url, init)
+      if (String(url).startsWith(uncensoredSrv.url)) return undiciFetch(url, init)
       if (DECISIONS_PATH.test(String(url))) {
         return {
           ok: true,
@@ -449,7 +450,7 @@ test('Use Case 2b (E2E): runAgent() hands over to uncensored R18 model when Gemi
     process.env.GEMINI_STREAM = 'false'
 
     global.fetch = async (url, init) => {
-      if (String(url).startsWith(uncensoredSrv.url)) return origFetch(url, init)
+      if (String(url).startsWith(uncensoredSrv.url)) return undiciFetch(url, init)
       if (DECISIONS_PATH.test(String(url))) {
         const parsed = JSON.parse(init.body)
         if (parsed.questions.refusal) {
@@ -783,7 +784,7 @@ test('a refusal or a block goes to the uncensored model only when it may be abou
     process.env.UNCENSORED_R18_MODEL = 'r18-uncensored'
     process.env.GEMINI_STREAM = 'false'
     global.fetch = async (url, init) => {
-      if (String(url).startsWith(uncensoredSrv.url)) return origFetch(url, init)
+      if (String(url).startsWith(uncensoredSrv.url)) return undiciFetch(url, init)
       if (DECISIONS_PATH.test(String(url))) {
         const parsed = JSON.parse(init.body)
         if (parsed.questions.refusal) {
