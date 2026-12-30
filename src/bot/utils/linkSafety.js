@@ -3,7 +3,7 @@
 // bot post a link out of nowhere, and a link whose text names one site while it goes to another
 // shows where it really goes.
 
-const URL_PATTERN = /https?:\/\/(?:[^\s<>()[\]"'`]|\([^\s<>()[\]"'`]*\))+/gi
+const URL_PATTERN = /https?:\/\/(?:[^\s<>()[\]"'`\\]|\([^\s<>()[\]"'`\\]*\))+/gi
 const MASKED = /\[((?:[^[\]]|\[[^\]]*\])+)\]\(\s*(?:<(https?:\/\/[^\s<>]+)>|(https?:\/\/(?:[^\s<>()]|\([^\s<>()]*\))+))(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/gi
 // A domain written in a link's text (example.com, www.example.co.jp).
 const DOMAIN = /\b((?:[a-z0-9-]+\.)+[a-z]{2,})\b/gi
@@ -14,10 +14,28 @@ function hostOf (url) {
   try { return new URL(url).hostname.replace(/^www\./, '').toLowerCase() } catch (_) { return null }
 }
 
+function collectStrings (value, out, seen = new WeakSet()) {
+  if (typeof value === 'string') {
+    out.push(value)
+    return
+  }
+  if (!value || typeof value !== 'object') return
+  if (seen.has(value)) return
+  seen.add(value)
+  if (Array.isArray(value)) {
+    for (const item of value) collectStrings(item, out, seen)
+    return
+  }
+  for (const v of Object.values(value)) collectStrings(v, out, seen)
+}
+
 // The URLs anywhere in `sources` (strings or anything JSON can hold).
+// Strings are extracted directly instead of JSON.stringify so real newlines stay whitespace and
+// never turn into `\n...` glued onto the end of a URL.
 function urlsIn (...sources) {
-  const text = sources.map(s => typeof s === 'string' ? s : JSON.stringify(s ?? '')).join('\n')
-    .replace(/\\u0026/g, '&').replace(/\\\//g, '/')
+  const parts = []
+  for (const s of sources) collectStrings(s, parts)
+  const text = parts.join('\n').replace(/\\u0026/g, '&').replace(/\\\//g, '/')
   return new Set([...text.matchAll(URL_PATTERN)].map(m => trimUrl(m[0])))
 }
 

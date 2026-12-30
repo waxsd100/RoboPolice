@@ -146,11 +146,15 @@ function splitChatMessages (content, footer = '') {
   return chunks
 }
 
+function trustedLinkSources (contents) {
+  return Array.isArray(contents) ? contents.filter(t => t?.role !== 'model') : contents
+}
+
 // A chat reply's text with only the links that came up in the conversation (the request, what it
 // replies to, what the tools read): linkSafety.js. Links left out are logged.
 function checkedText (text, result, guild) {
   if (!text) return text
-  const { text: clean, removed } = safeLinks(text, result.conversation?.contents)
+  const { text: clean, removed } = safeLinks(text, trustedLinkSources(result.conversation?.contents))
   if (removed.length) global.logger.warn(`[INJECTION]: Left out link(s) that came from nowhere in a reply in ${guild.id}: ${removed.join(' ').slice(0, 300)}`)
   return clean
 }
@@ -164,11 +168,12 @@ const LOCAL_FIXTURE_IMAGE_RE = /^http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9._-]+$/
 function checkedImageUrls (imageUrls, result, guild) {
   if (!Array.isArray(imageUrls) || imageUrls.length === 0) return imageUrls
   const contents = result.conversation?.contents
-  const hasToolCalls = Array.isArray(contents) && contents.length > 1
+  const sources = trustedLinkSources(contents)
+  const hasToolCalls = Array.isArray(sources) && sources.length > 1
   const kept = []
   const removed = []
   for (const u of imageUrls) {
-    if (isKnownUrl(u, contents) || (!hasToolCalls && LOCAL_FIXTURE_IMAGE_RE.test(String(u || '')))) {
+    if (isKnownUrl(u, sources) || (!hasToolCalls && LOCAL_FIXTURE_IMAGE_RE.test(String(u || '')))) {
       kept.push(u)
     } else {
       removed.push(u)

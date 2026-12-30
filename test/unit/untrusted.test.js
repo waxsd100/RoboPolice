@@ -80,4 +80,22 @@ describe('safeLinks', () => {
       '[Official [discord.com]](https://evil.example/login)（行き先: evil.example）'
     )
   })
+
+  test('preserves URLs followed immediately by newlines inside nested objects (e.g. omikuji jump URLs)', () => {
+    const jumpUrl = 'https://discord.com/channels/1038835925498724372/111111/222222'
+    const nested = [{
+      role: 'user',
+      parts: [{
+        text: `状態: すでに引き済み\n前回の結果のメッセージURL: ${jumpUrl}\n前回引いたおみくじ結果:\n**第四番末吉**`
+      }]
+    }]
+    const reply = `前回の結果はこちらのメッセージから確認できるよ：\n${jumpUrl}\nちなみに結果は「第四番 末吉」だったね。`
+    const res = safeLinks(reply, nested)
+    assert.deepEqual(res.removed, [])
+    assert.equal(res.text, reply)
+
+    const rawEscaped = safeLinks('https://example.com/a&b=1', '{"url":"https:\\/\\/example.com\\/a\\u0026b=1\\nnext"}')
+    assert.deepEqual(rawEscaped.removed, [])
+    assert.equal(rawEscaped.text, 'https://example.com/a&b=1')
+  })
 })

@@ -2622,10 +2622,10 @@ describe('mention → event / forum post (integration)', () => {
       assert.equal(saved.message_url, expectedUrl)
       assert.match(saved.result, /\*\*第5番中吉\*\*/)
 
-      // 3. Second mention uses cached result (no external API hit) and safeLinks preserves the jump URL.
+      // 3. Second mention uses cached result (no external API hit) and safeLinks preserves the jump URL even when followed by a newline.
       const requests2 = installGemini([
         [call('draw_omikuji', {})],
-        [call('submit_chat_reply', { text: `もうおみくじは引いてるよ！前回の結果はこちら: ${expectedUrl}` })]
+        [call('submit_chat_reply', { text: `もうおみくじは引いてるよ！前回の結果はこちら：\n${expectedUrl}\nちなみに中吉だったね。` })]
       ])
       const geminiFetch2 = global.fetch
       global.fetch = (url, init) => (String(url).startsWith(srv.url) ? realFetch : geminiFetch2)(url, init)
@@ -2634,6 +2634,7 @@ describe('mention → event / forum post (integration)', () => {
       assert.equal(apiHits, 2, 'cached draw must not hit the external omikuji API')
       assert.match(lastToolResponses(requests2[1].body)[0].response.result, /すでに引き済み/)
       assert.ok(secondCh.replies[0].state.content.includes(expectedUrl), 'safeLinks must preserve the saved message URL')
+      assert.doesNotMatch(secondCh.replies[0].state.content, /リンクは省きました/)
     })
 
     test('Decisions API pre-routes paraphrased requests in 1 Gemini call, blocks trivia, and offers tool on borderline', async (t) => {
@@ -2720,16 +2721,18 @@ describe('mention → event / forum post (integration)', () => {
       const expectedUrl = `https://discord.com/channels/100/201/${r1.ch.replies[0].id}`
       assert.equal(saved.message_url, expectedUrl)
 
-      // 2. Second paraphrased request -> 0 Noby hits, cached URL injected, 1 Gemini call, URL preserved.
+      // 2. Second paraphrased request -> 0 Noby hits, cached URL injected, 1 Gemini call, multiline URL preserved and unknown URL stripped.
       const r2 = await runWithDecision({
         text: '<@BOT> さっきの運勢もう一回見せて',
         omikujiProb: 0.89,
-        replyText: `さっきの結果はこちらだよ: ${expectedUrl}`
+        replyText: `さっきの結果はこちらだよ：\n${expectedUrl}\nちなみに大吉だったよ！（謎リンク: https://evil.example/fake）`
       })
       assert.equal(apiHits, 1, 'already-drawn request must not hit Noby API')
       assert.equal(r2.geminiCalls.length, 1)
       assert.match(r2.geminiCalls[0].contents[0].parts[0].text, /すでに引き済み/)
       assert.ok(r2.ch.replies[0].state.content.includes(expectedUrl))
+      assert.doesNotMatch(r2.ch.replies[0].state.content, /evil\.example/)
+      assert.match(r2.ch.replies[0].state.content, /リンクは省きました/)
 
       // 3. Omikuji trivia -> 0 Noby hits and draw_omikuji tool omitted.
       const r3 = await runWithDecision({
