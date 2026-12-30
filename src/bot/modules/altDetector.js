@@ -3849,7 +3849,9 @@ async function onMessageEdit (newMessage, oldMessage = null, { at = new Date() }
   return { saved: Boolean(saved) }
 }
 
-async function onMessage (message, { now = new Date() } = {}) {
+async function onMessage (message, opts = {}) {
+  const hasCustomNow = opts?.now != null
+  const now = hasCustomNow ? (opts.now instanceof Date ? opts.now : new Date(opts.now)) : new Date()
   const guild = message?.channel?.guild
   const guildID = guild?.id || message?.guildID
   if (!guildID || !message?.author?.id || message.author.bot) return { checked: false }
@@ -3952,7 +3954,7 @@ async function onMessage (message, { now = new Date() } = {}) {
   // automatic behavioral checks when the server (or another server) has a recent offender.
   if (isOlderMember) {
     const hasOffender = typeof altDB.hasRecentOffender === 'function'
-      ? await altDB.hasRecentOffender(guildID, { days: 30, includeCrossGuild: isCrossGuildAltEnabled() }).catch(() => false)
+      ? await altDB.hasRecentOffender(guildID, { days: 30, includeCrossGuild: isCrossGuildAltEnabled(), ...(hasCustomNow ? { now } : {}) }).catch(() => false)
       : false
     if (!hasOffender) return { checked: false }
   }
@@ -3967,7 +3969,7 @@ async function onMessage (message, { now = new Date() } = {}) {
     if (joinedAgeMs > watchMs) {
       effectiveOlderMember = true
       const hasOffender = typeof altDB.hasRecentOffender === 'function'
-        ? await altDB.hasRecentOffender(guildID, { days: 30, includeCrossGuild: isCrossGuildAltEnabled() }).catch(() => false)
+        ? await altDB.hasRecentOffender(guildID, { days: 30, includeCrossGuild: isCrossGuildAltEnabled(), ...(hasCustomNow ? { now } : {}) }).catch(() => false)
         : false
       if (!hasOffender || !SLEEPER_CHECK_MILESTONES.includes(entry.count)) return { checked: false }
     }

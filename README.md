@@ -351,6 +351,7 @@ rm robopolice-key.json
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_AI_GATEWAY_ID`, `CLOUDFLARE_AI_GATEWAY_TOKEN`, `CLOUDFLARE_AI_GATEWAY_BYOK_ALIAS`, `GEMINI_API_KEY` | 任意。AI 機能を使う際の Cloudflare AI Gateway 接続情報および Gemini API キー（BYOK 未使用時）。 |
 | `GEMINI_MODEL` | 任意。メインで使用する Gemini モデル（既定 `gemini-3.8-flash`。サーバー単位では `%replymodel` または Web コンソールで変更可）。 |
 | `YOUTUBE_API_KEY` | 任意。YouTube チャンネル同期・配信イベント自動登録・動画要約に使う YouTube Data API v3 キー。 |
+| `OMIKUJI_API_URL`, `OMIKUJI_API_KEY` | 任意。メンションでおみくじを引く Cotogoto Noby API のエンドポイント（既定 `https://app.cotogoto.ai/webapi/noby.json`）と API キー。未設定時はツールが無効になります（1サーバーにつき1人1回まで）。 |
 | `MESSAGE_EMBEDDINGS`, `SERVER_LORE` | 任意（既定オフ）。`true` でメッセージの意味ベクトル化・サーバー固有知識の自動学習を有効化します。 |
 | `ALT_DETECTION`, `CROSS_GUILD_BAN_ALERT` | 任意（既定有効）。`false` にするとサブ垢自動検知・他サーバーBAN警告／類似検知をグローバルに無効化します。 |
 | `WEB_DASHBOARD`, `PORT` / `WEB_PORT` | 任意（既定有効・ポート `8080`）。`WEB_DASHBOARD=false` で内蔵 Web 管理コンソールを無効化します。前段は Cloudflare Access で保護してください。 |

@@ -1166,4 +1166,54 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
       assert.deepEqual(await q("SELECT id FROM alt_message_snapshots WHERE guild_id = 'g_alt'"), [], 'deleting guild cascades alt_message_snapshots')
     })
   })
+
+  describe('omikuji draws', () => {
+    test('stores one draw per guild and user, keeping the original on duplicate save', async () => {
+      const storePath = require.resolve('../../src/db/interfaces/postgres/omikuji')
+      delete require.cache[storePath]
+      const omikujiStore = require(storePath)
+      const { createGuild } = require('../../src/db/interfaces/postgres/create')
+      await createGuild({ id: 'g_omi_1', ownerID: 'o1' })
+      await createGuild({ id: 'g_omi_2', ownerID: 'o1' })
+
+      assert.equal(await omikujiStore.getDraw('g_omi_1', 'u1'), null)
+      const first = await omikujiStore.saveDraw({
+        guildID: 'g_omi_1',
+        userID: 'u1',
+        result: '**第1番大吉**\n\n最高の一日。',
+        messageUrl: 'https://discord.com/channels/g_omi_1/c1/m1'
+      })
+      assert.equal(first.saved, true)
+      assert.equal(first.draw.result, '**第1番大吉**\n\n最高の一日。')
+      assert.equal(first.draw.message_url, 'https://discord.com/channels/g_omi_1/c1/m1')
+
+      const dup = await omikujiStore.saveDraw({
+        guildID: 'g_omi_1',
+        userID: 'u1',
+        result: '**第2番凶**',
+        messageUrl: 'https://discord.com/channels/g_omi_1/c1/m2'
+      })
+      assert.equal(dup.saved, false)
+      assert.equal(dup.draw.result, '**第1番大吉**\n\n最高の一日。')
+      assert.equal(dup.draw.message_url, 'https://discord.com/channels/g_omi_1/c1/m1')
+
+      const otherUser = await omikujiStore.saveDraw({
+        guildID: 'g_omi_1',
+        userID: 'u2',
+        result: '**第3番中吉**',
+        messageUrl: 'https://discord.com/channels/g_omi_1/c1/m3'
+      })
+      assert.equal(otherUser.saved, true)
+
+      const otherGuild = await omikujiStore.saveDraw({
+        guildID: 'g_omi_2',
+        userID: 'u1',
+        result: '**第4番小吉**',
+        messageUrl: 'https://discord.com/channels/g_omi_2/c1/m4'
+      })
+      assert.equal(otherGuild.saved, true)
+
+      await q("DELETE FROM guilds WHERE id IN ('g_omi_1', 'g_omi_2')")
+    })
+  })
 })

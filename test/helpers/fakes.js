@@ -5,7 +5,7 @@ const http = require('http')
 process.env.AES_KEY = process.env.AES_KEY || 'test-aes-key'
 // The knowledge features have defaults for the real community (knowledgeDefaults.js); tests turn
 // them off unless they set one. Decisions API is likewise off in tests unless a test turns it on.
-for (const name of ['WIKI_URLS', 'TWITTER_ACCOUNTS', 'DISCORD_KNOWLEDGE_USERS', 'KNOWLEDGE_TOPICS', 'KNOWLEDGE_URLS', 'YOUTUBE_CHANNELS', 'YOUTUBE_API_KEY', 'TWITCH_CHANNELS', 'STEAM_ACCOUNTS']) process.env[name] ??= ''
+for (const name of ['WIKI_URLS', 'TWITTER_ACCOUNTS', 'DISCORD_KNOWLEDGE_USERS', 'KNOWLEDGE_TOPICS', 'KNOWLEDGE_URLS', 'YOUTUBE_CHANNELS', 'YOUTUBE_API_KEY', 'TWITCH_CHANNELS', 'STEAM_ACCOUNTS', 'OMIKUJI_API_URL', 'OMIKUJI_API_KEY']) process.env[name] ??= ''
 process.env.GEMINI_DECISION_API ??= 'false'
 global.logger = global.logger || { info () {}, warn () {}, error () {}, debug () {}, startup () {}, fatal () {} }
 global.webhook = global.webhook || { generic () {}, warn () {}, error () {}, fatal () {} }
@@ -1340,17 +1340,18 @@ function installAltDetectionStore ({ enabled = {}, profiles = [], messages = [],
     }
     return matches.sort((a, b) => b.similarity - a.similarity).slice(0, limit)
   }
-  store.hasRecentOffender = async (guildID, { days = 30, includeCrossGuild = false } = {}) => {
-    const since = Date.now() - days * 86400 * 1000
+  store.hasRecentOffender = async (guildID, { days = 30, includeCrossGuild = false, now = null } = {}) => {
+    const nowMs = now != null ? new Date(now).getTime() : Date.now()
+    const since = nowMs - days * 86400 * 1000
     for (const p of state.profiles.values()) {
       if (p.guildID === guildID) {
         if (p.status === 'restricted') return true
         if (p.status === 'banned' || p.status === 'kicked') {
-          const ref = p.statusAt ? new Date(p.statusAt).getTime() : (p.updatedAt ? new Date(p.updatedAt).getTime() : Date.now())
+          const ref = p.statusAt ? new Date(p.statusAt).getTime() : (p.updatedAt ? new Date(p.updatedAt).getTime() : nowMs)
           if (ref >= since) return true
         }
       } else if (includeCrossGuild && p.status === 'banned') {
-        const ref = p.statusAt ? new Date(p.statusAt).getTime() : (p.updatedAt ? new Date(p.updatedAt).getTime() : Date.now())
+        const ref = p.statusAt ? new Date(p.statusAt).getTime() : (p.updatedAt ? new Date(p.updatedAt).getTime() : nowMs)
         if (ref >= since) return true
       }
     }
@@ -1543,6 +1544,41 @@ function installSecurityShieldStore (initialByGuild = {}) {
 }
 installSecurityShieldStore()
 
+// Replaces the omikuji draw store (omikuji.js) with an in-memory one so no unit/integration test
+// reaches Postgres unless restoreOmikujiStore() is called.
+const realOmikujiStore = { ...require('../../src/db/interfaces/postgres/omikuji') }
+function restoreOmikujiStore () {
+  Object.assign(require('../../src/db/interfaces/postgres/omikuji'), realOmikujiStore)
+}
+function installOmikujiStore ({ draws = {} } = {}) {
+  const store = require('../../src/db/interfaces/postgres/omikuji')
+  const map = new Map()
+  for (const [k, v] of Object.entries(draws || {})) {
+    map.set(k, { ...v })
+  }
+  store.getDraw = async (guildID, userID) => {
+    const row = map.get(`${guildID}:${userID}`)
+    return row ? { ...row } : null
+  }
+  store.saveDraw = async ({ guildID, userID, result, messageUrl }) => {
+    const key = `${guildID}:${userID}`
+    if (map.has(key)) {
+      return { saved: false, draw: { ...map.get(key) } }
+    }
+    const row = {
+      guild_id: String(guildID),
+      user_id: String(userID),
+      result: String(result),
+      message_url: String(messageUrl),
+      drawn_at: new Date()
+    }
+    map.set(key, row)
+    return { saved: true, draw: { ...row } }
+  }
+  return map
+}
+installOmikujiStore()
+
 module.exports.installEmbeddingModel = installEmbeddingModel
 module.exports.installReplyLengthStore = installReplyLengthStore
 module.exports.installMentionLogStore = installMentionLogStore
@@ -1554,3 +1590,5 @@ module.exports.installTokenBombStore = installTokenBombStore
 module.exports.restoreTokenBombStore = restoreTokenBombStore
 module.exports.installSecurityShieldStore = installSecurityShieldStore
 module.exports.restoreSecurityShieldStore = restoreSecurityShieldStore
+module.exports.installOmikujiStore = installOmikujiStore
+module.exports.restoreOmikujiStore = restoreOmikujiStore
