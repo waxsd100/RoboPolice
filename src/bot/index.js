@@ -10,15 +10,18 @@ if (!cluster.isWorker && !process.env.BOT_TOKEN) {
 }
 
 // How long a worker holds the Redis lock while its shards identify, so workers connect one at a time.
-const CONNECT_LOCK_TTL_MS = 2000
+const CONNECT_LOCK_TTL_MS = 15000
 
 function connect () {
+  const acquiredAt = Date.now()
   redisLock.lock('loggerinit', CONNECT_LOCK_TTL_MS).then(function (lock) {
     global.logger.startup(`Shards ${cluster.worker.rangeForShard} have obtained a lock and are connecting now.`)
     global.bot.connect()
     global.bot.once('ready', () => {
       lock.unlock().catch(function () {
-        global.logger.warn(cluster.worker.rangeForShard + ' could not unlock, waiting')
+        if (Date.now() - acquiredAt < CONNECT_LOCK_TTL_MS) {
+          global.logger.warn(cluster.worker.rangeForShard + ' could not unlock, waiting')
+        }
       })
     })
   }).catch(e => {

@@ -9,7 +9,7 @@
 // its sources, and the model is told not to state it as certain.
 const prompts = require('../utils/prompts')
 const { knowledgeSetting } = require('../utils/knowledgeDefaults')
-const { callGemini, resolveTaskConfig } = require('./eventDrafter')
+const { callGemini, resolveTaskConfig, FLEX_EXTRA_MS } = require('./eventDrafter')
 const { isGatewayConfigured } = require('../utils/aiGateway')
 const { withoutCharCount } = require('../utils/textClean')
 const urlFetcher = require('../utils/urlFetcher')
@@ -79,7 +79,7 @@ async function lookUp (topic, now = new Date(), { guildID = null } = {}) {
     contents: [{ role: 'user', parts: [{ text: prompt(topic, now) }] }],
     tools: [{ google_search: {} }],
     generationConfig: { temperature: 0.2, ...thinking }
-  }, { timeoutMs: TIMEOUT_MS, purpose: 'webKnowledge', ...(flex ? { flex: true } : {}) }))
+  }, { timeoutMs: TIMEOUT_MS + (flex ? FLEX_EXTRA_MS : 0), purpose: 'webKnowledge', ...(flex ? { flex: true } : {}) }))
   const text = withoutCharCount(content.parts.map(p => p.text || '').join('').trim())
   if (!text) throw new Error(`nothing found about ${topic}`)
   const title = `「${nameOf(topic)}」について（Web 検索で調べたもの、${dayOf(now)} 時点）`

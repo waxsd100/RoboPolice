@@ -497,7 +497,13 @@ function createTools ({ guild, member, originChannel = null, enforceUrlProvenanc
       if (!omikujiToolOffered) {
         throw new Error('このBOTではおみくじ機能が設定されていません')
       }
-      return (await resolveOmikuji()).text
+      try {
+        return (await resolveOmikuji()).text
+      } catch (e) {
+        const logMsg = e?.detail ? `${e.message} (${e.detail})` : e.message
+        global.logger?.warn?.(`[OMIKUJI]: Failed to draw omikuji in ${guild?.id}: ${logMsg}`)
+        throw e
+      }
     }
   }
 
@@ -537,7 +543,8 @@ function createTools ({ guild, member, originChannel = null, enforceUrlProvenanc
       allowUrlsFrom(res.text)
       return res
     } catch (e) {
-      global.logger?.warn?.(`[OMIKUJI]: Failed to prepare omikuji in ${guild?.id}: ${e.message}`)
+      const logMsg = e?.detail ? `${e.message} (${e.detail})` : e.message
+      global.logger?.warn?.(`[OMIKUJI]: Failed to prepare omikuji in ${guild?.id}: ${logMsg}`)
       return {
         status: 'error',
         text: `状態: 取得失敗\n理由: ${e.message}`

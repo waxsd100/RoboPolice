@@ -16,13 +16,23 @@ const knowledgeStore = require('../../db/interfaces/postgres/xKnowledge')
 const store = require('../../db/interfaces/postgres/xPosts')
 
 const API = 'https://api.fxtwitter.com/2/profile'
+const V1_API = 'https://api.fxtwitter.com'
 const DEFAULT_REFRESH_HOURS = 6
 const DEFAULT_MAX_PAGES = 100
 const DELAY_MS = 2000
 const MAX_PART = 1500
 const TIMEOUT_MS = 20 * 1000
+const FAILURE_RETRIES = 3
+const QUARTER_HOUR_MS = 15 * 60 * 1000
+const QUARTER_OFFSET_MS = 30 * 1000
+const MIN_RETRY_DELAY_MS = 60 * 1000
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const resolvedIds = new Map()
+
+function clearIdCache () {
+  resolvedIds.clear()
+}
 
 function accounts () {
   return String(knowledgeSetting('TWITTER_ACCOUNTS')).split(',').map(s => s.trim().replace(/^@/, '')).filter(a => /^\w{1,15}$/.test(a))
@@ -54,6 +64,30 @@ async function getJSON (url, { fetchImpl = fetch, wait = sleep } = {}) {
     }
   }
   throw last
+}
+
+function timelineUrl (target, { cursor = null, withReplies = false } = {}) {
+  const params = []
+  if (withReplies) params.push('with_replies=true')
+  if (cursor) params.push(`cursor=${encodeURIComponent(cursor)}`)
+  return `${API}/${target}/statuses${params.length ? `?${params.join('&')}` : ''}`
+}
+
+// FxTwitter's v2 handle lookup intermittently fails with HTTP 404 when X's shared guest session is
+// rate-limited, while the v1 profile endpoint still returns the numeric rest_id which v2 accepts
+// as `id:<rest_id>`.
+async function resolveUserId (account, { fetchJSON = getJSON, idCache = resolvedIds } = {}) {
+  const key = account.toLowerCase()
+  if (idCache.has(key)) return idCache.get(key)
+  try {
+    const data = await fetchJSON(`${V1_API}/${encodeURIComponent(account)}`)
+    const id = String(data?.user?.id || '').trim()
+    if (/^\d+$/.test(id)) {
+      idCache.set(key, id)
+      return id
+    }
+  } catch (_) {}
+  return null
 }
 
 // A post as stored, or null for a repost of someone else's.
@@ -101,12 +135,53 @@ function profilePage (account, author) {
   }
 }
 
+async function fetchFirstPage (account, { fetchJSON = getJSON, idCache = resolvedIds } = {}) {
+  const key = account.toLowerCase()
+  const cachedId = idCache.get(key)
+  let target = cachedId ? `id:${cachedId}` : encodeURIComponent(account)
+  let lastErr
+  try {
+    return { data: await fetchJSON(timelineUrl(target)), target, withReplies: false }
+  } catch (e) {
+    lastErr = e
+  }
+
+  if (!cachedId) {
+    const numericId = await resolveUserId(account, { fetchJSON, idCache })
+    if (numericId) {
+      target = `id:${numericId}`
+      try {
+        return { data: await fetchJSON(timelineUrl(target)), target, withReplies: false }
+      } catch (e) {
+        lastErr = e
+      }
+    }
+  }
+
+  // Fallback to with_replies=true, which hits X's UserTweetsAndReplies query path when UserTweets fails.
+  try {
+    return { data: await fetchJSON(timelineUrl(target, { withReplies: true })), target, withReplies: true }
+  } catch (e) {
+    throw lastErr || e
+  }
+}
+
 // The account's posts, newest first, until `known` posts or `maxPages` pages.
-async function readTimeline (account, { known = new Set(), maxPages = setting('TWITTER_MAX_PAGES', DEFAULT_MAX_PAGES), fetchJSON = getJSON, delay = DELAY_MS } = {}) {
+async function readTimeline (account, { known = new Set(), maxPages = setting('TWITTER_MAX_PAGES', DEFAULT_MAX_PAGES), fetchJSON = getJSON, delay = DELAY_MS, idCache = resolvedIds } = {}) {
   const posts = []
   let cursor = null
+  let target = encodeURIComponent(account)
+  let withReplies = false
   for (let page = 0; page < maxPages; page++) {
-    const data = await fetchJSON(`${API}/${encodeURIComponent(account)}/statuses${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`)
+    let data
+    if (page === 0) {
+      const first = await fetchFirstPage(account, { fetchJSON, idCache })
+      data = first.data
+      target = first.target
+      withReplies = first.withReplies
+    } else {
+      data = await fetchJSON(timelineUrl(target, { cursor, withReplies }))
+    }
     const results = data.results || []
     const own = results.map(t => toPost(t, account)).filter(Boolean)
     posts.push(...own.filter(p => !known.has(p.id)))
@@ -141,6 +216,14 @@ function monthSections (account, month, posts) {
     title: `@${account} のポスト（${year}年${Number(m)}月）`,
     sections: sections.map((s, i) => ({ heading: `${year}年${Number(m)}月 ${i + 1}`, text: s.join('\n'), images: [] }))
   }
+}
+
+// Delay until the next :00:30 / :15:30 / :30:30 / :45:30 window, when FxTwitter's upstream
+// 15-minute quota resets (at least MIN_RETRY_DELAY_MS).
+function nextQuarterHourDelayMs (now = Date.now()) {
+  const next = Math.ceil((now - QUARTER_OFFSET_MS) / QUARTER_HOUR_MS) * QUARTER_HOUR_MS + QUARTER_OFFSET_MS
+  const delta = next - now
+  return delta >= MIN_RETRY_DELAY_MS ? delta : delta + QUARTER_HOUR_MS
 }
 
 // Reads new posts of every account and writes the months they are in. Resolves to how many were new.
@@ -179,8 +262,24 @@ async function refresh ({ fetchJSON } = {}) {
 function startTwitter () {
   if (!enabled()) return null
   global.logger.startup(`[X]: Reading the posts of ${accounts().map(a => `@${a}`).join(', ')} as knowledge.`)
-  refresh()
-  return setInterval(() => refresh(), setting('TWITTER_REFRESH_HOURS', DEFAULT_REFRESH_HOURS) * 3600 * 1000)
+  let retryTimer = null
+  const clearRetry = () => {
+    if (retryTimer) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
+  }
+  const runWithRetry = (retriesLeft = FAILURE_RETRIES) => {
+    clearRetry()
+    refresh().then(res => {
+      if (res === null && enabled() && retriesLeft > 0) {
+        retryTimer = setTimeout(() => runWithRetry(retriesLeft - 1), nextQuarterHourDelayMs())
+        retryTimer.unref?.()
+      }
+    }).catch(() => {})
+  }
+  runWithRetry()
+  return setInterval(() => runWithRetry(), setting('TWITTER_REFRESH_HOURS', DEFAULT_REFRESH_HOURS) * 3600 * 1000)
 }
 
-module.exports = { startTwitter, refresh, readTimeline, getJSON, toPost, profilePage, monthSections, accounts, enabled }
+module.exports = { startTwitter, refresh, readTimeline, getJSON, toPost, profilePage, monthSections, accounts, enabled, resolveUserId, clearIdCache, nextQuarterHourDelayMs }

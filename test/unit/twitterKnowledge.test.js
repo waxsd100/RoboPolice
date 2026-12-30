@@ -6,7 +6,10 @@ const store = require('../../src/db/interfaces/postgres/xPosts')
 const knowledgeStore = require('../../src/db/interfaces/postgres/xKnowledge')
 const x = require('../../src/bot/modules/twitterKnowledge')
 
-afterEach(() => { process.env.TWITTER_ACCOUNTS = '' })
+afterEach(() => {
+  process.env.TWITTER_ACCOUNTS = ''
+  x.clearIdCache()
+})
 
 const tweet = (id, text, extra = {}) => ({
   id,
@@ -85,5 +88,59 @@ describe('getJSON', () => {
     calls = 0
     await assert.rejects(x.getJSON('u', { wait: async () => {}, fetchImpl: async () => { calls++; return { ok: false, status: 503 } } }), /HTTP 503/)
     assert.equal(calls, 3)
+  })
+})
+
+describe('upstream 404/500 resilience', () => {
+  test('falls back to v1 numeric user ID when handle lookup returns 404 and reuses id: for pagination', async () => {
+    const urls = []
+    const fetchJSON = async url => {
+      urls.push(url)
+      if (url === 'https://api.fxtwitter.com/2/profile/nobamangames/statuses') {
+        throw new Error(`FxTwitter ${url}: HTTP 404`)
+      }
+      if (url === 'https://api.fxtwitter.com/nobamangames') {
+        return { code: 200, user: { id: '1013687325488865280', screen_name: 'nobamangames' } }
+      }
+      if (url === 'https://api.fxtwitter.com/2/profile/id:1013687325488865280/statuses') {
+        return { results: [tweet('20', '最新')], cursor: { bottom: 'c1' } }
+      }
+      if (url === 'https://api.fxtwitter.com/2/profile/id:1013687325488865280/statuses?cursor=c1') {
+        return { results: [tweet('19', '次')], cursor: {} }
+      }
+      throw new Error(`unexpected ${url}`)
+    }
+    const posts = await x.readTimeline('nobamangames', { delay: 0, fetchJSON })
+    assert.deepEqual(posts.map(p => p.id), ['20', '19'])
+    assert.deepEqual(urls, [
+      'https://api.fxtwitter.com/2/profile/nobamangames/statuses',
+      'https://api.fxtwitter.com/nobamangames',
+      'https://api.fxtwitter.com/2/profile/id:1013687325488865280/statuses',
+      'https://api.fxtwitter.com/2/profile/id:1013687325488865280/statuses?cursor=c1'
+    ])
+  })
+
+  test('falls back to with_replies=true when default statuses endpoint fails', async () => {
+    const urls = []
+    const fetchJSON = async url => {
+      urls.push(url)
+      if (url === 'https://api.fxtwitter.com/2/profile/nobamangames/statuses?with_replies=true') {
+        return { results: [tweet('30', '返信付き')], cursor: {} }
+      }
+      throw new Error(`FxTwitter ${url}: HTTP 500`)
+    }
+    const posts = await x.readTimeline('nobamangames', { delay: 0, fetchJSON })
+    assert.deepEqual(posts.map(p => p.id), ['30'])
+    assert.deepEqual(urls, [
+      'https://api.fxtwitter.com/2/profile/nobamangames/statuses',
+      'https://api.fxtwitter.com/nobamangames',
+      'https://api.fxtwitter.com/2/profile/nobamangames/statuses?with_replies=true'
+    ])
+  })
+
+  test('nextQuarterHourDelayMs targets the next :00/:15/:30/:45 + 30s window with at least 1 minute delay', () => {
+    assert.equal(x.nextQuarterHourDelayMs(Date.parse('2026-12-30T18:39:05Z')), 6 * 60 * 1000 + 25 * 1000)
+    assert.equal(x.nextQuarterHourDelayMs(Date.parse('2026-12-30T18:45:00Z')), 15 * 60 * 1000 + 30 * 1000)
+    assert.equal(x.nextQuarterHourDelayMs(Date.parse('2026-12-30T18:45:31Z')), 14 * 60 * 1000 + 59 * 1000)
   })
 })

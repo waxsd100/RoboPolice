@@ -9,7 +9,7 @@
 const prompts = require('../utils/prompts')
 const store = require('../../db/interfaces/postgres/emojis')
 const urlFetcher = require('../utils/urlFetcher')
-const { callGemini, resolveTaskConfig } = require('./eventDrafter')
+const { callGemini, resolveTaskConfig, FLEX_EXTRA_MS } = require('./eventDrafter')
 const { embed, model } = require('../utils/embeddings')
 const { isGatewayConfigured } = require('../utils/aiGateway')
 const { withoutCharCount } = require('../utils/textClean')
@@ -94,7 +94,7 @@ async function describeEmoji (emoji, context = {}) {
     contents: [{ role: 'user', parts }],
     // Fewer tokens per image: emojis and the pictures they are compared with are small.
     generationConfig: { temperature: 0.2, mediaResolution: 'MEDIA_RESOLUTION_LOW', ...thinking }
-  }, { timeoutMs: 60 * 1000, purpose: 'emoji', ...(flex ? { flex: true } : {}) })
+  }, { timeoutMs: 60 * 1000 + (flex ? FLEX_EXTRA_MS : 0), purpose: 'emoji', ...(flex ? { flex: true } : {}) })
   const text = withoutCharCount(content.parts.map(p => p.text || '').join('').replace(/\s+/g, ' ').trim())
   if (!text) throw new Error('Gemini returned no description')
   return text.slice(0, MAX_DESCRIPTION)

@@ -57,6 +57,51 @@ test('syncGlobalSlashCommands registers on fresh setup, skips when unchanged, an
   assert.equal(bulkCalls, 2)
 })
 
+test('syncGlobalSlashCommands preserves Discord PRIMARY_ENTRY_POINT (type 4) commands on diff and bulk update', async () => {
+  const entryPoint = {
+    id: '999999',
+    application_id: 'APP1',
+    version: '12345',
+    name: 'launch',
+    description: 'Launch Activity',
+    type: 4,
+    handler: 2,
+    integration_types: [0, 1],
+    contexts: [0, 1, 2]
+  }
+  let bulkCalls = 0
+  let stored = [entryPoint]
+  const fakeBot = {
+    getCommands: async () => stored,
+    bulkEditCommands: async next => {
+      if (!next.some(c => c.type === 4 && c.name === 'launch')) {
+        throw new Error('You cannot remove this app\'s Entry Point command in a bulk update operation.')
+      }
+      bulkCalls++
+      stored = JSON.parse(JSON.stringify(next))
+    }
+  }
+
+  assert.equal(await syncGlobalSlashCommands(fakeBot), true)
+  assert.equal(bulkCalls, 1)
+  assert.equal(stored.length, commands.length + 1)
+  const kept = stored.find(c => c.type === 4)
+  assert.equal(kept.id, '999999')
+  assert.equal(kept.handler, 2)
+  assert.equal(kept.application_id, undefined)
+  assert.equal(kept.version, undefined)
+
+  // Already in sync even with the Entry Point command present -> no PUT call
+  assert.equal(await syncGlobalSlashCommands(fakeBot), false)
+  assert.equal(bulkCalls, 1)
+
+  // Updating a slash command keeps the Entry Point command intact
+  stored[0].description = 'stale'
+  assert.equal(await syncGlobalSlashCommands(fakeBot), true)
+  assert.equal(bulkCalls, 2)
+  assert.ok(stored.some(c => c.type === 4 && c.name === 'launch'))
+})
+
 test('interactionCreate gives ephemeral feedback on expired or unauthorized component clicks and localizes missing permissions', async () => {
   const interactionCreate = require('../../src/bot/events/interactionCreate')
   global.bot = {
@@ -292,4 +337,18 @@ test('/help guide:assistant and /invite full-feature link buttons render cleanly
   const linkButtons = inviteMsg.components[0].components
   assert.equal(linkButtons.length, 3)
   assert.ok(linkButtons[0].url.includes('permissions=318364830896'))
+})
+
+test('Eris warn handler suppresses Invalid session and Discord Server Hub (type 20) warnings while forwarding others', (t) => {
+  const warnHandler = require('../../src/bot/events/warn')
+  const warned = t.mock.method(global.logger, 'warn', () => {})
+
+  warnHandler.handle('Invalid session')
+  warnHandler.handle(new Error('Unknown guild channel type: 20\n{"type":20,"name":"server-hub"}'))
+  warnHandler.handle('Unknown guild channel type: 20')
+  assert.equal(warned.mock.callCount(), 0)
+
+  warnHandler.handle(new Error('Unknown guild channel type: 99'))
+  assert.equal(warned.mock.callCount(), 1)
+  assert.match(warned.mock.calls[0].arguments[0], /Unknown guild channel type: 99/)
 })

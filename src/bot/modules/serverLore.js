@@ -19,7 +19,7 @@ const prompts = require('../utils/prompts')
 const crypto = require('crypto')
 const { embed, model } = require('../utils/embeddings')
 const { isGatewayConfigured } = require('../utils/aiGateway')
-const { callGemini, resolveTaskConfig } = require('./eventDrafter')
+const { callGemini, resolveTaskConfig, FLEX_EXTRA_MS } = require('./eventDrafter')
 const { withoutCharCount } = require('../utils/textClean')
 const { looksLikeInjection } = require('../utils/untrusted')
 const { mentionsMinor, isUnsafeMinorContent, sanitizeUntrustedLines, MIN_MINOR_RELATED_SCORE, MAX_MINOR_RELATED_ITEMS } = require('../utils/minorSafety')
@@ -155,7 +155,7 @@ async function generate (text, config, guildID = null) {
   const content = await callGemini(m, {
     contents: [{ role: 'user', parts: [{ text }] }],
     generationConfig: { ...config, ...thinking }
-  }, { timeoutMs: 2 * 60 * 1000, purpose: 'serverLore', ...(flex ? { flex: true } : {}) })
+  }, { timeoutMs: 2 * 60 * 1000 + (flex ? FLEX_EXTRA_MS : 0), purpose: 'serverLore', ...(flex ? { flex: true } : {}) })
   return content.parts.map(p => p.text || '').join('')
 }
 

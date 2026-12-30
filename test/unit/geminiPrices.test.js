@@ -52,3 +52,16 @@ test('latest Gemini 4, Decisions API, and Nano Banana 2.1 models have accurate p
   const imgMeta = { promptTokenCount: 100, candidatesTokenCount: 1300, candidatesTokensDetails: [{ modality: 'TEXT', tokenCount: 10 }, { modality: 'IMAGE', tokenCount: 1290 }] }
   assert.equal(usdOf(imgMeta, 'gemini-nano-banana-2.1', { now: nov }), (150 + 75 + 38700) / 1e6)
 })
+
+test('embedding models have listed prices and do not warn or fall back to reply model', (t) => {
+  const { EMBEDDING_MODELS } = require('../../src/bot/utils/replyOptions')
+  const warned = t.mock.method(global.logger, 'warn', () => {})
+  const now = new Date('2026-12-30T00:00:00Z')
+  assert.deepEqual(priceOf('gemini-embedding-2', now), { input: 0.2, cached: 0.2, output: 0, imageOutput: 0 })
+  assert.deepEqual(priceOf('gemini-embedding-2-preview', now), { input: 0.2, cached: 0.2, output: 0, imageOutput: 0 })
+  assert.deepEqual(priceOf('gemini-embedding-001', now), { input: 0.15, cached: 0.15, output: 0, imageOutput: 0 })
+  assert.equal(usdOf({ promptTokenCount: 1e6 }, 'gemini-embedding-2', { now }), 0.2)
+  assert.equal(usdOf({ promptTokenCount: 1e6 }, 'gemini-embedding-001', { now }), 0.15)
+  for (const model of EMBEDDING_MODELS) priceOf(model, now)
+  assert.equal(warned.mock.callCount(), 0)
+})

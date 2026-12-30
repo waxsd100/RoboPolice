@@ -64,6 +64,37 @@ function formatOmikuji (text) {
     .trim()
 }
 
+function sanitizeDetail (value, secret) {
+  let out = String(value ?? '').replace(/\s+/g, ' ').trim()
+  if (secret) {
+    out = out.split(secret).join('[REDACTED]')
+    const encoded = encodeURIComponent(secret)
+    if (encoded && encoded !== secret) out = out.split(encoded).join('[REDACTED]')
+  }
+  return out.slice(0, 200)
+}
+
+function extractApiError (data, secret) {
+  if (!data || typeof data !== 'object') return null
+  if (Array.isArray(data.errors) && data.errors.length > 0) {
+    const first = data.errors[0]
+    if (first && typeof first === 'object') {
+      const code = first.code !== undefined && first.code !== null && first.code !== '' ? Number(first.code) : null
+      const msg = sanitizeDetail(first.message || first.error || '', secret)
+      return { code: Number.isFinite(code) ? code : (first.code ?? null), message: msg }
+    }
+    return { code: null, message: sanitizeDetail(first, secret) }
+  }
+  if (data.error) {
+    if (typeof data.error === 'object') {
+      const code = data.error.code !== undefined && data.error.code !== null && data.error.code !== '' ? Number(data.error.code) : null
+      return { code: Number.isFinite(code) ? code : (data.error.code ?? null), message: sanitizeDetail(data.error.message || '', secret) }
+    }
+    return { code: null, message: sanitizeDetail(data.error, secret) }
+  }
+  return null
+}
+
 async function fetchOmikuji ({ fetchImpl = global.fetch, timeoutMs = TIMEOUT_MS } = {}) {
   const key = apiKey()
   if (!key) throw new Error('おみくじ API が設定されていないため引けません')
@@ -96,9 +127,29 @@ async function fetchOmikuji ({ fetchImpl = global.fetch, timeoutMs = TIMEOUT_MS 
     throw new Error('おみくじ API の応答を解析できませんでした')
   }
 
+  // Cotogoto Noby API returns application-level errors (e.g. code 20 Invalid or expired token)
+  // with HTTP 200 and an `errors` array rather than a non-2xx HTTP status.
+  const apiErr = extractApiError(data, key)
+  if (apiErr) {
+    let msg = 'おみくじ API がエラーを返しました'
+    if (apiErr.code === 20) msg = 'おみくじ API の認証に失敗しました（APIキーが無効または期限切れです）'
+    else if (apiErr.code === 21) msg = 'おみくじ API の利用上限に達しました。しばらく時間をおいてお試しください'
+    else if (apiErr.code === 10) msg = 'おみくじ API のリクエストパラメータが不足しています'
+    const err = new Error(msg)
+    const parts = []
+    if (apiErr.code !== null && apiErr.code !== undefined) parts.push(`code=${apiErr.code}`)
+    if (apiErr.message) parts.push(apiErr.message)
+    if (parts.length) err.detail = parts.join(': ')
+    if (apiErr.code !== null && apiErr.code !== undefined) err.apiCode = apiErr.code
+    throw err
+  }
+
   const raw = typeof data?.text === 'string' ? data.text.trim() : ''
   if (!raw) {
-    throw new Error('おみくじ API から有効な結果を取得できませんでした')
+    const err = new Error('おみくじ API から有効な結果を取得できませんでした')
+    const keys = data && typeof data === 'object' ? Object.keys(data).slice(0, 10) : []
+    err.detail = `keys=${keys.join(',') || 'none'}`
+    throw err
   }
   return { raw, formatted: formatOmikuji(raw) }
 }
