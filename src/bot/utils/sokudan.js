@@ -17,6 +17,7 @@ const DEFAULT_GEMINI_DECISION_MODEL = 'gemini-decision-1'
 const DECISION_RETRY_AFTER_MS = 5 * 60 * 1000
 const DEFAULT_BOOL_THRESHOLD = 0.35
 const DEFAULT_R18_THRESHOLD = 0.55
+const DEFAULT_OMIKUJI_THRESHOLD = 0.5
 const DEFAULT_REFUSAL_THRESHOLD = 0.65
 const DEFAULT_POLISH_SCORE_THRESHOLD = 1.0
 const DEFAULT_ALT_ESCALATE_THRESHOLD = 0.40
@@ -206,6 +207,7 @@ const MENTION_QUESTIONS = () => prompts.questions('mention', {
   needs_deep: { type: 'noul' },
   is_r18: { type: 'noul' },
   is_story: { type: 'noul' },
+  is_omikuji: { type: 'noul' },
   complexity: { type: 'score', levels: 3 }
 })
 const REFUSAL_QUESTIONS = () => prompts.questions('refusal', { refusal: { type: 'noul' } })
@@ -264,6 +266,7 @@ async function classifyMentionRequest (request, referencedText = '', channelCont
   const deepAns = data.answers.needs_deep
   const r18Ans = data.answers.is_r18
   const storyAns = data.answers.is_story
+  const omikujiAns = data.answers.is_omikuji
   const compAns = data.answers.complexity
 
   const intent = typeof intentAns?.choice === 'string' ? intentAns.choice : 'chat'
@@ -272,10 +275,12 @@ async function classifyMentionRequest (request, referencedText = '', channelCont
   const r18Prob = Number.isFinite(r18Ans?.noul) ? r18Ans.noul : 0
   // null when the model did not answer this one: the caller then judges by its own pattern.
   const storyProb = Number.isFinite(storyAns?.noul) ? storyAns.noul : null
+  const omikujiProb = Number.isFinite(omikujiAns?.noul) ? omikujiAns.noul : null
   const complexityScore = Number.isFinite(compAns?.score) ? compAns.score : null
 
   const r18Thresh = boolThreshold('GEMINI_DECISION_R18_THRESHOLD', DEFAULT_R18_THRESHOLD)
   const deepThresh = boolThreshold('GEMINI_DECISION_DEEP_THRESHOLD')
+  const omikujiThresh = boolThreshold('GEMINI_DECISION_OMIKUJI_THRESHOLD', DEFAULT_OMIKUJI_THRESHOLD)
 
   return {
     intent,
@@ -286,6 +291,8 @@ async function classifyMentionRequest (request, referencedText = '', channelCont
     r18Prob,
     isStory: storyProb === null ? null : storyProb >= boolThreshold('GEMINI_DECISION_STORY_THRESHOLD'),
     storyProb,
+    isOmikuji: omikujiProb === null ? null : omikujiProb >= omikujiThresh,
+    omikujiProb,
     complexityScore,
     thinkingLevel: scoreToThinkingLevel(complexityScore, intent),
     source: data.source || 'gemini-decision'

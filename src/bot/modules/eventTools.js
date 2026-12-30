@@ -190,13 +190,14 @@ function isPrivilegedSummarizer (member, guild) {
 }
 
 // progress(text): shows the requester what a slow tool is doing. Optional.
-function createTools ({ guild, member, originChannel = null, enforceUrlProvenance = false, seedUrls = [], ask, progress = () => {}, streamerPersona = true }) {
+function createTools ({ guild, member, originChannel = null, enforceUrlProvenance = false, seedUrls = [], ask, progress = () => {}, streamerPersona = true, allowOmikuji = true }) {
   const streamerMode = streamerPersona !== false
   const sources = []
   let questions = 0
   const approvedUrls = new Set(urlsIn(seedUrls))
   const isOriginPublic = Boolean(originChannel && guild?.id && canRead(originChannel, guild.id))
-  const omikujiEnabled = Boolean(guild?.id && member?.id && omikuji.isConfigured())
+  const omikujiAvailable = Boolean(guild?.id && member?.id && omikuji.isConfigured())
+  let omikujiToolOffered = omikujiAvailable && allowOmikuji !== false
   let pendingOmikuji = null
 
   function allowUrlsFrom (...items) {
@@ -493,23 +494,54 @@ function createTools ({ guild, member, originChannel = null, enforceUrlProvenanc
       return wickModeration.buildModerationDossier(guild, who, { requester: member })
     },
     async draw_omikuji () {
-      if (!omikujiEnabled) {
+      if (!omikujiToolOffered) {
         throw new Error('このBOTではおみくじ機能が設定されていません')
       }
-      if (pendingOmikuji) {
-        return `状態: 新規取得（今回引いたおみくじ結果）\n結果:\n${pendingOmikuji.result}`
+      return (await resolveOmikuji()).text
+    }
+  }
+
+  async function resolveOmikuji () {
+    if (!omikujiAvailable) {
+      throw new Error('このBOTではおみくじ機能が設定されていません')
+    }
+    if (pendingOmikuji) {
+      return {
+        status: 'drawn',
+        text: `状態: 新規取得（今回引いたおみくじ結果）\n結果:\n${pendingOmikuji.result}`
       }
-      const existing = await omikujiStore.getDraw(guild.id, member.id)
-      if (existing) {
-        return [
+    }
+    const existing = await omikujiStore.getDraw(guild.id, member.id)
+    if (existing) {
+      return {
+        status: 'already_drawn',
+        messageUrl: existing.message_url || null,
+        text: [
           '状態: すでに引き済み（このサーバーでは1人1回まで）',
           existing.message_url ? `前回の結果のメッセージURL: ${existing.message_url}` : '',
           existing.result ? `前回引いたおみくじ結果:\n${existing.result}` : ''
         ].filter(Boolean).join('\n')
       }
-      const drawn = await omikuji.fetchOmikuji()
-      pendingOmikuji = { guildID: guild.id, userID: member.id, result: drawn.formatted }
-      return `状態: 新規取得（今回引いたおみくじ結果）\n結果:\n${drawn.formatted}`
+    }
+    const drawn = await omikuji.fetchOmikuji()
+    pendingOmikuji = { guildID: guild.id, userID: member.id, result: drawn.formatted }
+    return {
+      status: 'drawn',
+      text: `状態: 新規取得（今回引いたおみくじ結果）\n結果:\n${drawn.formatted}`
+    }
+  }
+
+  async function prepareOmikuji () {
+    try {
+      const res = await resolveOmikuji()
+      allowUrlsFrom(res.text)
+      return res
+    } catch (e) {
+      global.logger?.warn?.(`[OMIKUJI]: Failed to prepare omikuji in ${guild?.id}: ${e.message}`)
+      return {
+        status: 'error',
+        text: `状態: 取得失敗\n理由: ${e.message}`
+      }
     }
   }
 
@@ -533,7 +565,7 @@ function createTools ({ guild, member, originChannel = null, enforceUrlProvenanc
     if (name === 'get_moderation_dossier' && !canModerate) {
       return { error: 'モデレーション履歴・処罰情報の照会にはモデレーター以上の権限が必要です' }
     }
-    if (name === 'draw_omikuji' && !omikujiEnabled) {
+    if (name === 'draw_omikuji' && !omikujiToolOffered) {
       return { error: 'このBOTではおみくじ機能が設定されていません' }
     }
     try {
@@ -555,12 +587,20 @@ function createTools ({ guild, member, originChannel = null, enforceUrlProvenanc
     FIND_GAME,
     ABOUT_MEMBER,
     GET_SERVER_RULES,
-    ...(omikujiEnabled ? [DRAW_OMIKUJI] : []),
+    ...(omikujiToolOffered ? [DRAW_OMIKUJI] : []),
     ...(canModerate ? [GET_MODERATION_DOSSIER] : []),
     ...(messageEmbeddingsEnabled() ? [SEARCH_SERVER_MESSAGES] : []),
     ...((streamerMode && wikiKnowledge.searchable()) ? [SEARCH_WIKI] : [])
   ]
-  return { declarations, call, sources, readMessage, readThread, progress, allowUrlsFrom, commitOmikuji }
+
+  function setOmikujiToolEnabled (enabled) {
+    omikujiToolOffered = Boolean(enabled) && omikujiAvailable
+    const idx = declarations.indexOf(DRAW_OMIKUJI)
+    if (omikujiToolOffered && idx === -1) declarations.push(DRAW_OMIKUJI)
+    else if (!omikujiToolOffered && idx !== -1) declarations.splice(idx, 1)
+  }
+
+  return { declarations, call, sources, readMessage, readThread, progress, allowUrlsFrom, prepareOmikuji, setOmikujiToolEnabled, commitOmikuji }
 }
 
 async function scheduledEvents (guild) {

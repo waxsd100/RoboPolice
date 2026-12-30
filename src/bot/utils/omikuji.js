@@ -1,6 +1,12 @@
 const DEFAULT_API_URL = 'https://app.cotogoto.ai/webapi/noby.json'
 const DEFAULT_QUERY_TEXT = 'おみくじ引きたいな。'
 const TIMEOUT_MS = 15000
+const DEFAULT_MAYBE_THRESHOLD = 0.2
+
+function maybeThreshold () {
+  const n = Number(process.env.GEMINI_DECISION_OMIKUJI_MAYBE_THRESHOLD)
+  return Number.isFinite(n) && n > 0 && n < 1 ? n : DEFAULT_MAYBE_THRESHOLD
+}
 
 function apiUrl () {
   const raw = (process.env.OMIKUJI_API_URL || '').trim() || DEFAULT_API_URL
@@ -28,6 +34,27 @@ function isConfigured () {
   } catch (_) {
     return false
   }
+}
+
+function omikujiRoute ({ decision = null, configured = isConfigured(), edit = false, trivialGreeting = false } = {}) {
+  if (!configured || edit || trivialGreeting) return { route: false, offerTool: false, why: null }
+  if (decision?.intent && decision.intent !== 'chat') return { route: false, offerTool: false, why: null }
+  if (decision?.isOmikuji === true) {
+    return {
+      route: true,
+      offerTool: false,
+      why: `decision omikuji${Number.isFinite(decision.omikujiProb) ? ` (p=${decision.omikujiProb.toFixed(2)})` : ''}`
+    }
+  }
+  if (decision?.isOmikuji === false) {
+    const borderline = Number.isFinite(decision.omikujiProb) && decision.omikujiProb >= maybeThreshold()
+    return {
+      route: false,
+      offerTool: borderline,
+      why: borderline ? `borderline omikuji (p=${decision.omikujiProb.toFixed(2)})` : null
+    }
+  }
+  return { route: false, offerTool: true, why: null }
 }
 
 function formatOmikuji (text) {
@@ -76,4 +103,4 @@ async function fetchOmikuji ({ fetchImpl = global.fetch, timeoutMs = TIMEOUT_MS 
   return { raw, formatted: formatOmikuji(raw) }
 }
 
-module.exports = { DEFAULT_API_URL, DEFAULT_QUERY_TEXT, TIMEOUT_MS, apiUrl, isConfigured, formatOmikuji, fetchOmikuji }
+module.exports = { DEFAULT_API_URL, DEFAULT_QUERY_TEXT, TIMEOUT_MS, DEFAULT_MAYBE_THRESHOLD, apiUrl, isConfigured, omikujiRoute, formatOmikuji, fetchOmikuji }

@@ -24,6 +24,7 @@ const { canPostAsBot, canWrite, NO_POST_PERMISSION } = require('./channelPost')
 const postedEdit = require('./postedEdit')
 const replySettingsStore = require('../../db/interfaces/postgres/replySettings')
 const mentionLogsStore = require('../../db/interfaces/postgres/mentionLogs')
+const omikuji = require('../utils/omikuji')
 const zenoh = require('../../miscellaneous/zenoh')
 const { EDIT_HINT } = postedEdit
 
@@ -872,16 +873,23 @@ async function handle (message) {
         : null
       const asksForStory = typeof decision?.isStory === 'boolean' ? decision.isStory : STORY_REQUEST_PATTERN.test(request)
       const directR18 = allowUncensored && isUncensoredUsable() && ((allowDirectiveOverride && isUncensoredDirective(request, referenced, decision)) || r18Route({ request, referenced, decision }).route)
+      const omikujiDecision = omikuji.omikujiRoute({ decision, edit: Boolean(edit), trivialGreeting })
+      if (!omikujiDecision.offerTool) tools.setOmikujiToolEnabled(false)
+      const routeOmikuji = omikujiDecision.route && !directR18
+      if (routeOmikuji) {
+        global.logger?.info(`[GEMINI-DECISION]: Omikuji request detected (${omikujiDecision.why})`)
+      }
       const combinedQuery = [request, referenced?.othersText].filter(Boolean).join('\n')
       const communityKeyword = /サーバー|チャンネル|配信|動画|youtube|twitch|steam|ゲーム|イベント|フォーラム|ルール|wiki|メンバー|キャラ|名言|<#\d+>|<@!?\d+>/i
       const slimProfile = Boolean(edit) ||
         (!worthSearching(combinedQuery) && !attached.length && !embedded.length && !(theme && SHORT_TOPIC_PROMPT.test(request))) ||
-        (asksForStory && !communityKeyword.test([combinedQuery, theme].filter(Boolean).join('\n')))
+        (asksForStory && !communityKeyword.test([combinedQuery, theme].filter(Boolean).join('\n'))) ||
+        (routeOmikuji && !communityKeyword.test([combinedQuery, theme].filter(Boolean).join('\n')))
       const extraEmojis = await emojisPromise
       // Combined emojis, other servers' emojis, and attached/replied-to images in what was said are
       // shown to the model as images, for this request only. Fetched alongside the server's profile.
       const threadImages = edit ? [] : [...new Set([...attached, ...embedded, ...(referenced?.images || [])])]
-      const [server, recent, pictures] = await Promise.all([
+      const [server, recent, pictures, omikujiPrepared] = await Promise.all([
         directR18
           ? null
           : describeServer(guild, member, message.channel.id, { query: request, context: referenced?.othersText, queryVector, slim: slimProfile, extraEmojis, streamerPersona: streamerPersona !== false }).catch(e => {
@@ -891,9 +899,10 @@ async function handle (message) {
         recentPromise,
         directR18
           ? attachedPictures(threadImages).catch(() => [])
-          : picturesFor([request, referenced?.text], guild, threadImages, { extraEmojis }).catch(() => [])
+          : picturesFor([request, referenced?.text], guild, threadImages, { extraEmojis }).catch(() => []),
+        routeOmikuji ? tools.prepareOmikuji() : Promise.resolve(null)
       ])
-      tools.allowUrlsFrom(referenced, recent, server, edit)
+      tools.allowUrlsFrom(referenced, recent, server, edit, omikujiPrepared?.text)
       // A reply brings its conversation in (`referenced`); otherwise only what was just said in the
       // channel that bears on the request (`recent`), never the bot's own earlier replies.
       let result = await draft({
@@ -916,6 +925,7 @@ async function handle (message) {
         images: attached,
         pictures,
         edit,
+        omikuji: omikujiPrepared?.text || null,
         guild,
         member,
         tools

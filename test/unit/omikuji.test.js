@@ -6,12 +6,15 @@ const omikuji = require('../../src/bot/utils/omikuji')
 describe('omikuji utility', () => {
   const prevUrl = process.env.OMIKUJI_API_URL
   const prevKey = process.env.OMIKUJI_API_KEY
+  const prevMaybe = process.env.GEMINI_DECISION_OMIKUJI_MAYBE_THRESHOLD
 
   afterEach(() => {
     if (prevUrl === undefined) delete process.env.OMIKUJI_API_URL
     else process.env.OMIKUJI_API_URL = prevUrl
     if (prevKey === undefined) delete process.env.OMIKUJI_API_KEY
     else process.env.OMIKUJI_API_KEY = prevKey
+    if (prevMaybe === undefined) delete process.env.GEMINI_DECISION_OMIKUJI_MAYBE_THRESHOLD
+    else process.env.GEMINI_DECISION_OMIKUJI_MAYBE_THRESHOLD = prevMaybe
   })
 
   test('formatOmikuji formats fortune rank headings and sentence line breaks like omikuji_discord', () => {
@@ -50,6 +53,50 @@ describe('omikuji utility', () => {
     process.env.OMIKUJI_API_URL = 'not-a-url'
     assert.throws(() => omikuji.apiUrl(), /OMIKUJI_API_URL が不正/)
     assert.equal(omikuji.isConfigured(), false)
+  })
+
+  test('omikujiRoute decides direct pre-fetch, borderline tool fallback, and non-omikuji suppression', () => {
+    assert.deepEqual(
+      omikuji.omikujiRoute({ configured: false, decision: { intent: 'chat', isOmikuji: true, omikujiProb: 0.95 } }),
+      { route: false, offerTool: false, why: null }
+    )
+    assert.deepEqual(
+      omikuji.omikujiRoute({ configured: true, edit: true, decision: { intent: 'chat', isOmikuji: true, omikujiProb: 0.95 } }),
+      { route: false, offerTool: false, why: null }
+    )
+    assert.deepEqual(
+      omikuji.omikujiRoute({ configured: true, trivialGreeting: true, decision: null }),
+      { route: false, offerTool: false, why: null }
+    )
+    assert.deepEqual(
+      omikuji.omikujiRoute({ configured: true, decision: { intent: 'event', isOmikuji: true, omikujiProb: 0.95 } }),
+      { route: false, offerTool: false, why: null }
+    )
+    assert.deepEqual(
+      omikuji.omikujiRoute({ configured: true, decision: { intent: 'chat', isOmikuji: true, omikujiProb: 0.87 } }),
+      { route: true, offerTool: false, why: 'decision omikuji (p=0.87)' }
+    )
+    assert.deepEqual(
+      omikuji.omikujiRoute({ configured: true, decision: { intent: 'chat', isOmikuji: false, omikujiProb: 0.05 } }),
+      { route: false, offerTool: false, why: null }
+    )
+    assert.deepEqual(
+      omikuji.omikujiRoute({ configured: true, decision: { intent: 'chat', isOmikuji: false, omikujiProb: 0.30 } }),
+      { route: false, offerTool: true, why: 'borderline omikuji (p=0.30)' }
+    )
+    assert.deepEqual(
+      omikuji.omikujiRoute({ configured: true, decision: null }),
+      { route: false, offerTool: true, why: null }
+    )
+    assert.deepEqual(
+      omikuji.omikujiRoute({ configured: true, decision: { intent: 'chat', isOmikuji: null, omikujiProb: null } }),
+      { route: false, offerTool: true, why: null }
+    )
+    process.env.GEMINI_DECISION_OMIKUJI_MAYBE_THRESHOLD = '0.4'
+    assert.deepEqual(
+      omikuji.omikujiRoute({ configured: true, decision: { intent: 'chat', isOmikuji: false, omikujiProb: 0.30 } }),
+      { route: false, offerTool: false, why: null }
+    )
   })
 
   test('fetchOmikuji sends expected GET params and formats response', async (t) => {

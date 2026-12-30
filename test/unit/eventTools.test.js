@@ -1142,5 +1142,36 @@ describe('describeServer: what the server is like', () => {
     assert.match(otherGuildDraw.result, /新規取得/)
     assert.match(otherGuildDraw.result, /\*\*第3番大吉\*\*/)
     assert.equal(hits, 3)
+
+    // setOmikujiToolEnabled(false) removes declaration and blocks tool call.
+    otherGuildTools.setOmikujiToolEnabled(false)
+    assert.ok(!otherGuildTools.declarations.some(d => d.name === 'draw_omikuji'))
+    const gatedErr = await otherGuildTools.call('draw_omikuji', {})
+    assert.match(gatedErr.error, /設定されていません/)
+
+    // prepareOmikuji pre-fetches even when tool is disabled, deduplicates, commits, and returns already_drawn on next turn.
+    const prep1 = await otherGuildTools.prepareOmikuji()
+    assert.equal(prep1.status, 'drawn')
+    assert.match(prep1.text, /\*\*第3番大吉\*\*/)
+    assert.equal(hits, 3, 'prepareOmikuji reuses pending draw from the same turn')
+    const otherUrl = `https://discord.com/channels/${otherGuild.id}/301/555`
+    await otherGuildTools.commitOmikuji(otherUrl)
+
+    const prepNext = createTools({ guild: otherGuild, member, ask: async () => '', allowOmikuji: false })
+    assert.ok(!prepNext.declarations.some(d => d.name === 'draw_omikuji'))
+    const prepCached = await prepNext.prepareOmikuji()
+    assert.equal(prepCached.status, 'already_drawn')
+    assert.equal(prepCached.messageUrl, otherUrl)
+    assert.match(prepCached.text, /すでに引き済み/)
+    assert.equal(hits, 3)
+
+    // API failure in prepareOmikuji returns status: 'error' without throwing.
+    const thirdGuild = createGuild({ id: '300', channels: [{ id: '401', name: 'general', readers: [REQUESTER, 'BOT'] }] })
+    global.fetch = async () => ({ ok: false, status: 503 })
+    const errTools = createTools({ guild: thirdGuild, member, ask: async () => '' })
+    const prepErr = await errTools.prepareOmikuji()
+    assert.equal(prepErr.status, 'error')
+    assert.match(prepErr.text, /状態: 取得失敗/)
+    assert.match(prepErr.text, /HTTP 503/)
   })
 })

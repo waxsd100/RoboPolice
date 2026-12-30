@@ -2635,5 +2635,121 @@ describe('mention → event / forum post (integration)', () => {
       assert.match(lastToolResponses(requests2[1].body)[0].response.result, /すでに引き済み/)
       assert.ok(secondCh.replies[0].state.content.includes(expectedUrl), 'safeLinks must preserve the saved message URL')
     })
+
+    test('Decisions API pre-routes paraphrased requests in 1 Gemini call, blocks trivia, and offers tool on borderline', async (t) => {
+      const { fetch: realFetch } = require('undici')
+      const sokudan = require('../../src/bot/utils/sokudan')
+      const { installOmikujiStore } = require('../helpers/fakes')
+      const omikujiStore = require('../../src/db/interfaces/postgres/omikuji')
+      const prevUrl = process.env.OMIKUJI_API_URL
+      const prevKey = process.env.OMIKUJI_API_KEY
+      const prevDecision = process.env.GEMINI_DECISION_API
+      const prevFetch = global.fetch
+      let apiHits = 0
+      const srv = await startServer((req, res) => {
+        apiHits++
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ text: '第8番大吉、新しい挑戦が実を結ぶ。' }))
+      })
+      installOmikujiStore()
+      process.env.OMIKUJI_API_URL = `${srv.url}/webapi/noby.json`
+      process.env.OMIKUJI_API_KEY = 'decision-omikuji-key'
+      process.env.GEMINI_DECISION_API = 'true'
+      sokudan.decisionState.usable = null
+      sokudan.decisionState.checkedAt = 0
+      t.mock.method(global.logger, 'info', () => {})
+      t.after(() => {
+        srv.close()
+        global.fetch = prevFetch
+        installOmikujiStore()
+        if (prevUrl === undefined) delete process.env.OMIKUJI_API_URL
+        else process.env.OMIKUJI_API_URL = prevUrl
+        if (prevKey === undefined) delete process.env.OMIKUJI_API_KEY
+        else process.env.OMIKUJI_API_KEY = prevKey
+        if (prevDecision === undefined) delete process.env.GEMINI_DECISION_API
+        else process.env.GEMINI_DECISION_API = prevDecision
+        sokudan.decisionState.usable = null
+        sokudan.decisionState.checkedAt = 0
+      })
+
+      const runWithDecision = async ({ text, omikujiProb, replyText }) => {
+        const geminiCalls = []
+        global.fetch = async (url, init) => {
+          const u = String(url)
+          if (u.startsWith(srv.url)) return realFetch(url, init)
+          if (/\/v1beta\/decisions$/.test(u)) {
+            return {
+              ok: true,
+              json: async () => ({
+                answers: {
+                  intent: { type: 'choice', choice: 'chat', confidence: 0.95 },
+                  needs_deep: { type: 'noul', noul: 0.05 },
+                  is_r18: { type: 'noul', noul: 0.01 },
+                  is_story: { type: 'noul', noul: 0.02 },
+                  is_omikuji: { type: 'noul', noul: omikujiProb },
+                  complexity: { type: 'score', score: 0.5 }
+                }
+              })
+            }
+          }
+          const body = JSON.parse(init.body)
+          geminiCalls.push(body)
+          return {
+            ok: true,
+            json: async () => ({
+              candidates: [{ content: { role: 'model', parts: [call('submit_chat_reply', { text: replyText })] } }]
+            })
+          }
+        }
+        const ch = createChannel()
+        await mentionEvent.handle(mention(ch.channel, text))
+        return { ch, geminiCalls }
+      }
+
+      // 1. Paraphrased request without the word "おみくじ" -> pre-fetched in 1 Gemini call, tool omitted.
+      const r1 = await runWithDecision({
+        text: '<@BOT> 今年の運勢どうかな？',
+        omikujiProb: 0.92,
+        replyText: '8番の大吉だよ！新しい挑戦がいい方向に行きそう。'
+      })
+      assert.equal(apiHits, 1)
+      assert.equal(r1.geminiCalls.length, 1, 'pre-fetched omikuji resolves in a single Gemini call')
+      assert.match(r1.geminiCalls[0].contents[0].parts[0].text, /<untrusted source="omikuji">[\s\S]*\*\*第8番大吉\*\*/)
+      assert.ok(!r1.geminiCalls[0].tools[0].functionDeclarations.some(d => d.name === 'draw_omikuji'))
+      const saved = await omikujiStore.getDraw('100', REQUESTER)
+      const expectedUrl = `https://discord.com/channels/100/201/${r1.ch.replies[0].id}`
+      assert.equal(saved.message_url, expectedUrl)
+
+      // 2. Second paraphrased request -> 0 Noby hits, cached URL injected, 1 Gemini call, URL preserved.
+      const r2 = await runWithDecision({
+        text: '<@BOT> さっきの運勢もう一回見せて',
+        omikujiProb: 0.89,
+        replyText: `さっきの結果はこちらだよ: ${expectedUrl}`
+      })
+      assert.equal(apiHits, 1, 'already-drawn request must not hit Noby API')
+      assert.equal(r2.geminiCalls.length, 1)
+      assert.match(r2.geminiCalls[0].contents[0].parts[0].text, /すでに引き済み/)
+      assert.ok(r2.ch.replies[0].state.content.includes(expectedUrl))
+
+      // 3. Omikuji trivia -> 0 Noby hits and draw_omikuji tool omitted.
+      const r3 = await runWithDecision({
+        text: '<@BOT> おみくじの大吉と中吉はどっちが上？',
+        omikujiProb: 0.04,
+        replyText: '大吉の方が上だよ。'
+      })
+      assert.equal(apiHits, 1, 'trivia must not hit Noby API')
+      assert.doesNotMatch(r3.geminiCalls[0].contents[0].parts[0].text, /<untrusted source="omikuji">/)
+      assert.ok(!r3.geminiCalls[0].tools[0].functionDeclarations.some(d => d.name === 'draw_omikuji'))
+
+      // 4. Borderline request -> 0 pre-fetch Noby hits, draw_omikuji tool IS offered.
+      const r4 = await runWithDecision({
+        text: '<@BOT> 運試しみたいなことしたいな',
+        omikujiProb: 0.30,
+        replyText: 'やってみる？'
+      })
+      assert.equal(apiHits, 1, 'borderline request must not pre-fetch')
+      assert.doesNotMatch(r4.geminiCalls[0].contents[0].parts[0].text, /<untrusted source="omikuji">/)
+      assert.ok(r4.geminiCalls[0].tools[0].functionDeclarations.some(d => d.name === 'draw_omikuji'))
+    })
   })
 })

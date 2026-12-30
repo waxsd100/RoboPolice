@@ -161,7 +161,7 @@ const replyLengthOf = length => REPLY_LENGTHS[length] ? length : DEFAULT_REPLY_L
 // what stays the same from one request to the next (the server's setting and information) leads,
 // so a prompt cache can cover as much as possible, and what is new each time (the time, the
 // conversation, the request) follows.
-function buildPrompt ({ request, referenced, recent = [], channelName, channelID, channelInfo = null, server, forum, images, edit, channels = [], people = [], now }) {
+function buildPrompt ({ request, referenced, recent = [], channelName, channelID, channelInfo = null, server, forum, images, edit, channels = [], people = [], omikuji = null, now }) {
   const lines = []
   if (server) lines.push('## このサーバーの情報（最新）', wrap('server', server))
   if (channels.length) lines.push(...(lines.length ? [''] : []), '## 依頼や会話に出てくるチャンネル', wrap('channels', channels.join('\n')))
@@ -183,6 +183,7 @@ function buildPrompt ({ request, referenced, recent = [], channelName, channelID
   } else if (referenced) {
     lines.push('', '## 依頼メッセージの返信先', wrap('conversation', referenced.text))
   }
+  if (omikuji) lines.push('', '## おみくじ結果（システムが取得済み）', wrap('omikuji', omikuji))
   lines.push('', `現在日時: ${formatNow(now)}（${TIMEZONE}）`,
     '', `## 依頼メッセージ（${[...String(request || '')].length}文字）`,
     request ? wrap('request', request) : (!referenced && images.length ? '（本文なし。添付された画像を見て返事や作成をしてください）' : '（本文なし。返信先のメッセージから作成）'))
@@ -2781,7 +2782,7 @@ const eventTools = () => require('./eventTools')
 
 // model, thinking, tier: the server's own model, thinking level and tier (%replymodel); null for the default.
 
-async function draft ({ request, referenced, recent = [], channelName, channelID, server, forum = null, images = [], pictures = [], edit = null, replyLength = null, streamerPersona = true, safetyFilter = false, uncensoredR18 = true, congestionFastReply, model = null, thinking = null, tier = null, decision, guild, member, tools, now = new Date() }) {
+async function draft ({ request, referenced, recent = [], channelName, channelID, server, forum = null, images = [], pictures = [], edit = null, omikuji = null, replyLength = null, streamerPersona = true, safetyFilter = false, uncensoredR18 = true, congestionFastReply, model = null, thinking = null, tier = null, decision, guild, member, tools, now = new Date() }) {
   const parsed = parseModelDirective(request)
   const attachedPics = pictures.filter(p => p.attachment)
   if (parsed.directive) {
@@ -2812,7 +2813,7 @@ async function draft ({ request, referenced, recent = [], channelName, channelID
     : []
   const shown = [...emojiShown, ...attachedShown]
   const conversation = {
-    contents: [{ role: 'user', parts: [{ text: buildPrompt({ request, referenced, recent, channelName, channelID, channelInfo: channelID ? eventTools().requestChannelInfo(channelID, guild) : null, server, forum, images, edit, channels: member ? eventTools().namedChannels([request, referenced?.text], guild, member) : [], people: member ? eventTools().namedMembers([request, referenced?.text], guild, member) : [], now }) }, ...shown] }],
+    contents: [{ role: 'user', parts: [{ text: buildPrompt({ request, referenced, recent, channelName, channelID, channelInfo: channelID ? eventTools().requestChannelInfo(channelID, guild) : null, server, forum, images, edit, channels: member ? eventTools().namedChannels([request, referenced?.text], guild, member) : [], people: member ? eventTools().namedMembers([request, referenced?.text], guild, member) : [], omikuji, now }) }, ...shown] }],
     guild,
     member,
     tools,
