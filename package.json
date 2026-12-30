@@ -36,7 +36,7 @@
     "pg-format": "^1.0.4",
     "redlock": "^4.2.0",
     "sharp": "^0.35.6",
-    "undici": "^6.23.0"
+    "undici": "^8.14.1"
   },
   "devDependencies": {
     "eslint": "^10.17.0",
