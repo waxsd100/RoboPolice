@@ -1172,6 +1172,9 @@ describe('stores', { skip: !database.available && 'needs PGHOST' }, () => {
       const storePath = require.resolve('../../src/db/interfaces/postgres/omikuji')
       delete require.cache[storePath]
       const omikujiStore = require(storePath)
+      const { createGuild } = require('../../src/db/interfaces/postgres/create')
+      await createGuild({ id: 'g_omi_1', ownerID: 'o1' })
+      await createGuild({ id: 'g_omi_2', ownerID: 'o1' })
 
       assert.equal(await omikujiStore.getDraw('g_omi_1', 'u1'), null)
       const first = await omikujiStore.saveDraw({

@@ -231,19 +231,23 @@ describe('waiting for long videos', () => {
 })
 
 describe('the assumption the long wait relies on', () => {
-  // fetch must apply a dispatcher's timeouts; otherwise its own 5-minute headersTimeout would end
-  // every long summary early, whatever VIDEO_SUMMARY_TIMEOUT_MINUTES says.
-  test('Node\'s fetch applies the headersTimeout of the dispatcher it is given', async () => {
+  // fetchWithDispatcher must apply a dispatcher's timeouts; otherwise fetch's own 5-minute
+  // headersTimeout would end every long summary early, whatever VIDEO_SUMMARY_TIMEOUT_MINUTES says.
+  test('fetchWithDispatcher applies the headersTimeout of the dispatcher it is given', async () => {
     const http = require('http')
     const { Agent } = require('undici')
+    const { fetchWithDispatcher } = require('../../src/bot/modules/eventDrafter')
     const server = http.createServer((req, res) => setTimeout(() => res.end('late'), 3000))
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const prevFetch = global.fetch
+    global.fetch = realFetch
     try {
       await assert.rejects(
-        realFetch(`http://127.0.0.1:${server.address().port}`, { dispatcher: new Agent({ headersTimeout: 1000 }) }),
+        fetchWithDispatcher(`http://127.0.0.1:${server.address().port}`, { dispatcher: new Agent({ headersTimeout: 1000 }) }),
         e => e.cause?.code === 'UND_ERR_HEADERS_TIMEOUT'
       )
     } finally {
+      global.fetch = prevFetch
       server.closeAllConnections()
       server.close()
     }

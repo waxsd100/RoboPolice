@@ -772,12 +772,16 @@ async function findSimilarBannedAuthorsAcrossGuilds (excludeGuildID, excludeUser
   }
 }
 
-async function hasRecentOffender (guildID, { days = 30, includeCrossGuild = false } = {}) {
+async function hasRecentOffender (guildID, { days = 30, includeCrossGuild = false, now = null } = {}) {
   if (!guildID) return false
+  const hasCustomNow = now != null
+  const nowMs = hasCustomNow ? new Date(now).getTime() : Date.now()
   const cacheKey = `${guildID}:${days}:${includeCrossGuild ? 'x' : 'l'}`
-  const cached = recentOffenderCache.get(cacheKey)
-  if (cached && cached.expiresAt > Date.now()) return cached.value
-  const since = new Date(Date.now() - days * 86400 * 1000)
+  if (!hasCustomNow) {
+    const cached = recentOffenderCache.get(cacheKey)
+    if (cached && cached.expiresAt > nowMs) return cached.value
+  }
+  const since = new Date(nowMs - days * 86400 * 1000)
   const { rows } = includeCrossGuild
     ? await pool.query(
       `SELECT 1 FROM member_activity_profiles
@@ -802,7 +806,9 @@ async function hasRecentOffender (guildID, { days = 30, includeCrossGuild = fals
       [guildID, since]
     )
   const value = rows.length > 0
-  recentOffenderCache.set(cacheKey, { value, expiresAt: Date.now() + OFFENDER_CACHE_TTL_MS })
+  if (!hasCustomNow) {
+    recentOffenderCache.set(cacheKey, { value, expiresAt: nowMs + OFFENDER_CACHE_TTL_MS })
+  }
   return value
 }
 

@@ -158,7 +158,7 @@ describe('migrations', { skip: !database.available && 'needs PGHOST' }, () => {
       assert.equal((await q('SELECT to_regclass($1) AS t', [old]))[0].t, null, old)
     }
     const tableCount = (await q("SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'"))[0].n
-    assert.equal(tableCount, 31)
+    assert.equal(tableCount, 32)
   })
 
   test('lists in columns stay ordered on their parent rows; names are kept once; IDs refer to their rows', async () => {
