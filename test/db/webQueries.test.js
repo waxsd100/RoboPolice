@@ -331,4 +331,61 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
     assert.equal(tbAfterShield.settings.roleId, '888888888888888888')
     assert.equal(tbAfterShield.settings.burstThreshold, 4)
   })
+
+  test('sendChannelMessage validates guild existence, posts via Discord REST, and upserts discord_channels', async () => {
+    const gId = '100000000000000001'
+    const newChId = '200000000000000099'
+    const sentMsgId = '400000000000000099'
+
+    const liveFallback = await queries.listChannels({ guildID: gId, live: true, token: '' })
+    assert.equal(liveFallback.length, 1)
+    assert.equal(liveFallback[0].source, 'db')
+
+    const mockFetch = async (_url, init) => {
+      if (init.method === 'GET') {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          json: async () => ({ id: newChId, guild_id: gId, type: 0, name: 'web-announcements' })
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({
+          id: sentMsgId,
+          channel_id: newChId,
+          content: 'PostgreSQL 経由テスト',
+          embeds: [],
+          timestamp: '2026-12-31T12:00:00.000Z'
+        })
+      }
+    }
+
+    const unknownRes = await queries.sendChannelMessage({
+      guildID: '999999999999999999',
+      channelID: newChId,
+      content: 'nope',
+      fetchImpl: mockFetch,
+      token: 'tok'
+    })
+    assert.equal(unknownRes.status, 404)
+
+    const okRes = await queries.sendChannelMessage({
+      guildID: gId,
+      channelID: newChId,
+      content: 'PostgreSQL 経由テスト',
+      operator: 'cf:admin@wax100.io',
+      fetchImpl: mockFetch,
+      token: 'tok'
+    })
+    assert.equal(okRes.error, undefined)
+    assert.equal(okRes.data.id, sentMsgId)
+    assert.equal(okRes.data.channelName, 'web-announcements')
+
+    const chRows = await queries.listChannels({ guildID: gId })
+    assert.ok(chRows.some(c => c.id === newChId && c.name === 'web-announcements'))
+  })
 })

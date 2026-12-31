@@ -238,7 +238,10 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
       // GET /api/channels
       if (pathname === '/api/channels') {
         if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
-        return sendJson(res, 200, { items: await queries.listChannels({ guildID }) })
+        const rawLive = sp.get('live')
+        const live = rawLive === 'true' || rawLive === '1'
+        const opts = live ? { guildID, live: true } : { guildID }
+        return sendJson(res, 200, { items: await queries.listChannels(opts) })
       }
 
       // GET /api/messages
@@ -257,6 +260,34 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
           limit: sp.get('limit'),
           offset: sp.get('offset')
         }))
+      }
+
+      // POST /api/messages/send
+      if (pathname === '/api/messages/send') {
+        if (method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed' })
+        const body = await readJsonBody(req)
+        const targetGuildID = String(body.guildId || '').trim()
+        if (!GUILD_ID_PARAM_RE.test(targetGuildID)) {
+          return sendJson(res, 400, { error: 'guildId is required' })
+        }
+        const targetChannelID = String(body.channelId || '').trim()
+        if (!GUILD_ID_PARAM_RE.test(targetChannelID)) {
+          return sendJson(res, 400, { error: 'channelId is required' })
+        }
+        const result = await queries.sendChannelMessage({
+          guildID: targetGuildID,
+          channelID: targetChannelID,
+          content: body.content,
+          embed: body.embed,
+          replyToMessageId: body.replyToMessageId || null,
+          allowMentions: body.allowMentions || null,
+          pingRepliedUser: Boolean(body.pingRepliedUser),
+          suppressNotifications: Boolean(body.suppressNotifications),
+          suppressEmbeds: Boolean(body.suppressEmbeds),
+          operator
+        })
+        if (result.error) return sendJson(res, result.status || 400, { error: result.error })
+        return sendJson(res, 201, result.data)
       }
 
       // POST /api/messages/delete

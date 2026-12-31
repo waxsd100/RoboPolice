@@ -11,6 +11,8 @@ const dbUpdate = require('../db/interfaces/postgres/update')
 const youtubeDB = require('../db/interfaces/postgres/youtube')
 const mentionLogsDB = require('../db/interfaces/postgres/mentionLogs')
 const wordPurge = require('../bot/modules/wordPurge')
+const zenoh = require('../miscellaneous/zenoh')
+const discordSender = require('./discordSender')
 const { hasDangerousRolePermissions } = require('../bot/utils/moderationActions')
 const { defaultTaskConfig, supportsMinimalThinking } = require('../bot/modules/eventDrafter')
 const { formatWickSlashCommand } = require('../bot/modules/wickModeration')
@@ -662,16 +664,44 @@ async function getProfileDetail (guildID, userID) {
   }
 }
 
-async function listChannels ({ guildID = null } = {}) {
+async function listChannels ({ guildID = null, live = false, fetchImpl = global.fetch, token = process.env.BOT_TOKEN } = {}) {
   if (!guildID) return []
+  const cleanGuildID = String(guildID)
   const { rows } = await pool.query(
     `SELECT id, guild_id, name, ignored
      FROM discord_channels
      WHERE guild_id = $1
      ORDER BY ignored ASC, name ASC NULLS LAST, id ASC`,
-    [String(guildID)]
+    [cleanGuildID]
   )
-  return rows
+  if (!live) return rows
+
+  const ignoredById = new Map(rows.map(r => [String(r.id), Boolean(r.ignored)]))
+  if (DISCORD_ID_RE.test(cleanGuildID) && token && typeof fetchImpl === 'function' && await ensureGuildExists(cleanGuildID)) {
+    const liveRes = await withLiveOpLimit(() => discordSender.listPostableChannelsRest({
+      guildID: cleanGuildID,
+      token,
+      fetchImpl
+    }))
+    if (!liveRes.error && Array.isArray(liveRes.items)) {
+      return liveRes.items.map(ch => ({
+        ...ch,
+        ignored: Boolean(ignoredById.get(String(ch.id)))
+      }))
+    }
+  }
+
+  return rows.map(r => ({
+    ...r,
+    type: null,
+    parent_id: null,
+    category_name: null,
+    parent_name: null,
+    topic: null,
+    nsfw: false,
+    is_thread: false,
+    source: 'db'
+  }))
 }
 
 async function searchMessages ({ guildID = null, authorID = null, channelID = null, q = '', days = null, matchMode = 'contains', source = 'messages', includeLive = false, limit = 50, offset = 0, fetchImpl = global.fetch, token = process.env.BOT_TOKEN } = {}) {
@@ -1094,6 +1124,91 @@ async function purgeMessagesByWord ({
     }
   } catch (err) {
     return { error: err.message || 'Failed to purge messages', status: err.status || 500 }
+  }
+}
+
+async function sendChannelMessage ({
+  guildID = null,
+  channelID = null,
+  content = '',
+  embed = null,
+  replyToMessageId = null,
+  allowMentions = null,
+  pingRepliedUser = false,
+  suppressNotifications = false,
+  suppressEmbeds = false,
+  operator = 'web-console',
+  fetchImpl = global.fetch,
+  token = process.env.BOT_TOKEN
+} = {}) {
+  const validated = discordSender.validateSendInput({
+    guildID,
+    channelID,
+    content,
+    embed,
+    replyToMessageId,
+    allowMentions,
+    pingRepliedUser,
+    suppressNotifications,
+    suppressEmbeds
+  })
+  if (validated.error) {
+    return { error: validated.error, status: validated.status || 400 }
+  }
+
+  const { guildID: cleanGuildID, channelID: cleanChannelID, discordPayload } = validated.value
+  if (!(await ensureGuildExists(cleanGuildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+
+  const res = await withLiveOpLimit(() => discordSender.sendChannelMessageRest({
+    guildID: cleanGuildID,
+    channelID: cleanChannelID,
+    discordPayload,
+    token,
+    fetchImpl
+  }))
+  if (res.error) return res
+
+  const sent = res.data
+  if (!discordSender.THREAD_CHANNEL_TYPES.has(sent.channelType) && sent.channelName) {
+    await pool.query(
+      `INSERT INTO discord_channels (id, guild_id, name)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (id) DO UPDATE SET
+         name = COALESCE(NULLIF(EXCLUDED.name, ''), discord_channels.name)
+       WHERE discord_channels.guild_id = EXCLUDED.guild_id`,
+      [sent.channelId, sent.guildId, sent.channelName]
+    ).catch(() => {})
+  }
+
+  const actorLabel = formatWebActorLabel(operator)
+  const preview = (sent.content || sent.embeds?.[0]?.title || sent.embeds?.[0]?.description || '').replace(/\s+/g, ' ').trim().slice(0, 120)
+  global.logger?.info?.(`[WEB-SEND]: Sent message ${sent.id} to #${sent.channelName || sent.channelId} (${sent.channelId}) in guild ${sent.guildId} by ${actorLabel}`)
+
+  if (zenoh.isEnabled()) {
+    zenoh.publishEvent({
+      guildId: sent.guildId,
+      kind: 'security',
+      severity: 'info',
+      title: `Webコンソールからメッセージ送信 (#${sent.channelName || sent.channelId})`,
+      summary: [preview || '（Embedのみ）', `実行: ${actorLabel}`].join(' / '),
+      meta: {
+        action: 'web_send_message',
+        channelId: sent.channelId,
+        channelName: sent.channelName,
+        messageId: sent.id,
+        replyToMessageId: sent.replyToMessageId,
+        operator: operator || 'web-console'
+      }
+    })
+  }
+
+  return {
+    data: {
+      ...sent,
+      operator: operator || 'web-console'
+    }
   }
 }
 
@@ -1819,6 +1934,7 @@ module.exports = {
   getProfileDetail,
   listChannels,
   searchMessages,
+  sendChannelMessage,
   deleteMessagesByIds,
   purgeMessagesByWord,
   listMentions,
