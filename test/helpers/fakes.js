@@ -1575,6 +1575,30 @@ function installOmikujiStore ({ draws = {} } = {}) {
     map.set(key, row)
     return { saved: true, draw: { ...row } }
   }
+  store.listDraws = async (guildID, { limit = 200 } = {}) => {
+    const out = []
+    for (const row of map.values()) {
+      if (String(row.guild_id) === String(guildID)) out.push({ ...row })
+    }
+    return out.sort((a, b) => new Date(b.drawn_at) - new Date(a.drawn_at)).slice(0, limit)
+  }
+  store.deleteDraw = async (guildID, userID) => {
+    const key = `${guildID}:${userID}`
+    const row = map.get(key)
+    if (!row) return null
+    map.delete(key)
+    return { ...row }
+  }
+  store.deleteGuildDraws = async guildID => {
+    let count = 0
+    for (const [k, row] of [...map.entries()]) {
+      if (String(row.guild_id) === String(guildID)) {
+        map.delete(k)
+        count++
+      }
+    }
+    return count
+  }
   return map
 }
 installOmikujiStore()

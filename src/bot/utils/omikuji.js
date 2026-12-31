@@ -2,6 +2,8 @@ const DEFAULT_API_URL = 'https://app.cotogoto.ai/webapi/noby.json'
 const DEFAULT_QUERY_TEXT = 'おみくじ引きたいな。'
 const TIMEOUT_MS = 15000
 const DEFAULT_MAYBE_THRESHOLD = 0.2
+// Phrasing typical of server announcements or feature introductions rather than a personal draw request.
+const ANNOUNCEMENT_REQUEST_RE = /お知らせ|告知|アナウンス|機能(?:を|が)追加|追加(?:しまし|したよ|されまし|された)|実装(?:しまし|したよ|されまし|された)|引けるようにな|使えるようにな|試してみて|引いてみて/
 
 function maybeThreshold () {
   const n = Number(process.env.GEMINI_DECISION_OMIKUJI_MAYBE_THRESHOLD)
@@ -36,10 +38,18 @@ function isConfigured () {
   }
 }
 
-function omikujiRoute ({ decision = null, configured = isConfigured(), edit = false, trivialGreeting = false } = {}) {
-  if (!configured || edit || trivialGreeting) return { route: false, offerTool: false, why: null }
+function omikujiRoute ({ decision = null, configured = isConfigured(), edit = false, trivialGreeting = false, announcement = false, request = '' } = {}) {
+  if (!configured || edit || trivialGreeting || announcement) return { route: false, offerTool: false, why: null }
   if (decision?.intent && decision.intent !== 'chat') return { route: false, offerTool: false, why: null }
+  const looksLikeAnnouncement = Boolean(request && ANNOUNCEMENT_REQUEST_RE.test(String(request)))
   if (decision?.isOmikuji === true) {
+    if (looksLikeAnnouncement) {
+      return {
+        route: false,
+        offerTool: true,
+        why: `announcement phrasing; deferring omikuji to model${Number.isFinite(decision.omikujiProb) ? ` (p=${decision.omikujiProb.toFixed(2)})` : ''}`
+      }
+    }
     return {
       route: true,
       offerTool: false,
@@ -62,6 +72,27 @@ function formatOmikuji (text) {
     .replace(/(第.+?番.+?[吉凶])、/g, '**$1**\n\n')
     .replace(/。/g, '。\n')
     .trim()
+}
+
+function quoteOmikuji (formatted) {
+  const clean = String(formatted || '').trim()
+  if (!clean) return ''
+  return clean
+    .split('\n')
+    .map(line => (line.trim() ? `> ${line}` : '>'))
+    .join('\n')
+}
+
+// Prepends the verbatim formatted omikuji result (as a Discord quote block) above the AI's
+// commentary so the original text is always preserved faithfully without LLM/polish drift.
+function composeOmikujiReply (original, commentary) {
+  const orig = String(original || '').trim()
+  const body = String(commentary || '').trim()
+  if (!orig) return body
+  const quoted = quoteOmikuji(orig)
+  if (!body) return quoted
+  if (body.startsWith(quoted) || body.startsWith(orig)) return body
+  return `${quoted}\n\n${body}`
 }
 
 function sanitizeDetail (value, secret) {
@@ -154,4 +185,4 @@ async function fetchOmikuji ({ fetchImpl = global.fetch, timeoutMs = TIMEOUT_MS 
   return { raw, formatted: formatOmikuji(raw) }
 }
 
-module.exports = { DEFAULT_API_URL, DEFAULT_QUERY_TEXT, TIMEOUT_MS, DEFAULT_MAYBE_THRESHOLD, apiUrl, isConfigured, omikujiRoute, formatOmikuji, fetchOmikuji }
+module.exports = { DEFAULT_API_URL, DEFAULT_QUERY_TEXT, TIMEOUT_MS, DEFAULT_MAYBE_THRESHOLD, ANNOUNCEMENT_REQUEST_RE, apiUrl, isConfigured, omikujiRoute, formatOmikuji, quoteOmikuji, composeOmikujiReply, fetchOmikuji }

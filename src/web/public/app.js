@@ -2801,6 +2801,7 @@
     const s = data.settings
     const meta = state.meta
     const channels = data.channels || []
+    const omikujiDraws = Array.isArray(data.omikujiDraws) ? data.omikujiDraws : []
 
     const triSelect = (id, val, eff) => `
       <select id="${id}" class="select-input">
@@ -2952,6 +2953,33 @@
                 <input id="set-limit-flex" class="text-input mono" type="number" min="0" max="100" placeholder="flex%" value="${s.tokenLimits.flexAt ?? ''}">
               </div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" id="omikuji-panel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">おみくじ履歴・リセット（omikuji_draws） ${badge(`${fmtNum(omikujiDraws.length)}件`, omikujiDraws.length > 0 ? 'badge-info' : 'badge-neutral')}</h2>
+            <div class="small muted">誤検知や年越しなどで引き直せるようにしたい場合、ユーザー単位またはサーバー全員分をリセットできます</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input id="omikuji-reset-user-id" class="text-input mono" style="width:210px" type="text" placeholder="ユーザーIDで個別リセット">
+            <button id="omikuji-reset-user-btn" class="secondary-btn btn-sm" type="button">IDでリセット</button>
+            <button id="omikuji-reset-all-btn" class="danger-btn btn-sm" type="button"${omikujiDraws.length === 0 ? ' disabled' : ''}>このサーバー全員をリセット</button>
+          </div>
+        </div>
+        ${omikujiDraws.length > 0
+          ? `<div class="filter-bar">
+              <input id="omikuji-filter-q" class="text-input" type="search" placeholder="ユーザー名・ID・運勢（大吉/末吉など）で絞り込み…">
+            </div>`
+          : ''}
+        <div class="panel-body flush">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>ユーザー</th><th>おみくじ結果（原文）</th><th>引いた日時</th><th>操作</th></tr></thead>
+              <tbody id="omikuji-draws-tbody"></tbody>
+            </table>
           </div>
         </div>
       </section>
@@ -3576,6 +3604,106 @@
         toast(`解除失敗: ${e.message}`, 'error')
       }
     })
+
+    // Omikuji draws management & reset
+    const omikujiTbody = $('omikuji-draws-tbody')
+    const confirmResetOmikujiUser = (userId, label = '') => {
+      const cleanUid = String(userId || '').trim()
+      if (!/^\d{15,25}$/.test(cleanUid)) {
+        toast('有効なユーザーID（15〜25桁の数字）を入力してください', 'warn')
+        return
+      }
+      const display = label ? `${label} (${cleanUid})` : cleanUid
+      openConfirmModal({
+        title: 'おみくじ履歴のリセットを確認',
+        subtitle: `${data.guild?.name || targetGuild} · ${display}`,
+        bodyHtml: `<div class="modal-warning-box"><strong>${escapeHtml(display)}</strong> のおみくじ履歴をリセットします。このユーザーはこのサーバーでもう一度おみくじを引けるようになります。</div>`,
+        confirmLabel: 'このユーザーをリセット',
+        onConfirm: async () => {
+          await api(`/api/guilds/${encodeURIComponent(targetGuild)}/omikuji/${encodeURIComponent(cleanUid)}`, { method: 'DELETE' })
+          toast(`${display} のおみくじ履歴をリセットしました`, 'ok')
+          await renderSettings(root)
+        }
+      })
+    }
+
+    const renderOmikujiRows = (query = '') => {
+      if (!omikujiTbody) return
+      const q = String(query || '').trim().toLowerCase()
+      const filtered = q
+        ? omikujiDraws.filter(d => {
+          const hay = [d.user_id, d.username, d.global_name, d.nick, d.result].filter(Boolean).join(' ').toLowerCase()
+          return hay.includes(q)
+        })
+        : omikujiDraws
+
+      if (!filtered.length) {
+        omikujiTbody.innerHTML = `<tr><td colspan="4"><div class="empty-state">${omikujiDraws.length ? '条件に一致するおみくじ履歴がありません' : 'このサーバーでおみくじを引いた履歴はまだありません'}</div></td></tr>`
+        return
+      }
+
+      omikujiTbody.innerHTML = filtered.map(d => {
+        const name = userDisplayName(d)
+        const jumpUrl = safeUrl(d.message_url)
+        const cleanResult = String(d.result || '').replace(/\*\*/g, '').trim()
+        return `
+          <tr>
+            <td>
+              <div class="user-cell">
+                ${avatarHtml(d.avatar_url, d.username || d.user_id)}
+                <div class="user-meta">
+                  <span class="user-name truncate">${escapeHtml(name)}</span>
+                  <span class="user-id">${escapeHtml(d.user_id)}</span>
+                </div>
+              </div>
+            </td>
+            <td style="max-width:440px"><div class="msg-text small">${escapeHtml(cleanResult || '—')}</div></td>
+            <td class="mono small muted">${fmtDate(d.drawn_at)}</td>
+            <td>
+              <div class="row-actions">
+                ${jumpUrl ? `<a class="ghost-btn btn-sm" href="${escapeHtml(jumpUrl)}" target="_blank" rel="noopener noreferrer">開く</a>` : ''}
+                <button class="danger-btn btn-sm" type="button" data-reset-omikuji-user="${escapeHtml(d.user_id)}" data-reset-omikuji-name="${escapeHtml(name)}">リセット</button>
+              </div>
+            </td>
+          </tr>`
+      }).join('')
+
+      omikujiTbody.querySelectorAll('[data-reset-omikuji-user]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          confirmResetOmikujiUser(btn.dataset.resetOmikujiUser, btn.dataset.resetOmikujiName)
+        })
+      })
+    }
+
+    renderOmikujiRows('')
+
+    if ($('omikuji-filter-q')) {
+      $('omikuji-filter-q').addEventListener('input', e => renderOmikujiRows(e.target.value))
+    }
+
+    if ($('omikuji-reset-user-btn')) {
+      $('omikuji-reset-user-btn').addEventListener('click', () => {
+        const uid = normalizeSnowflake($('omikuji-reset-user-id').value)
+        confirmResetOmikujiUser(uid)
+      })
+    }
+
+    if ($('omikuji-reset-all-btn')) {
+      $('omikuji-reset-all-btn').addEventListener('click', () => {
+        if (!omikujiDraws.length) return
+        openConfirmModal({
+          title: 'サーバー全員のおみくじリセットを確認',
+          subtitle: `${data.guild?.name || targetGuild} · 全 ${fmtNum(omikujiDraws.length)} 件`,
+          bodyHtml: `<div class="modal-warning-box"><strong>このサーバーの ${fmtNum(omikujiDraws.length)} 人分のおみくじ履歴をすべて削除します。</strong> リセット後、すべてのメンバーがもう一度おみくじを引けるようになります。</div>`,
+          confirmLabel: `${fmtNum(omikujiDraws.length)}件をすべてリセット`,
+          onConfirm: async () => {
+            const res = await api(`/api/guilds/${encodeURIComponent(targetGuild)}/omikuji`, { method: 'DELETE' })
+            toast(`おみくじ履歴を ${fmtNum(res.deletedCount ?? omikujiDraws.length)} 件リセットしました`, 'ok')
+            await renderSettings(root)
+          }
+        })
+      })
+    }
   }
 
   // ==================== SHARED HELPERS ====================

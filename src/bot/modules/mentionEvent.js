@@ -878,7 +878,8 @@ async function handle (message) {
         : null
       const asksForStory = typeof decision?.isStory === 'boolean' ? decision.isStory : STORY_REQUEST_PATTERN.test(request)
       const directR18 = allowUncensored && isUncensoredUsable() && ((allowDirectiveOverride && isUncensoredDirective(request, referenced, decision)) || r18Route({ request, referenced, decision }).route)
-      const omikujiDecision = omikuji.omikujiRoute({ decision, edit: Boolean(edit), trivialGreeting })
+      const isBroadcastAnnouncement = message.channel?.type === 5 || Boolean(message.mentionEveryone) || /@(?:everyone|here)\b/i.test(String(message.content || ''))
+      const omikujiDecision = omikuji.omikujiRoute({ decision, edit: Boolean(edit), trivialGreeting, announcement: isBroadcastAnnouncement, request })
       if (!omikujiDecision.offerTool) tools.setOmikujiToolEnabled(false)
       const routeOmikuji = omikujiDecision.route && !directR18
       if (routeOmikuji) {
@@ -959,7 +960,9 @@ async function handle (message) {
                 })
               }
             }
-            const { content, embeds } = await withLinkCards(withServerChannels(withServerEmojis(checkedLinks(result, guild), guild, extraEmojis), guild, message.member))
+            const { content: commentary, embeds } = await withLinkCards(withServerChannels(withServerEmojis(checkedLinks(result, guild), guild, extraEmojis), guild, message.member))
+            const drawnOmikuji = tools.pendingOmikujiResult?.()
+            const content = drawnOmikuji ? omikuji.composeOmikujiReply(drawnOmikuji, commentary) : commentary
             outcome = { kind: 'chat', response: content }
             const chunks = splitChatMessages(content, debugFooter ? tokenFooter(usage) : '')
             await reply.edit({ content: chunks[0], embeds: chunks.length === 1 ? embeds : [], components: [], allowedMentions: NO_MENTIONS })
