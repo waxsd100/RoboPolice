@@ -8,6 +8,7 @@
     alerts: { title: '別垢・BAN検知アラート', subtitle: 'AI・ルールによる別垢/BAN回避検知の精査、証拠確認、Wick処罰コマンド発行' },
     bans: { title: '他鯖BAN・要注意ユーザー', subtitle: 'サーバー横断のBANリスト・プロフィール・メッセージ＆削除スナップショット検索' },
     messages: { title: 'メッセージ検索・単語削除', subtitle: '特定の単語を含むメッセージを検索・プレビュー確認し、選択削除や一括削除を実行' },
+    send: { title: 'メッセージ送信', subtitle: '指定したサーバー・チャンネルへ Bot としてメッセージを送信（返信・Embed・メンション制御対応）' },
     mentions: { title: 'AIメンションログ・コスト', subtitle: 'メンション返信履歴、プロンプト・ツール実行履歴、トークン消費・推定コスト集計' },
     knowledge: { title: '知識ベース', subtitle: 'Wiki・X・Discord・Web知識ファクト、サーバー内輪ネタ、YouTube動画要約、カスタム絵文字' },
     settings: { title: 'サーバー設定・AIモデル', subtitle: 'タスク別AIモデル、モデレーション・安全設定、トークン上限、監査ログ出力先の管理' }
@@ -73,11 +74,34 @@
     meta: null,
     guilds: [],
     channelsByGuild: {},
+    liveChannelsByGuild: {},
     alertsFilter: { verdict: '', reviewStatus: '', trigger: '', q: '', offset: 0 },
     bansTab: 'banned',
     bansFilter: { q: '', authorId: '', channelId: '', days: '', matchMode: 'contains', includeLive: false, purgeLimit: 50, offset: 0 },
     messagesTab: 'messages',
     messagesFilter: { q: '', authorId: '', channelId: '', days: '', matchMode: 'contains', includeLive: false, purgeLimit: 50, offset: 0 },
+    sendForm: {
+      guildId: '',
+      channelId: '',
+      manualChannelId: '',
+      channelQuery: '',
+      content: '',
+      replyToMessageId: '',
+      useEmbed: false,
+      embedTitle: '',
+      embedDescription: '',
+      embedColor: '#14b8a6',
+      embedUrl: '',
+      embedFooter: '',
+      allowUsers: false,
+      allowRoles: false,
+      allowEveryone: false,
+      pingRepliedUser: false,
+      suppressNotifications: false,
+      suppressEmbeds: false,
+      confirmBeforeSend: true
+    },
+    sendHistory: [],
     mentionsFilter: { days: 14, status: '', kind: '', model: '', q: '', offset: 0 },
     knowledgeTab: 'facts',
     knowledgeFilter: { source: '', hasSummary: '', q: '', offset: 0 },
@@ -366,6 +390,35 @@
     return state.channelsByGuild[guildId]
   }
 
+  async function loadLiveGuildChannels (guildId, { force = false } = {}) {
+    if (!guildId) return []
+    if (!force && state.liveChannelsByGuild[guildId]) return state.liveChannelsByGuild[guildId]
+    try {
+      const data = await api(`/api/channels${qs({ guildId, live: 1 })}`)
+      state.liveChannelsByGuild[guildId] = Array.isArray(data.items) ? data.items : []
+    } catch (_) {
+      state.liveChannelsByGuild[guildId] = []
+    }
+    return state.liveChannelsByGuild[guildId]
+  }
+
+  function parseDiscordMessageLink (raw) {
+    const str = String(raw || '').trim()
+    if (!str) return { messageId: '', channelId: '', guildId: '' }
+    if (/^\d{15,25}$/.test(str)) return { messageId: str, channelId: '', guildId: '' }
+    const m = str.match(/^https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/channels\/(\d{15,25})\/(\d{15,25})\/(\d{15,25})(?:[/?#].*)?$/i)
+    if (m) return { guildId: m[1], channelId: m[2], messageId: m[3] }
+    return { messageId: str, channelId: '', guildId: '' }
+  }
+
+  function channelTypePrefix (ch) {
+    if (!ch) return '#'
+    if (ch.is_thread || ch.type === 10 || ch.type === 11 || ch.type === 12) return '🧵 '
+    if (ch.type === 5) return '📢 '
+    if (ch.type === 2 || ch.type === 13) return '🔊 '
+    return '#'
+  }
+
   function isEnterSubmit (e) {
     return e.key === 'Enter' && !e.isComposing && e.keyCode !== 229
   }
@@ -397,7 +450,7 @@
     return { text: `削除完了: ${parts.join(' / ')}`, kind }
   }
 
-  function confirmDeleteMessages (items, { title, highlightQuery = '', matchMode = 'contains', onDeleted } = {}) {
+  function confirmDeleteMessages (items, { title, guildId = null, highlightQuery = '', matchMode = 'contains', onDeleted } = {}) {
     if (!Array.isArray(items) || items.length === 0) return
     const oldCount = items.filter(m => m.ts && (Date.now() - Date.parse(m.ts)) >= BULK_AGE_MS).length
     const previewItems = items.slice(0, 8)
@@ -430,7 +483,7 @@
       confirmLabel: `${fmtNum(items.length)}件を削除する`,
       onConfirm: async () => {
         const reason = ($('modal-delete-reason')?.value || '').trim()
-        const targetGuildId = state.guildId ||
+        const targetGuildId = guildId || state.guildId ||
           (items.every(m => m.guild_id && m.guild_id === items[0]?.guild_id) ? items[0]?.guild_id : null) ||
           (state.guilds.length === 1 ? state.guilds[0]?.id : null)
         if (!targetGuildId) {
@@ -517,6 +570,7 @@
       else if (state.route === 'alerts') await renderAlerts(root)
       else if (state.route === 'bans') await renderBans(root)
       else if (state.route === 'messages') await renderMessagesPage(root)
+      else if (state.route === 'send') await renderSendPage(root)
       else if (state.route === 'mentions') await renderMentions(root)
       else if (state.route === 'knowledge') await renderKnowledge(root)
       else if (state.route === 'settings') await renderSettings(root)
@@ -1078,6 +1132,7 @@
             <td>
               <div class="row-actions">
                 ${jumpUrl ? `<a class="ghost-btn btn-sm" href="${jumpUrl}" target="_blank" rel="noopener noreferrer">開く</a>` : ''}
+                ${canDelete && m.guild_id ? `<button class="ghost-btn btn-sm" type="button" data-reply-msg="${escapeHtml(m.id)}">返信</button>` : ''}
                 <button class="danger-btn btn-sm" type="button" data-delete-msg="${escapeHtml(m.id)}" ${canDelete ? '' : 'disabled title="チャンネルID不明のため削除不可"'}>削除</button>
               </div>
             </td>
@@ -1284,6 +1339,19 @@
         filter.purgeLimit = Number(e.target.value) || 50
       })
 
+      root.querySelectorAll('[data-reply-msg]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const item = itemsById.get(btn.dataset.replyMsg)
+          if (!item || !item.guild_id || !item.channel_id) return
+          state.sendForm.guildId = String(item.guild_id)
+          state.sendForm.channelId = String(item.channel_id)
+          state.sendForm.manualChannelId = ''
+          state.sendForm.channelQuery = ''
+          state.sendForm.replyToMessageId = String(item.id)
+          navigate('send')
+        })
+      })
+
       root.querySelectorAll('[data-delete-msg]').forEach(btn => {
         btn.addEventListener('click', () => {
           const item = itemsById.get(btn.dataset.deleteMsg)
@@ -1433,6 +1501,669 @@
         })
       }
     })
+  }
+
+  // ==================== 3.5. CHANNEL MESSAGE SENDER ====================
+  function buildChannelSelectOptionsHtml (channels, { selectedId = '', query = '' } = {}) {
+    const q = String(query || '').trim().toLowerCase()
+    const filtered = q
+      ? channels.filter(ch => {
+        const hay = [ch.name, ch.category_name, ch.parent_name, ch.id].filter(Boolean).join(' ').toLowerCase()
+        return hay.includes(q)
+      })
+      : channels
+
+    if (!filtered.length) {
+      return '<option value="">（該当するチャンネルがありません）</option>'
+    }
+
+    const groups = new Map()
+    for (const ch of filtered) {
+      const groupName = ch.is_thread
+        ? 'アクティブなスレッド'
+        : (ch.category_name || (ch.type === 2 || ch.type === 13 ? 'ボイス・ステージテキスト' : 'カテゴリなし / テキストチャンネル'))
+      if (!groups.has(groupName)) groups.set(groupName, [])
+      groups.get(groupName).push(ch)
+    }
+
+    const parts = ['<option value="">チャンネルを選択してください…</option>']
+    for (const [label, items] of groups.entries()) {
+      parts.push(`<optgroup label="${escapeHtml(label)}">`)
+      for (const ch of items) {
+        const prefix = channelTypePrefix(ch)
+        const parentTag = ch.is_thread && ch.parent_name ? ` (#${ch.parent_name})` : ''
+        const ignoredTag = ch.ignored ? ' [監査外]' : ''
+        const sel = String(ch.id) === String(selectedId) ? ' selected' : ''
+        parts.push(`<option value="${escapeHtml(ch.id)}"${sel}>${escapeHtml(`${prefix}${ch.name || ch.id}${parentTag}${ignoredTag}`)}</option>`)
+      }
+      parts.push('</optgroup>')
+    }
+    return parts.join('')
+  }
+
+  async function renderSendPage (root, { forceReloadChannels = false } = {}) {
+    if (!state.guilds.length) {
+      root.innerHTML = '<section class="panel"><div class="panel-body"><div class="empty-state">送信対象のサーバーが見つかりません。Bot がサーバーに参加していることを確認してください。</div></div></section>'
+      return
+    }
+
+    const f = state.sendForm
+    const validGuildIds = new Set(state.guilds.map(g => String(g.id)))
+    if (!f.guildId || !validGuildIds.has(String(f.guildId))) {
+      f.guildId = (state.guildId && validGuildIds.has(String(state.guildId)))
+        ? String(state.guildId)
+        : String(state.guilds[0].id)
+    }
+
+    const channels = await loadLiveGuildChannels(f.guildId, { force: forceReloadChannels })
+    const channelById = new Map(channels.map(c => [String(c.id), c]))
+    if (f.channelId && !channelById.has(String(f.channelId)) && !f.manualChannelId) {
+      f.manualChannelId = String(f.channelId)
+      f.channelId = ''
+    }
+
+    const isLiveDiscord = channels.some(c => c.source === 'discord')
+    const sourceBadge = channels.length
+      ? (isLiveDiscord ? badge('Discord最新チャンネル', 'badge-ok') : badge('DB保存チャンネル', 'badge-neutral'))
+      : badge('チャンネル未取得（ID直入力可）', 'badge-warn')
+
+    const guildOptionsHtml = state.guilds.map(g => {
+      const sel = String(g.id) === String(f.guildId) ? ' selected' : ''
+      return `<option value="${escapeHtml(g.id)}"${sel}>${escapeHtml(g.name || g.id)}</option>`
+    }).join('')
+
+    const channelOptionsHtml = buildChannelSelectOptionsHtml(channels, {
+      selectedId: f.channelId,
+      query: f.channelQuery
+    })
+
+    const safePickerHex = /^#[0-9a-f]{6}$/i.test(String(f.embedColor || '').trim())
+      ? String(f.embedColor).trim()
+      : '#14b8a6'
+
+    root.innerHTML = `
+      <div class="two-col-wide">
+        <section class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">送信先・メッセージ作成</h2>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              ${sourceBadge}
+              <button id="send-reload-channels-btn" class="secondary-btn btn-sm" type="button">チャンネル再読込</button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <form id="send-message-form" class="send-form-stack" novalidate>
+              <div class="send-channel-row">
+                <div class="field-group">
+                  <label for="send-guild" class="field-label">送信先サーバー</label>
+                  <select id="send-guild" class="select-input">${guildOptionsHtml}</select>
+                </div>
+                <div class="field-group">
+                  <label for="send-channel" class="field-label">送信先チャンネル</label>
+                  <div class="send-channel-tools">
+                    <input id="send-channel-filter" class="text-input" type="search" placeholder="チャンネル名・カテゴリで絞り込み…" value="${escapeHtml(f.channelQuery)}" aria-label="チャンネル絞り込み">
+                  </div>
+                  <select id="send-channel" class="select-input">${channelOptionsHtml}</select>
+                  <div id="send-channel-topic" class="send-channel-topic hidden"></div>
+                </div>
+              </div>
+
+              <div class="form-grid">
+                <div class="field-group">
+                  <label for="send-channel-manual" class="field-label">チャンネルIDを直接指定（任意・優先）</label>
+                  <input id="send-channel-manual" class="text-input mono" type="text" inputmode="numeric" placeholder="例: 123456789012345678（一覧に無いチャンネル・スレッド用）" value="${escapeHtml(f.manualChannelId)}">
+                </div>
+                <div class="field-group">
+                  <label for="send-reply-id" class="field-label">返信先メッセージID / リンク（任意）</label>
+                  <input id="send-reply-id" class="text-input mono" type="text" placeholder="メッセージID または DiscordメッセージURL" value="${escapeHtml(f.replyToMessageId)}">
+                </div>
+              </div>
+
+              <div class="field-group">
+                <div class="send-label-row">
+                  <label for="send-content" class="field-label">メッセージ本文（Discord Markdown 対応）</label>
+                  <span id="send-char-count" class="send-char-count">0 / 2000</span>
+                </div>
+                <textarea id="send-content" class="textarea-input" rows="6" maxlength="2500" placeholder="チャンネルに送信する本文を入力してください…（Ctrl+Enter で送信確認）">${escapeHtml(f.content)}</textarea>
+              </div>
+
+              <div>
+                <label class="msg-select-label">
+                  <input type="checkbox" id="send-use-embed" class="msg-checkbox"${f.useEmbed ? ' checked' : ''}>
+                  <span>埋め込み（Embed）を添付する</span>
+                </label>
+              </div>
+
+              <div id="send-embed-fields" class="send-embed-box${f.useEmbed ? '' : ' hidden'}">
+                <div class="form-grid">
+                  <div class="field-group">
+                    <label for="send-embed-title" class="field-label">Embed タイトル（最大256文字）</label>
+                    <input id="send-embed-title" class="text-input" type="text" maxlength="256" placeholder="例: お知らせ" value="${escapeHtml(f.embedTitle)}">
+                  </div>
+                  <div class="field-group">
+                    <label for="send-embed-color" class="field-label">アクセントカラー</label>
+                    <div class="send-color-row">
+                      <input id="send-embed-color-picker" class="send-color-picker" type="color" value="${escapeHtml(safePickerHex)}" aria-label="カラーピッカー">
+                      <input id="send-embed-color" class="text-input mono" type="text" maxlength="7" placeholder="#14b8a6" value="${escapeHtml(f.embedColor)}">
+                    </div>
+                  </div>
+                </div>
+                <div class="field-group">
+                  <label for="send-embed-description" class="field-label">Embed 説明文（最大4096文字）</label>
+                  <textarea id="send-embed-description" class="textarea-input" rows="4" maxlength="4096" placeholder="埋め込みカードの本文を入力…">${escapeHtml(f.embedDescription)}</textarea>
+                </div>
+                <div class="form-grid">
+                  <div class="field-group">
+                    <label for="send-embed-url" class="field-label">タイトルリンク URL（任意）</label>
+                    <input id="send-embed-url" class="text-input" type="url" maxlength="2048" placeholder="https://example.com" value="${escapeHtml(f.embedUrl)}">
+                  </div>
+                  <div class="field-group">
+                    <label for="send-embed-footer" class="field-label">フッター（任意・最大2048文字）</label>
+                    <input id="send-embed-footer" class="text-input" type="text" maxlength="2048" placeholder="例: RoboPolice 運営コンソール" value="${escapeHtml(f.embedFooter)}">
+                  </div>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <span class="field-label">メンション・通知オプション（安全のため初期値はすべて通知OFF）</span>
+                <div class="send-options-grid">
+                  <label class="msg-select-label">
+                    <input type="checkbox" id="send-allow-users" class="msg-checkbox"${f.allowUsers ? ' checked' : ''}>
+                    <span>ユーザーメンション (@user) を通知</span>
+                  </label>
+                  <label class="msg-select-label">
+                    <input type="checkbox" id="send-allow-roles" class="msg-checkbox"${f.allowRoles ? ' checked' : ''}>
+                    <span>ロールメンション (@role) を通知</span>
+                  </label>
+                  <label class="msg-select-label">
+                    <input type="checkbox" id="send-allow-everyone" class="msg-checkbox"${f.allowEveryone ? ' checked' : ''}>
+                    <span>@everyone / @here を通知 ${badge('全体通知', 'badge-danger')}</span>
+                  </label>
+                  <label class="msg-select-label">
+                    <input type="checkbox" id="send-ping-replied" class="msg-checkbox"${f.pingRepliedUser ? ' checked' : ''}>
+                    <span>返信先のユーザーに通知</span>
+                  </label>
+                  <label class="msg-select-label">
+                    <input type="checkbox" id="send-suppress-notifications" class="msg-checkbox"${f.suppressNotifications ? ' checked' : ''}>
+                    <span>サイレント送信（通知音なし）</span>
+                  </label>
+                  <label class="msg-select-label">
+                    <input type="checkbox" id="send-suppress-embeds" class="msg-checkbox"${f.suppressEmbeds ? ' checked' : ''}>
+                    <span>URL 自動埋め込みを無効化</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="send-submit-bar">
+                <label class="msg-select-label">
+                  <input type="checkbox" id="send-confirm-toggle" class="msg-checkbox"${f.confirmBeforeSend ? ' checked' : ''}>
+                  <span>送信前に確認ダイアログを表示する</span>
+                </label>
+                <div class="send-submit-actions">
+                  <button id="send-clear-btn" class="ghost-btn" type="button">入力をクリア</button>
+                  <button id="send-submit-btn" class="primary-btn" type="submit">メッセージを送信</button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <div>
+          <section class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">送信プレビュー</h2>
+              <span id="send-target-badge" class="small muted mono"></span>
+            </div>
+            <div class="panel-body">
+              <div id="send-preview-box"></div>
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">このセッションの送信履歴</h2>
+              <span id="send-history-count" class="small muted mono">${fmtNum(state.sendHistory.length)} 件</span>
+            </div>
+            <div class="panel-body" id="send-history-root"></div>
+          </section>
+        </div>
+      </div>
+    `
+
+    const guildEl = $('send-guild')
+    const chFilterEl = $('send-channel-filter')
+    const chSelectEl = $('send-channel')
+    const chManualEl = $('send-channel-manual')
+    const chTopicEl = $('send-channel-topic')
+    const replyEl = $('send-reply-id')
+    const contentEl = $('send-content')
+    const charCountEl = $('send-char-count')
+    const useEmbedEl = $('send-use-embed')
+    const embedFieldsEl = $('send-embed-fields')
+    const embedTitleEl = $('send-embed-title')
+    const embedDescEl = $('send-embed-description')
+    const embedColorPickerEl = $('send-embed-color-picker')
+    const embedColorEl = $('send-embed-color')
+    const embedUrlEl = $('send-embed-url')
+    const embedFooterEl = $('send-embed-footer')
+    const allowUsersEl = $('send-allow-users')
+    const allowRolesEl = $('send-allow-roles')
+    const allowEveryoneEl = $('send-allow-everyone')
+    const pingRepliedEl = $('send-ping-replied')
+    const suppressNotifEl = $('send-suppress-notifications')
+    const suppressEmbedsEl = $('send-suppress-embeds')
+    const confirmToggleEl = $('send-confirm-toggle')
+    const submitBtn = $('send-submit-btn')
+
+    const activeGuildObj = () => state.guilds.find(g => String(g.id) === String(f.guildId)) || null
+    const resolvedChannelId = () => (f.manualChannelId || '').trim() || (f.channelId || '').trim()
+    const resolvedChannelObj = () => channelById.get(resolvedChannelId()) || null
+
+    const syncStateFromDom = () => {
+      f.channelId = chSelectEl.value
+      f.manualChannelId = chManualEl.value.trim()
+      f.content = contentEl.value
+      f.replyToMessageId = replyEl.value.trim()
+      f.useEmbed = useEmbedEl.checked
+      f.embedTitle = embedTitleEl.value
+      f.embedDescription = embedDescEl.value
+      f.embedColor = embedColorEl.value.trim()
+      f.embedUrl = embedUrlEl.value.trim()
+      f.embedFooter = embedFooterEl.value
+      f.allowUsers = allowUsersEl.checked
+      f.allowRoles = allowRolesEl.checked
+      f.allowEveryone = allowEveryoneEl.checked
+      f.pingRepliedUser = pingRepliedEl.checked
+      f.suppressNotifications = suppressNotifEl.checked
+      f.suppressEmbeds = suppressEmbedsEl.checked
+      f.confirmBeforeSend = confirmToggleEl.checked
+    }
+
+    const updatePreview = () => {
+      syncStateFromDom()
+      const len = f.content.length
+      charCountEl.textContent = `${fmtNum(len)} / 2000`
+      charCountEl.className = `send-char-count${len > 2000 ? ' over' : (len >= 1800 ? ' warn' : '')}`
+
+      const chId = resolvedChannelId()
+      const chObj = resolvedChannelObj()
+      const gObj = activeGuildObj()
+      const chLabel = chObj
+        ? `${channelTypePrefix(chObj)}${chObj.name}`
+        : (chId ? `ID: ${chId}` : '未選択')
+      $('send-target-badge').textContent = `${gObj?.name || f.guildId} · ${chLabel}`
+
+      if (chObj?.topic) {
+        chTopicEl.textContent = `トピック: ${chObj.topic}`
+        chTopicEl.classList.remove('hidden')
+      } else {
+        chTopicEl.textContent = ''
+        chTopicEl.classList.add('hidden')
+      }
+
+      const parsedReply = parseDiscordMessageLink(f.replyToMessageId)
+      pingRepliedEl.disabled = !parsedReply.messageId
+
+      const hasContent = Boolean(f.content.trim())
+      const hasEmbed = f.useEmbed && Boolean(f.embedTitle.trim() || f.embedDescription.trim())
+      const hexColor = /^#[0-9a-f]{6}$/i.test(f.embedColor) ? f.embedColor : '#14b8a6'
+      const validEmbedUrl = safeUrl(f.embedUrl)
+
+      const flagBadges = []
+      if (!f.allowUsers && !f.allowRoles && !f.allowEveryone) {
+        flagBadges.push(badge('メンション通知OFF', 'badge-ok'))
+      } else {
+        if (f.allowUsers) flagBadges.push(badge('@user 通知ON', 'badge-info'))
+        if (f.allowRoles) flagBadges.push(badge('@role 通知ON', 'badge-warn'))
+        if (f.allowEveryone) flagBadges.push(badge('@everyone / @here 通知ON', 'badge-danger'))
+      }
+      if (parsedReply.messageId) {
+        flagBadges.push(badge(f.pingRepliedUser ? '返信先へ通知ON' : '返信先へ通知OFF', f.pingRepliedUser ? 'badge-info' : 'badge-neutral'))
+      }
+      if (f.suppressNotifications) flagBadges.push(badge('サイレント送信', 'badge-neutral'))
+      if (f.suppressEmbeds) flagBadges.push(badge(hasEmbed ? 'Embed展開OFF（添付Embedも非表示）' : 'URL展開OFF', hasEmbed ? 'badge-warn' : 'badge-neutral'))
+
+      const botName = state.meta?.botName || 'RoboPolice'
+      const embedPreviewHtml = hasEmbed
+        ? `<div class="discord-embed-preview" style="border-left-color:${escapeHtml(hexColor)}">
+            ${f.embedTitle.trim() ? `<div class="discord-embed-title">${validEmbedUrl ? `<a href="${escapeHtml(validEmbedUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(f.embedTitle.trim())}</a>` : escapeHtml(f.embedTitle.trim())}</div>` : ''}
+            ${f.embedDescription.trim() ? `<div class="discord-embed-desc">${escapeHtml(f.embedDescription.trim())}</div>` : ''}
+            ${f.embedFooter.trim() ? `<div class="discord-embed-footer">${escapeHtml(f.embedFooter.trim())}</div>` : ''}
+          </div>`
+        : ''
+
+      $('send-preview-box').innerHTML = `
+        <div class="discord-preview-card">
+          ${parsedReply.messageId ? `<div class="discord-reply-banner">↩ 返信先メッセージ: <span class="mono">${escapeHtml(parsedReply.messageId)}</span></div>` : ''}
+          <div class="discord-preview-head">
+            <strong>${escapeHtml(botName)}</strong>
+            <span class="discord-bot-tag">APP</span>
+            <span class="small muted">${escapeHtml(chLabel)}</span>
+          </div>
+          ${hasContent
+            ? `<div class="discord-preview-body">${escapeHtml(f.content)}</div>`
+            : (!hasEmbed ? '<div class="small muted">本文または Embed を入力するとここにプレビューが表示されます。</div>' : '')}
+          ${embedPreviewHtml}
+          <div class="send-preview-flags">${flagBadges.join('')}</div>
+        </div>`
+    }
+
+    const renderHistory = () => {
+      const box = $('send-history-root')
+      const countEl = $('send-history-count')
+      if (countEl) countEl.textContent = `${fmtNum(state.sendHistory.length)} 件`
+      if (!state.sendHistory.length) {
+        box.innerHTML = '<div class="empty-state" style="padding:20px 10px">まだ送信履歴がありません</div>'
+        return
+      }
+      box.innerHTML = `
+        <div class="msg-list">
+          ${state.sendHistory.map((item, idx) => `
+            <div class="msg-item">
+              <div class="msg-head">
+                <span><strong>${escapeHtml(item.guild_name || item.guild_id)}</strong> · #${escapeHtml(item.channel_name || item.channel_id)}</span>
+                <span class="mono">${fmtDate(item.ts)}</span>
+              </div>
+              <div class="msg-text">${escapeHtml(item.content || '（Embedのみ）')}</div>
+              ${item.embeds?.length ? `<div style="margin-top:4px">${badge(`Embed: ${item.embeds[0].title || '埋め込みあり'}`, 'badge-info')}</div>` : ''}
+              <div class="row-actions" style="margin-top:8px">
+                ${safeUrl(item.jumpUrl) ? `<a class="ghost-btn btn-sm" href="${escapeHtml(safeUrl(item.jumpUrl))}" target="_blank" rel="noopener noreferrer">Discordで開く</a>` : ''}
+                <button class="secondary-btn btn-sm" type="button" data-send-reuse="${idx}">再入力</button>
+                <button class="danger-btn btn-sm" type="button" data-send-delete="${idx}">削除</button>
+              </div>
+            </div>`).join('')}
+        </div>`
+
+      box.querySelectorAll('[data-send-reuse]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const item = state.sendHistory[Number(btn.dataset.sendReuse)]
+          if (!item) return
+          f.guildId = String(item.guild_id)
+          f.channelId = String(item.channel_id)
+          f.manualChannelId = ''
+          f.content = item.content || ''
+          f.replyToMessageId = item.replyToMessageId || ''
+          const emb = item.embeds?.[0] || null
+          f.useEmbed = Boolean(emb)
+          f.embedTitle = emb?.title || ''
+          f.embedDescription = emb?.description || ''
+          f.embedUrl = emb?.url || ''
+          f.embedFooter = emb?.footer?.text || ''
+          f.embedColor = typeof emb?.color === 'number'
+            ? `#${emb.color.toString(16).padStart(6, '0')}`
+            : '#14b8a6'
+          renderSendPage(root)
+        })
+      })
+
+      box.querySelectorAll('[data-send-delete]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const idx = Number(btn.dataset.sendDelete)
+          const item = state.sendHistory[idx]
+          if (!item) return
+          confirmDeleteMessages([item], {
+            title: '送信したメッセージの削除を確認',
+            guildId: item.guild_id,
+            onDeleted: () => {
+              state.sendHistory = state.sendHistory.filter(x => x.id !== item.id)
+              renderHistory()
+            }
+          })
+        })
+      })
+    }
+
+    const executeSend = async payload => {
+      submitBtn.disabled = true
+      const origLabel = submitBtn.textContent
+      submitBtn.textContent = '送信中…'
+      try {
+        const sent = await api('/api/messages/send', { method: 'POST', body: payload })
+        const gObj = activeGuildObj()
+        state.sendHistory.unshift({
+          id: sent.id,
+          guild_id: sent.guildId,
+          guild_name: gObj?.name || sent.guildId,
+          channel_id: sent.channelId,
+          channel_name: sent.channelName || resolvedChannelObj()?.name || sent.channelId,
+          author_username: state.meta?.botName || 'RoboPolice',
+          content: sent.content,
+          embeds: sent.embeds || [],
+          jumpUrl: sent.jumpUrl,
+          replyToMessageId: sent.replyToMessageId || null,
+          ts: sent.timestamp
+        })
+        if (state.sendHistory.length > 20) state.sendHistory.length = 20
+
+        toast(`#${sent.channelName || sent.channelId} にメッセージを送信しました`, 'ok')
+        f.content = ''
+        f.replyToMessageId = ''
+        f.embedTitle = ''
+        f.embedDescription = ''
+        f.embedUrl = ''
+        f.embedFooter = ''
+        contentEl.value = ''
+        replyEl.value = ''
+        embedTitleEl.value = ''
+        embedDescEl.value = ''
+        embedUrlEl.value = ''
+        embedFooterEl.value = ''
+        updatePreview()
+        renderHistory()
+      } finally {
+        submitBtn.disabled = false
+        submitBtn.textContent = origLabel
+      }
+    }
+
+    const handleSubmit = async () => {
+      syncStateFromDom()
+      const chId = resolvedChannelId()
+      if (!f.guildId) {
+        toast('送信先サーバーを選択してください', 'warn')
+        return
+      }
+      if (!/^\d{15,25}$/.test(chId)) {
+        toast('送信先チャンネルを選択するか、有効なチャンネルID（15〜25桁の数字）を入力してください', 'warn')
+        return
+      }
+      if (f.content.length > 2000) {
+        toast(`メッセージ本文は 2000 文字以内にしてください（現在 ${f.content.length} 文字）`, 'warn')
+        return
+      }
+
+      let embedPayload = null
+      if (f.useEmbed) {
+        const hasEmbedFields = Boolean(f.embedTitle.trim() || f.embedDescription.trim() || f.embedFooter.trim() || f.embedUrl.trim())
+        if (hasEmbedFields) {
+          if (!f.embedTitle.trim() && !f.embedDescription.trim()) {
+            toast('Embed を使う場合はタイトルまたは説明文を入力してください', 'warn')
+            return
+          }
+          if (f.embedColor && !/^#?[0-9a-f]{6}$/i.test(f.embedColor)) {
+            toast('Embed の色は #RRGGBB 形式で指定してください（例: #14b8a6）', 'warn')
+            return
+          }
+          if (f.embedUrl && !safeUrl(f.embedUrl)) {
+            toast('Embed の URL は http:// または https:// で始めてください', 'warn')
+            return
+          }
+          embedPayload = {
+            title: f.embedTitle.trim(),
+            description: f.embedDescription.trim(),
+            color: f.embedColor || null,
+            url: f.embedUrl.trim() || null,
+            footer: f.embedFooter.trim() || null
+          }
+        }
+      }
+
+      if (!f.content.trim() && !embedPayload) {
+        toast('メッセージ本文または Embed の内容を入力してください', 'warn')
+        return
+      }
+
+      const parsedReply = parseDiscordMessageLink(f.replyToMessageId)
+      if (parsedReply.messageId && !/^\d{15,25}$/.test(parsedReply.messageId)) {
+        toast('返信先メッセージIDが不正です（15〜25桁の数字またはDiscordメッセージURL）', 'warn')
+        return
+      }
+
+      const payload = {
+        guildId: f.guildId,
+        channelId: chId,
+        content: f.content,
+        embed: embedPayload,
+        replyToMessageId: parsedReply.messageId || null,
+        allowMentions: {
+          users: f.allowUsers,
+          roles: f.allowRoles,
+          everyone: f.allowEveryone
+        },
+        pingRepliedUser: f.pingRepliedUser,
+        suppressNotifications: f.suppressNotifications,
+        suppressEmbeds: f.suppressEmbeds
+      }
+
+      const mustConfirm = f.confirmBeforeSend || f.allowEveryone
+      if (!mustConfirm) {
+        try {
+          await executeSend(payload)
+        } catch (e) {
+          toast(`送信に失敗しました: ${e.message}`, 'error')
+        }
+        return
+      }
+
+      const gObj = activeGuildObj()
+      const chObj = resolvedChannelObj()
+      const chLabel = chObj ? `${channelTypePrefix(chObj)}${chObj.name}` : `ID: ${chId}`
+      const bodyHtml = `
+        ${f.allowEveryone || f.allowRoles
+          ? `<div class="modal-warning-box"><strong>${f.allowEveryone ? '@everyone / @here の全体通知が有効です。' : 'ロールメンション通知が有効です。'}</strong> 対象チャンネルのメンバーに通知が届きます。送信先をよく確認してください。</div>`
+          : ''}
+        <div class="kv-list">
+          <span class="kv-key">送信先サーバー</span><span class="kv-val"><strong>${escapeHtml(gObj?.name || f.guildId)}</strong> <span class="mono small muted">(${escapeHtml(f.guildId)})</span></span>
+          <span class="kv-key">送信先チャンネル</span><span class="kv-val"><strong>${escapeHtml(chLabel)}</strong> <span class="mono small muted">(${escapeHtml(chId)})</span></span>
+          ${parsedReply.messageId ? `<span class="kv-key">返信先メッセージ</span><span class="kv-val mono">${escapeHtml(parsedReply.messageId)}</span>` : ''}
+        </div>
+        <div class="msg-item">
+          <div class="msg-text">${escapeHtml(f.content || '（本文なし・Embedのみ）')}</div>
+          ${embedPayload ? `<div style="margin-top:8px">${badge(`Embed: ${embedPayload.title || embedPayload.description.slice(0, 40)}`, 'badge-info')}</div>` : ''}
+        </div>`
+
+      openConfirmModal({
+        title: 'メッセージの送信を確認',
+        subtitle: `${gObj?.name || f.guildId} · ${chLabel}`,
+        bodyHtml,
+        confirmLabel: 'このチャンネルに送信する',
+        confirmClass: f.allowEveryone ? 'danger-btn' : 'primary-btn',
+        onConfirm: () => executeSend(payload)
+      })
+    }
+
+    guildEl.addEventListener('change', () => {
+      f.guildId = guildEl.value
+      f.channelId = ''
+      f.manualChannelId = ''
+      f.channelQuery = ''
+      renderSendPage(root)
+    })
+
+    $('send-reload-channels-btn').addEventListener('click', () => {
+      renderSendPage(root, { forceReloadChannels: true })
+    })
+
+    chFilterEl.addEventListener('input', () => {
+      f.channelQuery = chFilterEl.value
+      chSelectEl.innerHTML = buildChannelSelectOptionsHtml(channels, {
+        selectedId: f.channelId,
+        query: f.channelQuery
+      })
+      updatePreview()
+    })
+
+    chSelectEl.addEventListener('change', () => {
+      if (chSelectEl.value) {
+        chManualEl.value = ''
+      }
+      updatePreview()
+    })
+
+    chManualEl.addEventListener('input', updatePreview)
+
+    replyEl.addEventListener('input', () => {
+      const parsed = parseDiscordMessageLink(replyEl.value)
+      if (parsed.channelId && parsed.messageId) {
+        replyEl.value = parsed.messageId
+        if (!parsed.guildId || parsed.guildId === String(f.guildId)) {
+          if (channelById.has(parsed.channelId)) {
+            chSelectEl.value = parsed.channelId
+            chManualEl.value = ''
+          } else {
+            chManualEl.value = parsed.channelId
+          }
+          toast('DiscordリンクからチャンネルとメッセージIDを反映しました', 'info')
+        }
+      }
+      updatePreview()
+    })
+
+    useEmbedEl.addEventListener('change', () => {
+      embedFieldsEl.classList.toggle('hidden', !useEmbedEl.checked)
+      updatePreview()
+    })
+
+    embedColorPickerEl.addEventListener('input', () => {
+      embedColorEl.value = embedColorPickerEl.value
+      updatePreview()
+    })
+
+    embedColorEl.addEventListener('input', () => {
+      const val = embedColorEl.value.trim()
+      if (/^#[0-9a-f]{6}$/i.test(val)) embedColorPickerEl.value = val
+      updatePreview()
+    })
+
+    for (const el of [contentEl, embedTitleEl, embedDescEl, embedUrlEl, embedFooterEl]) {
+      el.addEventListener('input', updatePreview)
+    }
+    for (const el of [allowUsersEl, allowRolesEl, allowEveryoneEl, pingRepliedEl, suppressNotifEl, suppressEmbedsEl, confirmToggleEl]) {
+      el.addEventListener('change', updatePreview)
+    }
+
+    for (const ta of [contentEl, embedDescEl]) {
+      ta.addEventListener('keydown', e => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault()
+          handleSubmit()
+        }
+      })
+    }
+
+    $('send-clear-btn').addEventListener('click', () => {
+      f.content = ''
+      f.replyToMessageId = ''
+      f.embedTitle = ''
+      f.embedDescription = ''
+      f.embedUrl = ''
+      f.embedFooter = ''
+      f.allowUsers = false
+      f.allowRoles = false
+      f.allowEveryone = false
+      f.pingRepliedUser = false
+      f.suppressNotifications = false
+      f.suppressEmbeds = false
+      renderSendPage(root)
+    })
+
+    $('send-message-form').addEventListener('submit', e => {
+      e.preventDefault()
+      handleSubmit()
+    })
+
+    updatePreview()
+    renderHistory()
   }
 
   async function renderBans (root) {
@@ -3259,6 +3990,12 @@
       state.messagesFilter.offset = 0
       state.messagesFilter.channelId = ''
       state.messagesFilter.includeLive = false
+      if (state.guildId) {
+        state.sendForm.guildId = state.guildId
+        state.sendForm.channelId = ''
+        state.sendForm.manualChannelId = ''
+        state.sendForm.channelQuery = ''
+      }
       state.mentionsFilter.offset = 0
       state.knowledgeFilter.offset = 0
       updateAlertBadge()
@@ -3267,6 +4004,7 @@
     })
     $('refresh-btn').addEventListener('click', async () => {
       state.channelsByGuild = {}
+      state.liveChannelsByGuild = {}
       await loadGuilds().catch(() => {})
       await checkHealth()
       await renderCurrentView()

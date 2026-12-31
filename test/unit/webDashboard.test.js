@@ -127,6 +127,25 @@ describe('webDashboard HTTP server & API', () => {
         calls.push(['searchMessages', opts])
         return { total: 1, limit: 50, offset: 0, source: opts.source, matchMode: opts.matchMode, items: [{ id: 'm1', content: 'hello' }] }
       },
+      sendChannelMessage: async opts => {
+        calls.push(['sendChannelMessage', opts])
+        if (!opts.content && !opts.embed) return { error: 'content or embed required', status: 400 }
+        return {
+          data: {
+            id: '999900001111222233',
+            guildId: opts.guildID,
+            channelId: opts.channelID,
+            channelName: 'general',
+            channelType: 0,
+            content: opts.content || '',
+            embeds: opts.embed ? [opts.embed] : [],
+            jumpUrl: `https://discord.com/channels/${opts.guildID}/${opts.channelID}/999900001111222233`,
+            timestamp: '2026-12-31T12:00:00.000Z',
+            replyToMessageId: opts.replyToMessageId || null,
+            operator: opts.operator
+          }
+        }
+      },
       deleteMessagesByIds: async opts => {
         calls.push(['deleteMessagesByIds', opts])
         if (!Array.isArray(opts.messageIds) || opts.messageIds.length === 0) return { error: 'messageIds required', status: 400 }
@@ -384,6 +403,71 @@ describe('webDashboard HTTP server & API', () => {
     const spaMessages = await rawRequest(baseUrl, '/messages')
     assert.equal(spaMessages.status, 200)
     assert.match(spaMessages.text, /nav-messages/)
+  })
+
+  test('channel message send endpoint validates input, forwards operator/options, supports live channel listing, and enforces CSRF', async () => {
+    const liveChans = await rawRequest(baseUrl, '/api/channels?guildId=100&live=1')
+    assert.equal(liveChans.status, 200)
+    assert.equal(calls.at(-1)[0], 'listChannels')
+    assert.deepEqual(calls.at(-1)[1], { guildID: '100', live: true })
+
+    const badGuild = await rawRequest(baseUrl, '/api/messages/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channelId: '500', content: 'hi' })
+    })
+    assert.equal(badGuild.status, 400)
+
+    const badChannel = await rawRequest(baseUrl, '/api/messages/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ guildId: '100', content: 'hi' })
+    })
+    assert.equal(badChannel.status, 400)
+
+    const emptyPayload = await rawRequest(baseUrl, '/api/messages/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ guildId: '100', channelId: '500', content: '' })
+    })
+    assert.equal(emptyPayload.status, 400)
+
+    const badOrigin = await rawRequest(baseUrl, '/api/messages/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: JSON.stringify({ guildId: '100', channelId: '500', content: 'hi' })
+    })
+    assert.equal(badOrigin.status, 403)
+
+    const okSend = await rawRequest(baseUrl, '/api/messages/send', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Access-Authenticated-User-Email': 'mod@wax100.io'
+      },
+      body: JSON.stringify({
+        guildId: '100',
+        channelId: '500',
+        content: 'こんにちは！',
+        embed: { title: '案内', description: 'テスト本文', color: '#14b8a6' },
+        replyToMessageId: '123456789012345678',
+        allowMentions: { users: true, roles: false, everyone: false },
+        pingRepliedUser: true,
+        suppressNotifications: true,
+        suppressEmbeds: false
+      })
+    })
+    assert.equal(okSend.status, 201)
+    assert.equal(okSend.json.id, '999900001111222233')
+    assert.equal(okSend.json.jumpUrl, 'https://discord.com/channels/100/500/999900001111222233')
+    assert.equal(okSend.json.operator, 'cf:mod@wax100.io')
+    assert.equal(calls.at(-1)[0], 'sendChannelMessage')
+    assert.equal(calls.at(-1)[1].suppressNotifications, true)
+    assert.equal(calls.at(-1)[1].pingRepliedUser, true)
+
+    const spaSend = await rawRequest(baseUrl, '/send')
+    assert.equal(spaSend.status, 200)
+    assert.match(spaSend.text, /nav-send/)
   })
 
   test('write endpoints update alerts/settings and broadcast guildSettingsUpdated to workers', async () => {
@@ -729,6 +813,11 @@ describe('webDashboard Zenoh SSE & realtime endpoints', () => {
     assert.ok(css.includes('.confirm-modal') && css.includes('.search-hit') && css.includes('.msg-action-bar'), 'styles.css must style confirm modal, search hits, and action bar')
     assert.equal(css.includes('var(--radius);'), false, 'confirm-modal must not reference undefined --radius custom property')
     assert.equal(css.includes('var(--shadow);'), false, 'confirm-modal must not reference undefined --shadow custom property')
+
+    // Channel message sender UI assertions
+    assert.ok(html.includes('id="nav-send"'), 'index.html must expose send nav item')
+    assert.ok(appJs.includes('async function renderSendPage') && appJs.includes('/api/messages/send') && appJs.includes('function parseDiscordMessageLink') && appJs.includes('data-reply-msg='), 'app.js must implement channel message sender view and reply handoff')
+    assert.ok(css.includes('.discord-preview-card') && css.includes('.send-options-grid') && css.includes('.send-embed-box'), 'styles.css must style message sender form and Discord preview card')
   })
 
   test('returns HTTP 504 with actionable message when a DB query hits statement_timeout (57014)', async () => {
