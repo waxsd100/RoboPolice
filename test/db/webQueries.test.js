@@ -388,4 +388,58 @@ describe('webQueries (Postgres)', { skip: !database.available && 'needs PGHOST' 
     const chRows = await queries.listChannels({ guildID: gId })
     assert.ok(chRows.some(c => c.id === newChId && c.name === 'web-announcements'))
   })
+
+  test('omikuji management queries list draws with profiles and reset individual or all draws in a guild', async () => {
+    const omikujiStore = require('../../src/db/interfaces/postgres/omikuji')
+    const gId = '100000000000000001'
+    const g2Id = '100000000000000002'
+    const u1 = '300000000000000001'
+    const u2 = '300000000000000002'
+
+    await omikujiStore.saveDraw({
+      guildID: gId,
+      userID: u1,
+      result: '**第29番末吉**\n\n立ち止まって考えよ。',
+      messageUrl: `https://discord.com/channels/${gId}/200000000000000001/900000000000000001`
+    })
+    await omikujiStore.saveDraw({
+      guildID: gId,
+      userID: u2,
+      result: '**第1番大吉**\n\n万事うまくいく。',
+      messageUrl: `https://discord.com/channels/${gId}/200000000000000001/900000000000000002`
+    })
+    await omikujiStore.saveDraw({
+      guildID: g2Id,
+      userID: u1,
+      result: '**第7番中吉**\n\n別サーバーの結果。',
+      messageUrl: `https://discord.com/channels/${g2Id}/200000000000000002/900000000000000003`
+    })
+
+    const settings = await queries.getGuildSettingsDetail(gId)
+    assert.equal(settings.omikujiDraws.length, 2)
+    assert.ok(settings.omikujiDraws.some(d => d.user_id === u1 && d.global_name === '被疑者'))
+
+    const listed = await queries.listGuildOmikujiDraws(gId)
+    assert.equal(listed.items.length, 2)
+
+    const badUid = await queries.resetGuildOmikujiDraw(gId, 'bad-id')
+    assert.equal(badUid.status, 400)
+
+    const resetOne = await queries.resetGuildOmikujiDraw(gId, u1, { operator: 'cf:admin@wax100.io' })
+    assert.equal(resetOne.error, undefined)
+    assert.equal(resetOne.deleted.user_id, u1)
+    assert.equal(resetOne.items.length, 1)
+    assert.equal(await omikujiStore.getDraw(gId, u1), null)
+    // Other guild's draw for the same user must remain untouched
+    assert.ok(await omikujiStore.getDraw(g2Id, u1))
+
+    const resetMissing = await queries.resetGuildOmikujiDraw(gId, u1)
+    assert.equal(resetMissing.status, 404)
+
+    const resetAll = await queries.resetGuildOmikujiDraws(gId, { operator: 'cf:admin@wax100.io' })
+    assert.equal(resetAll.deletedCount, 1)
+    assert.deepEqual(resetAll.items, [])
+    assert.equal((await queries.listGuildOmikujiDraws(gId)).items.length, 0)
+    assert.ok(await omikujiStore.getDraw(g2Id, u1), 'guild reset must not touch other guilds')
+  })
 })

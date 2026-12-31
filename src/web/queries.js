@@ -10,6 +10,7 @@ const securityShieldSettings = require('../db/interfaces/postgres/securityShield
 const dbUpdate = require('../db/interfaces/postgres/update')
 const youtubeDB = require('../db/interfaces/postgres/youtube')
 const mentionLogsDB = require('../db/interfaces/postgres/mentionLogs')
+const omikujiStore = require('../db/interfaces/postgres/omikuji')
 const wordPurge = require('../bot/modules/wordPurge')
 const zenoh = require('../miscellaneous/zenoh')
 const discordSender = require('./discordSender')
@@ -1512,7 +1513,7 @@ async function listGuildEmojis ({ guildID = null, q = '', limit = 100, offset = 
 
 async function getGuildSettingsDetail (guildID) {
   if (!guildID) return null
-  const [guildRes, channelsRes, eventLogsRes, replyCfg, tagRules, tokenBombCfg, shieldCfg] = await Promise.all([
+  const [guildRes, channelsRes, eventLogsRes, replyCfg, tagRules, tokenBombCfg, shieldCfg, omikujiDraws] = await Promise.all([
     pool.query('SELECT * FROM v_guilds WHERE id = $1', [guildID]),
     pool.query(
       `SELECT id, name, ignored, msg_done, msg_read_count, msg_backfill_at
@@ -1525,7 +1526,8 @@ async function getGuildSettingsDetail (guildID) {
     replySettings.getReplySettings(guildID),
     serverTagRules.listRules(guildID),
     tokenBombSettings.getSettings(guildID),
-    securityShieldSettings.getSettings(guildID)
+    securityShieldSettings.getSettings(guildID),
+    omikujiStore.listDraws(guildID)
   ])
   const guild = guildRes.rows[0]
   if (!guild) return null
@@ -1585,7 +1587,8 @@ async function getGuildSettingsDetail (guildID) {
     eventLogs,
     serverTagRules: tagRules,
     tokenBombSettings: tokenBombCfg,
-    securityShieldSettings: shieldCfg
+    securityShieldSettings: shieldCfg,
+    omikujiDraws
   }
 }
 
@@ -1916,6 +1919,62 @@ async function updateGuildSecurityShieldSettings (guildID, patch = {}, { operato
   }
 }
 
+async function listGuildOmikujiDraws (guildID) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  const items = await omikujiStore.listDraws(guildID)
+  return { items }
+}
+
+async function resetGuildOmikujiDraw (guildID, userID, { operator = 'web-console' } = {}) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  const cleanUserID = String(userID || '').trim()
+  if (!DISCORD_ID_RE.test(cleanUserID)) {
+    return { error: '有効なユーザーID（15〜25桁の数字）を指定してください', status: 400 }
+  }
+  const deleted = await omikujiStore.deleteDraw(guildID, cleanUserID)
+  if (!deleted) {
+    return { error: '指定されたユーザーのおみくじ履歴が見つかりませんでした', status: 404 }
+  }
+  const actorLabel = formatWebActorLabel(operator)
+  global.logger?.info?.(`[WEB-OMIKUJI]: Reset omikuji draw for user ${cleanUserID} in guild ${guildID} by ${actorLabel}`)
+  if (zenoh.isEnabled()) {
+    zenoh.publishEvent({
+      guildId: String(guildID),
+      kind: 'security',
+      severity: 'info',
+      title: `おみくじ履歴をリセット (ユーザー ${cleanUserID})`,
+      summary: `実行: ${actorLabel}`,
+      meta: { action: 'omikuji_reset_user', userId: cleanUserID, operator: operator || 'web-console' }
+    })
+  }
+  const items = await omikujiStore.listDraws(guildID)
+  return { deleted, items }
+}
+
+async function resetGuildOmikujiDraws (guildID, { operator = 'web-console' } = {}) {
+  if (!guildID || !(await ensureGuildExists(guildID))) {
+    return { error: 'Guild not found', status: 404 }
+  }
+  const deletedCount = await omikujiStore.deleteGuildDraws(guildID)
+  const actorLabel = formatWebActorLabel(operator)
+  global.logger?.info?.(`[WEB-OMIKUJI]: Reset all (${deletedCount}) omikuji draws in guild ${guildID} by ${actorLabel}`)
+  if (zenoh.isEnabled()) {
+    zenoh.publishEvent({
+      guildId: String(guildID),
+      kind: 'security',
+      severity: 'warn',
+      title: `サーバー全員のおみくじ履歴をリセット (${deletedCount}件)`,
+      summary: `実行: ${actorLabel}`,
+      meta: { action: 'omikuji_reset_guild', deletedCount, operator: operator || 'web-console' }
+    })
+  }
+  return { deletedCount, items: [] }
+}
+
 module.exports = {
   REVIEW_STATUSES,
   PROFILE_STATUSES,
@@ -1956,5 +2015,8 @@ module.exports = {
   getGuildTokenBombSettings,
   updateGuildTokenBombSettings,
   getGuildSecurityShieldSettings,
-  updateGuildSecurityShieldSettings
+  updateGuildSecurityShieldSettings,
+  listGuildOmikujiDraws,
+  resetGuildOmikujiDraw,
+  resetGuildOmikujiDraws
 }

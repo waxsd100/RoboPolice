@@ -55,7 +55,24 @@ describe('omikuji utility', () => {
     assert.equal(omikuji.isConfigured(), false)
   })
 
-  test('omikujiRoute decides direct pre-fetch, borderline tool fallback, and non-omikuji suppression', () => {
+  test('quoteOmikuji and composeOmikujiReply place quoted original omikuji above AI commentary', () => {
+    const formatted = '**第12番大吉**\n\n願い事は叶います。\n待ち人は来ます。'
+    const expectedQuote = '> **第12番大吉**\n>\n> 願い事は叶います。\n> 待ち人は来ます。'
+    assert.equal(omikuji.quoteOmikuji(formatted), expectedQuote)
+    assert.equal(
+      omikuji.composeOmikujiReply(formatted, '大吉おめでとう！今年はいい年になりそうだね！'),
+      `${expectedQuote}\n\n大吉おめでとう！今年はいい年になりそうだね！`
+    )
+    assert.equal(omikuji.composeOmikujiReply(formatted, ''), expectedQuote)
+    assert.equal(omikuji.composeOmikujiReply('', '普通の返信'), '普通の返信')
+    // Idempotent if commentary already starts with the quoted original
+    assert.equal(
+      omikuji.composeOmikujiReply(formatted, `${expectedQuote}\n\nすでに含まれてるコメント`),
+      `${expectedQuote}\n\nすでに含まれてるコメント`
+    )
+  })
+
+  test('omikujiRoute decides direct pre-fetch, borderline tool fallback, announcement guards, and non-omikuji suppression', () => {
     assert.deepEqual(
       omikuji.omikujiRoute({ configured: false, decision: { intent: 'chat', isOmikuji: true, omikujiProb: 0.95 } }),
       { route: false, offerTool: false, why: null }
@@ -67,6 +84,18 @@ describe('omikuji utility', () => {
     assert.deepEqual(
       omikuji.omikujiRoute({ configured: true, trivialGreeting: true, decision: null }),
       { route: false, offerTool: false, why: null }
+    )
+    assert.deepEqual(
+      omikuji.omikujiRoute({ configured: true, announcement: true, decision: { intent: 'chat', isOmikuji: true, omikujiProb: 0.95 } }),
+      { route: false, offerTool: false, why: null }
+    )
+    assert.deepEqual(
+      omikuji.omikujiRoute({
+        configured: true,
+        decision: { intent: 'chat', isOmikuji: true, omikujiProb: 0.91 },
+        request: 'お知らせ！おみくじ機能が追加されたのでぜひ引いてみてね'
+      }),
+      { route: false, offerTool: true, why: 'announcement phrasing; deferring omikuji to model (p=0.91)' }
     )
     assert.deepEqual(
       omikuji.omikujiRoute({ configured: true, decision: { intent: 'event', isOmikuji: true, omikujiProb: 0.95 } }),

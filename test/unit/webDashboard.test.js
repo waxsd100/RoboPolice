@@ -240,6 +240,22 @@ describe('webDashboard HTTP server & API', () => {
         if (body.aiModAction === 'bogus') return { error: 'Invalid aiModAction', status: 400 }
         const settings = { guildID: gId, aiModEnabled: body.aiModEnabled !== false, aiModAction: body.aiModAction || 'alert_only', aiModThreshold: body.aiModThreshold || 75 }
         return { settings, data: { guild: { id: gId }, securityShieldSettings: settings } }
+      },
+      async listGuildOmikujiDraws (gId) {
+        calls.push(['listGuildOmikujiDraws', gId])
+        if (gId !== '100') return { error: 'Guild not found', status: 404 }
+        return { items: [{ guild_id: '100', user_id: '200', result: '**第29番末吉**\n\n本文', message_url: 'https://discord.com/channels/100/500/900' }] }
+      },
+      async resetGuildOmikujiDraw (gId, uId, opts) {
+        calls.push(['resetGuildOmikujiDraw', gId, uId, opts])
+        if (gId !== '100') return { error: 'Guild not found', status: 404 }
+        if (uId !== '200') return { error: 'Draw not found', status: 404 }
+        return { deleted: { guild_id: gId, user_id: uId }, items: [] }
+      },
+      async resetGuildOmikujiDraws (gId, opts) {
+        calls.push(['resetGuildOmikujiDraws', gId, opts])
+        if (gId !== '100') return { error: 'Guild not found', status: 404 }
+        return { deletedCount: 3, items: [] }
       }
     }
 
@@ -468,6 +484,38 @@ describe('webDashboard HTTP server & API', () => {
     const spaSend = await rawRequest(baseUrl, '/send')
     assert.equal(spaSend.status, 200)
     assert.match(spaSend.text, /nav-send/)
+  })
+
+  test('omikuji endpoints list draws, reset single user or whole guild, and enforce CSRF', async () => {
+    const listOk = await rawRequest(baseUrl, '/api/guilds/100/omikuji')
+    assert.equal(listOk.status, 200)
+    assert.equal(listOk.json.items.length, 1)
+    assert.equal(listOk.json.items[0].user_id, '200')
+    assert.equal((await rawRequest(baseUrl, '/api/guilds/999/omikuji')).status, 404)
+
+    const csrfBlocked = await rawRequest(baseUrl, '/api/guilds/100/omikuji/200', {
+      method: 'DELETE',
+      headers: { Origin: 'https://evil.example' }
+    })
+    assert.equal(csrfBlocked.status, 403)
+
+    const resetUser = await rawRequest(baseUrl, '/api/guilds/100/omikuji/200', {
+      method: 'DELETE',
+      headers: { 'CF-Access-Authenticated-User-Email': 'ops@wax100.io' }
+    })
+    assert.equal(resetUser.status, 200)
+    assert.equal(resetUser.json.deleted.user_id, '200')
+    assert.equal(calls.at(-1)[3].operator, 'cf:ops@wax100.io')
+
+    assert.equal((await rawRequest(baseUrl, '/api/guilds/100/omikuji/999', { method: 'DELETE' })).status, 404)
+
+    const resetAll = await rawRequest(baseUrl, '/api/guilds/100/omikuji', {
+      method: 'DELETE',
+      headers: { 'CF-Access-Authenticated-User-Email': 'ops@wax100.io' }
+    })
+    assert.equal(resetAll.status, 200)
+    assert.equal(resetAll.json.deletedCount, 3)
+    assert.equal(calls.at(-1)[2].operator, 'cf:ops@wax100.io')
   })
 
   test('write endpoints update alerts/settings and broadcast guildSettingsUpdated to workers', async () => {
@@ -818,6 +866,9 @@ describe('webDashboard Zenoh SSE & realtime endpoints', () => {
     assert.ok(html.includes('id="nav-send"'), 'index.html must expose send nav item')
     assert.ok(appJs.includes('async function renderSendPage') && appJs.includes('/api/messages/send') && appJs.includes('function parseDiscordMessageLink') && appJs.includes('data-reply-msg='), 'app.js must implement channel message sender view and reply handoff')
     assert.ok(css.includes('.discord-preview-card') && css.includes('.send-options-grid') && css.includes('.send-embed-box'), 'styles.css must style message sender form and Discord preview card')
+
+    // Omikuji reset UI assertions
+    assert.ok(appJs.includes('id="omikuji-panel"') && appJs.includes('data-reset-omikuji-user=') && appJs.includes('omikuji-reset-all-btn') && appJs.includes('/omikuji'), 'app.js must expose omikuji list and reset controls in settings')
   })
 
   test('returns HTTP 504 with actionable message when a DB query hits statement_timeout (57014)', async () => {

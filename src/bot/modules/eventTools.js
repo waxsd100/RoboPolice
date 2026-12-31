@@ -607,7 +607,11 @@ function createTools ({ guild, member, originChannel = null, enforceUrlProvenanc
     else if (!omikujiToolOffered && idx !== -1) declarations.splice(idx, 1)
   }
 
-  return { declarations, call, sources, readMessage, readThread, progress, allowUrlsFrom, prepareOmikuji, setOmikujiToolEnabled, commitOmikuji }
+  function pendingOmikujiResult () {
+    return pendingOmikuji?.result || null
+  }
+
+  return { declarations, call, sources, readMessage, readThread, progress, allowUrlsFrom, prepareOmikuji, setOmikujiToolEnabled, pendingOmikujiResult, commitOmikuji }
 }
 
 async function scheduledEvents (guild) {

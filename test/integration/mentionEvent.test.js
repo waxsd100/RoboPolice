@@ -2605,7 +2605,7 @@ describe('mention → event / forum post (integration)', () => {
       assert.equal(apiHits, 1)
       assert.equal(draws.size, 0, 'failed reply must not consume the draw')
 
-      // 2. Successful draw persists the formatted result and reply jump URL.
+      // 2. Successful draw prepends verbatim quoted original above AI commentary and persists result + reply jump URL.
       const requests1 = installGemini([
         [call('draw_omikuji', {})],
         [call('submit_chat_reply', { text: 'おみくじの結果は5番の中吉だったよ！落ち着いて進めばいい流れが来そう。' })]
@@ -2615,6 +2615,10 @@ describe('mention → event / forum post (integration)', () => {
       const firstCh = createChannel()
       await mentionEvent.handle(mention(firstCh.channel, '<@BOT> おみくじ引きたい'))
       assert.equal(apiHits, 2)
+      assert.ok(
+        firstCh.replies[0].state.content.startsWith('> **第5番中吉**\n>\n> 落ち着いて進めば好機が訪れる。\n\n'),
+        'first draw reply must display the quoted original omikuji text above AI commentary'
+      )
       assert.match(firstCh.replies[0].state.content, /5番の中吉/)
       assert.match(lastToolResponses(requests1[1].body)[0].response.result, /\*\*第5番中吉\*\*/)
       const saved = await omikujiStore.getDraw('100', REQUESTER)
@@ -2622,7 +2626,7 @@ describe('mention → event / forum post (integration)', () => {
       assert.equal(saved.message_url, expectedUrl)
       assert.match(saved.result, /\*\*第5番中吉\*\*/)
 
-      // 3. Second mention uses cached result (no external API hit) and safeLinks preserves the jump URL even when followed by a newline.
+      // 3. Second mention uses cached result (no external API hit), does not re-quote original, and safeLinks preserves the jump URL even when followed by a newline.
       const requests2 = installGemini([
         [call('draw_omikuji', {})],
         [call('submit_chat_reply', { text: `もうおみくじは引いてるよ！前回の結果はこちら：\n${expectedUrl}\nちなみに中吉だったね。` })]
@@ -2633,11 +2637,12 @@ describe('mention → event / forum post (integration)', () => {
       await mentionEvent.handle(mention(secondCh.channel, '<@BOT> おみくじもう一回'))
       assert.equal(apiHits, 2, 'cached draw must not hit the external omikuji API')
       assert.match(lastToolResponses(requests2[1].body)[0].response.result, /すでに引き済み/)
+      assert.ok(!secondCh.replies[0].state.content.startsWith('> **第5番中吉**'), 'cached reply must not prepend a new quoted draw')
       assert.ok(secondCh.replies[0].state.content.includes(expectedUrl), 'safeLinks must preserve the saved message URL')
       assert.doesNotMatch(secondCh.replies[0].state.content, /リンクは省きました/)
     })
 
-    test('Decisions API pre-routes paraphrased requests in 1 Gemini call, blocks trivia, and offers tool on borderline', async (t) => {
+    test('Decisions API pre-routes paraphrased requests in 1 Gemini call, blocks trivia and announcements, and offers tool on borderline', async (t) => {
       const { fetch: realFetch } = require('undici')
       const sokudan = require('../../src/bot/utils/sokudan')
       const { installOmikujiStore } = require('../helpers/fakes')
@@ -2673,7 +2678,7 @@ describe('mention → event / forum post (integration)', () => {
         sokudan.decisionState.checkedAt = 0
       })
 
-      const runWithDecision = async ({ text, omikujiProb, replyText }) => {
+      const runWithDecision = async ({ text, omikujiProb, replyText, channelType = 0, mentionEveryone = false }) => {
         const geminiCalls = []
         global.fetch = async (url, init) => {
           const u = String(url)
@@ -2703,11 +2708,34 @@ describe('mention → event / forum post (integration)', () => {
           }
         }
         const ch = createChannel()
-        await mentionEvent.handle(mention(ch.channel, text))
+        ch.channel.type = channelType
+        const msg = mention(ch.channel, text)
+        if (mentionEveryone) msg.mentionEveryone = true
+        await mentionEvent.handle(msg)
         return { ch, geminiCalls }
       }
 
-      // 1. Paraphrased request without the word "おみくじ" -> pre-fetched in 1 Gemini call, tool omitted.
+      // 0. Broadcast announcements (announcement channel or @everyone or feature-intro phrasing) must NOT pre-fetch or consume a draw.
+      const rAnnCh = await runWithDecision({
+        text: '<@BOT> におみくじと送るとおみくじが引けるよ！',
+        omikujiProb: 0.95,
+        replyText: 'お知らせありがとう！',
+        channelType: 5
+      })
+      assert.equal(apiHits, 0, 'announcement channel must never pre-fetch omikuji')
+      assert.equal(await omikujiStore.getDraw('100', REQUESTER), null)
+      assert.ok(!rAnnCh.geminiCalls[0].tools[0].functionDeclarations.some(d => d.name === 'draw_omikuji'))
+
+      const rAnnText = await runWithDecision({
+        text: '<@BOT> お知らせ：おみくじ機能が追加されました！ぜひ引いてみてね',
+        omikujiProb: 0.93,
+        replyText: 'みんな引いてみてね！'
+      })
+      assert.equal(apiHits, 0, 'announcement phrasing must not blindly pre-fetch omikuji')
+      assert.equal(await omikujiStore.getDraw('100', REQUESTER), null)
+      assert.ok(rAnnText.geminiCalls[0].tools[0].functionDeclarations.some(d => d.name === 'draw_omikuji'))
+
+      // 1. Paraphrased request without the word "おみくじ" -> pre-fetched in 1 Gemini call, quoted original prepended, tool omitted.
       const r1 = await runWithDecision({
         text: '<@BOT> 今年の運勢どうかな？',
         omikujiProb: 0.92,
@@ -2717,6 +2745,10 @@ describe('mention → event / forum post (integration)', () => {
       assert.equal(r1.geminiCalls.length, 1, 'pre-fetched omikuji resolves in a single Gemini call')
       assert.match(r1.geminiCalls[0].contents[0].parts[0].text, /<untrusted source="omikuji">[\s\S]*\*\*第8番大吉\*\*/)
       assert.ok(!r1.geminiCalls[0].tools[0].functionDeclarations.some(d => d.name === 'draw_omikuji'))
+      assert.equal(
+        r1.ch.replies[0].state.content,
+        '> **第8番大吉**\n>\n> 新しい挑戦が実を結ぶ。\n\n8番の大吉だよ！新しい挑戦がいい方向に行きそう。'
+      )
       const saved = await omikujiStore.getDraw('100', REQUESTER)
       const expectedUrl = `https://discord.com/channels/100/201/${r1.ch.replies[0].id}`
       assert.equal(saved.message_url, expectedUrl)
