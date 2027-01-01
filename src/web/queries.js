@@ -14,6 +14,7 @@ const omikujiStore = require('../db/interfaces/postgres/omikuji')
 const wordPurge = require('../bot/modules/wordPurge')
 const zenoh = require('../miscellaneous/zenoh')
 const discordSender = require('./discordSender')
+const discordUsers = require('./discordUsers')
 const { hasDangerousRolePermissions } = require('../bot/utils/moderationActions')
 const { defaultTaskConfig, supportsMinimalThinking } = require('../bot/modules/eventDrafter')
 const { formatWickSlashCommand } = require('../bot/modules/wickModeration')
@@ -230,8 +231,8 @@ async function getOverview ({ guildID = null } = {}) {
     pool.query(
       `SELECT
          a.id, a.guild_id, g.name AS guild_name,
-         a.suspect_user_id, sp.username AS suspect_username, sp.global_name AS suspect_global_name, sp.avatar_url AS suspect_avatar_url,
-         a.candidate_user_id, cp.username AS candidate_username, cp.global_name AS candidate_global_name, cp.status AS candidate_status,
+         a.suspect_user_id, sp.username AS suspect_username, sp.global_name AS suspect_global_name, sp.nick AS suspect_nick, sp.avatar_url AS suspect_avatar_url,
+         a.candidate_user_id, cp.username AS candidate_username, cp.global_name AS candidate_global_name, cp.nick AS candidate_nick, cp.avatar_url AS candidate_avatar_url, cp.status AS candidate_status,
          a.trigger, a.heuristic_score, a.ai_confidence, a.verdict, a.review_status, a.summary, a.created_at
        FROM alt_alerts a
        JOIN guilds g ON g.id = a.guild_id
@@ -243,10 +244,13 @@ async function getOverview ({ guildID = null } = {}) {
       params
     ),
     pool.query(
-      `SELECT id, guild_id, guild_name, user_id, user_name, status, kind, model, block_reason, request, created_at
-       FROM v_mention_logs
-       WHERE (status IN ('failed', 'interrupted') OR kind IN ('error', 'refused')) ${guildAnd}
-       ORDER BY created_at DESC
+      `SELECT v.id, v.guild_id, v.guild_name, v.user_id, v.user_name,
+              p.username, p.global_name, p.nick, p.avatar_url,
+              v.status, v.kind, v.model, v.block_reason, v.request, v.created_at
+       FROM v_mention_logs v
+       LEFT JOIN member_activity_profiles p ON p.guild_id = v.guild_id AND p.user_id = v.user_id
+       WHERE (v.status IN ('failed', 'interrupted') OR v.kind IN ('error', 'refused')) ${guildID ? 'AND v.guild_id = $1' : ''}
+       ORDER BY v.created_at DESC
        LIMIT 6`,
       params
     ),
@@ -304,6 +308,27 @@ async function getOverview ({ guildID = null } = {}) {
     .slice(0, 8)
     .map(m => ({ ...m, usd: Number(m.usd.toFixed(4)) }))
 
+  const [enrichedAlertsStep1, enrichedIssues] = await Promise.all([
+    discordUsers.enrichRowsWithUsers(recentAlerts.rows, {
+      guildIdField: 'guild_id',
+      userIdField: 'suspect_user_id',
+      prefix: 'suspect_',
+      maxRemoteLookups: 8
+    }),
+    discordUsers.enrichRowsWithUsers(recentIssues.rows, {
+      guildIdField: 'guild_id',
+      userIdField: 'user_id',
+      prefix: '',
+      maxRemoteLookups: 6
+    })
+  ])
+  const enrichedAlerts = await discordUsers.enrichRowsWithUsers(enrichedAlertsStep1, {
+    guildIdField: 'guild_id',
+    userIdField: 'candidate_user_id',
+    prefix: 'candidate_',
+    maxRemoteLookups: 8
+  })
+
   return {
     guilds: guildSummary.rows[0] || { guild_count: 0, total_members: 0 },
     alerts: alertSummary.rows[0] || { total: 0, open_count: 0, confirmed_count: 0, high_risk_open: 0 },
@@ -330,8 +355,8 @@ async function getOverview ({ guildID = null } = {}) {
       tokens: Number(r.tokens) || 0
     })),
     modelBreakdown,
-    recentAlerts: recentAlerts.rows,
-    recentIssues: recentIssues.rows
+    recentAlerts: enrichedAlerts,
+    recentIssues: enrichedIssues
   }
 }
 
@@ -652,11 +677,19 @@ async function getProfileDetail (guildID, userID) {
     : (profile?.moderation_reason || 'ルール違反・要注意対応')
 
   const decodeList = rows => rows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
+  const baseProfile = currentRes.rows[0] || (profile ? { ...profile } : { guild_id: guildID, user_id: userID })
+  const [enrichedProfile] = await discordUsers.enrichRowsWithUsers([baseProfile], {
+    guildIdField: 'guild_id',
+    guildIdValue: guildID,
+    userIdField: 'user_id',
+    prefix: '',
+    maxRemoteLookups: 1
+  })
 
   return {
     guildId: guildID,
     userId: userID,
-    profile: currentRes.rows[0] || null,
+    profile: enrichedProfile || null,
     guildMemberships: allGuildsRes.rows,
     messages: decodeList(messagesRes.rows),
     snapshots: decodeList(snapshotsRes.rows),
@@ -738,6 +771,7 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
       )
       SELECT s.id, s.guild_id, g.name AS guild_name, s.message_id, s.author_id,
              p.username AS author_username, p.global_name AS author_global_name,
+             p.nick AS author_nick, p.avatar_url AS author_avatar_url,
              s.channel_id, c.name AS channel_name, s.event_type, s.deleted_by, s.moderator_id,
              s.content, s.original_ts, s.event_ts
       FROM matched s
@@ -751,7 +785,14 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
       const decoded = rows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
       const filtered = decoded.filter(r => wordPurge.matchesWord(r.content, search, 'word'))
       const hasMore = filtered.length > off + lim || rows.length >= cap
-      return { total: filtered.length, hasMore, totalExact: rows.length < cap, limit: lim, offset: off, source: 'snapshots', matchMode: mode, items: filtered.slice(off, off + lim) }
+      const pageItems = await discordUsers.enrichRowsWithUsers(filtered.slice(off, off + lim), {
+        guildIdField: 'guild_id',
+        userIdField: 'author_id',
+        prefix: 'author_',
+        token,
+        fetchImpl
+      })
+      return { total: filtered.length, hasMore, totalExact: rows.length < cap, limit: lim, offset: off, source: 'snapshots', matchMode: mode, items: pageItems }
     }
     const { rows } = await pool.query(
       buildSnapQuery(`LIMIT $${params.length + 1} OFFSET $${params.length + 2}`),
@@ -759,7 +800,14 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
     )
     const hasMore = rows.length > lim
     const pageRows = hasMore ? rows.slice(0, lim) : rows
-    const items = pageRows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
+    const decodedItems = pageRows.map(r => ({ ...r, content: wordPurge.decodeStoredContent(r.content) }))
+    const items = await discordUsers.enrichRowsWithUsers(decodedItems, {
+      guildIdField: 'guild_id',
+      userIdField: 'author_id',
+      prefix: 'author_',
+      token,
+      fetchImpl
+    })
     const totalExact = !hasMore && (items.length > 0 || off === 0)
     return { total: off + items.length, hasMore, totalExact, limit: lim, offset: off, source: 'snapshots', matchMode: mode, items }
   }
@@ -787,6 +835,7 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
       )
       SELECT m.id, m.guild_id, g.name AS guild_name, m.channel_id, c.name AS channel_name,
              m.author_id, p.username AS author_username, p.global_name AS author_global_name,
+             p.nick AS author_nick, p.avatar_url AS author_avatar_url,
              m.content, m.ts, m.attachment_urls
       FROM matched m
       LEFT JOIN guilds g ON g.id = m.guild_id
@@ -904,7 +953,16 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
     }
   }
 
-  const searchIndex = await searchIndexes.getSearchIndexStatus().catch(() => null)
+  const [enrichedItems, searchIndex] = await Promise.all([
+    discordUsers.enrichRowsWithUsers(items, {
+      guildIdField: 'guild_id',
+      userIdField: 'author_id',
+      prefix: 'author_',
+      token,
+      fetchImpl
+    }),
+    searchIndexes.getSearchIndexStatus().catch(() => null)
+  ])
   return {
     total,
     hasMore,
@@ -916,7 +974,7 @@ async function searchMessages ({ guildID = null, authorID = null, channelID = nu
     liveScanned,
     fallbackDays,
     searchIndex,
-    items
+    items: enrichedItems
   }
 }
 
@@ -1061,6 +1119,15 @@ async function purgeMessagesByWord ({
   const search = allowLiveRest ? await withLiveOpLimit(runSearch) : await runSearch()
 
   if (dryRun) {
+    const preview = await discordUsers.enrichRowsWithUsers(search.items.slice(0, 10), {
+      guildIdField: 'guild_id',
+      guildIdValue: cleanGuildID,
+      userIdField: 'author_id',
+      prefix: 'author_',
+      token,
+      fetchImpl,
+      maxRemoteLookups: 10
+    })
     return {
       data: {
         dryRun: true,
@@ -1077,7 +1144,7 @@ async function purgeMessagesByWord ({
         channelBreakdown: search.channelBreakdown,
         bulkEligibleCount: search.bulkEligibleCount,
         oldMessageCount: search.oldMessageCount,
-        preview: search.items.slice(0, 10)
+        preview
       }
     }
   }
@@ -1216,20 +1283,20 @@ async function sendChannelMessage ({
 async function listMentions ({ guildID = null, status = null, kind = null, model = null, userID = null, q = '', limit = 50, offset = 0 } = {}) {
   const conds = []
   const params = []
-  if (guildID) { params.push(guildID); conds.push(`guild_id = $${params.length}`) }
-  if (status) { params.push(status); conds.push(`status = $${params.length}`) }
-  if (kind) { params.push(kind); conds.push(`kind = $${params.length}`) }
-  if (model) { params.push(`%${escapeLike(model)}%`); conds.push(`COALESCE(model, '') ILIKE $${params.length} ESCAPE '\\'`) }
-  if (userID) { params.push(userID); conds.push(`user_id = $${params.length}`) }
+  if (guildID) { params.push(guildID); conds.push(`v.guild_id = $${params.length}`) }
+  if (status) { params.push(status); conds.push(`v.status = $${params.length}`) }
+  if (kind) { params.push(kind); conds.push(`v.kind = $${params.length}`) }
+  if (model) { params.push(`%${escapeLike(model)}%`); conds.push(`COALESCE(v.model, '') ILIKE $${params.length} ESCAPE '\\'`) }
+  if (userID) { params.push(userID); conds.push(`v.user_id = $${params.length}`) }
   const search = cleanQueryText(q)
   if (search) {
     params.push(`%${escapeLike(search)}%`)
     const p = `$${params.length}`
     conds.push(`(
-      COALESCE(user_name, '') ILIKE ${p} ESCAPE '\\' OR
-      user_id ILIKE ${p} ESCAPE '\\' OR
-      COALESCE(request, '') ILIKE ${p} ESCAPE '\\' OR
-      COALESCE(response, '') ILIKE ${p} ESCAPE '\\'
+      COALESCE(v.user_name, '') ILIKE ${p} ESCAPE '\\' OR
+      v.user_id ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(v.request, '') ILIKE ${p} ESCAPE '\\' OR
+      COALESCE(v.response, '') ILIKE ${p} ESCAPE '\\'
     )`)
   }
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
@@ -1237,26 +1304,34 @@ async function listMentions ({ guildID = null, status = null, kind = null, model
   const off = clampOffset(offset)
 
   const [countRes, rowsRes] = await Promise.all([
-    pool.query(`SELECT count(*)::int AS total FROM v_mention_logs ${where}`, params),
+    pool.query(`SELECT count(*)::int AS total FROM v_mention_logs v ${where}`, params),
     pool.query(
-      `SELECT id, guild_id, guild_name, channel_id, channel_name, message_id, reply_message_id,
-              parent_id, user_id, user_name, status, kind, model,
-              left(COALESCE(request, ''), 240) AS request_preview,
-              left(COALESCE(response, ''), 240) AS response_preview,
-              block_reason, fallbacks, prompt_tokens, cached_tokens, output_tokens, thinking_tokens,
-              total_tokens, gemini_calls, ai_calls, seconds, created_at, finished_at
-       FROM v_mention_logs
+      `SELECT v.id, v.guild_id, v.guild_name, v.channel_id, v.channel_name, v.message_id, v.reply_message_id,
+              v.parent_id, v.user_id, v.user_name,
+              p.username, p.global_name, p.nick, p.avatar_url,
+              v.status, v.kind, v.model,
+              left(COALESCE(v.request, ''), 240) AS request_preview,
+              left(COALESCE(v.response, ''), 240) AS response_preview,
+              v.block_reason, v.fallbacks, v.prompt_tokens, v.cached_tokens, v.output_tokens, v.thinking_tokens,
+              v.total_tokens, v.gemini_calls, v.ai_calls, v.seconds, v.created_at, v.finished_at
+       FROM v_mention_logs v
+       LEFT JOIN member_activity_profiles p ON p.guild_id = v.guild_id AND p.user_id = v.user_id
        ${where}
-       ORDER BY created_at DESC, id DESC
+       ORDER BY v.created_at DESC, v.id DESC
        LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, lim, off]
     )
   ])
 
-  const items = rowsRes.rows.map(r => ({
+  const baseItems = rowsRes.rows.map(r => ({
     ...r,
     estimated_usd: Number(estimateMentionCostUsd(r).toFixed(5))
   }))
+  const items = await discordUsers.enrichRowsWithUsers(baseItems, {
+    guildIdField: 'guild_id',
+    userIdField: 'user_id',
+    prefix: ''
+  })
   return { total: countRes.rows[0]?.total || 0, limit: lim, offset: off, items }
 }
 
@@ -1339,6 +1414,18 @@ async function getMentionStats ({ guildID = null, days = 14 } = {}) {
     byUser.set(uKey, uEntry)
   }
 
+  const rawTopUsers = [...byUser.values()]
+    .sort((a, b) => b.tokens - a.tokens)
+    .slice(0, 10)
+    .map(u => ({ ...u, usd: Number(u.usd.toFixed(4)) }))
+  const topUsers = await discordUsers.enrichRowsWithUsers(rawTopUsers, {
+    guildIdField: null,
+    guildIdValue: guildID,
+    userIdField: 'userId',
+    camelCase: true,
+    maxRemoteLookups: 10
+  })
+
   return {
     days: safeDays,
     totals: {
@@ -1356,7 +1443,7 @@ async function getMentionStats ({ guildID = null, days = 14 } = {}) {
     daily: [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day)).map(d => ({ ...d, usd: Number(d.usd.toFixed(4)) })),
     models: [...byModel.values()].sort((a, b) => b.usd - a.usd).map(m => ({ ...m, usd: Number(m.usd.toFixed(4)) })),
     kinds: [...byKind.entries()].map(([kind, count]) => ({ kind, count })).sort((a, b) => b.count - a.count),
-    topUsers: [...byUser.values()].sort((a, b) => b.tokens - a.tokens).slice(0, 10).map(u => ({ ...u, usd: Number(u.usd.toFixed(4)) }))
+    topUsers
   }
 }
 
@@ -1364,21 +1451,39 @@ async function getMentionDetail (id) {
   const mentionID = Number(id)
   if (!Number.isInteger(mentionID) || mentionID <= 0) return null
   const [logRes, eventsRes, calls, thread] = await Promise.all([
-    pool.query('SELECT * FROM v_mention_logs WHERE id = $1', [mentionID]),
+    pool.query(
+      `SELECT v.*, p.username, p.global_name, p.nick, p.avatar_url
+       FROM v_mention_logs v
+       LEFT JOIN member_activity_profiles p ON p.guild_id = v.guild_id AND p.user_id = v.user_id
+       WHERE v.id = $1`,
+      [mentionID]
+    ),
     pool.query('SELECT event_id, at, event, detail, seconds FROM v_mention_log_events WHERE mention_log_id = $1 ORDER BY event_id ASC', [mentionID]),
     mentionLogsDB.getAiCalls(mentionID).catch(() => []),
     mentionLogsDB.getThread(mentionID).catch(() => [])
   ])
   const log = logRes.rows[0]
   if (!log) return null
+  const [enrichedLog] = await discordUsers.enrichRowsWithUsers([log], {
+    guildIdField: 'guild_id',
+    userIdField: 'user_id',
+    prefix: '',
+    maxRemoteLookups: 1
+  })
+  const enrichedThread = await discordUsers.enrichRowsWithUsers(thread, {
+    guildIdField: 'guild_id',
+    userIdField: 'user_id',
+    prefix: '',
+    maxRemoteLookups: 10
+  })
   return {
     log: {
-      ...log,
-      estimated_usd: Number(estimateMentionCostUsd(log).toFixed(5))
+      ...enrichedLog,
+      estimated_usd: Number(estimateMentionCostUsd(enrichedLog).toFixed(5))
     },
     events: eventsRes.rows,
     aiCalls: calls,
-    thread
+    thread: enrichedThread
   }
 }
 
@@ -1564,6 +1669,13 @@ async function getGuildSettingsDetail (guildID) {
     }
   }
 
+  const enrichedOmikujiDraws = await discordUsers.enrichRowsWithUsers(omikujiDraws, {
+    guildIdField: 'guild_id',
+    guildIdValue: guildID,
+    userIdField: 'user_id',
+    prefix: ''
+  })
+
   return {
     guild,
     settings: {
@@ -1588,7 +1700,7 @@ async function getGuildSettingsDetail (guildID) {
     serverTagRules: tagRules,
     tokenBombSettings: tokenBombCfg,
     securityShieldSettings: shieldCfg,
-    omikujiDraws
+    omikujiDraws: enrichedOmikujiDraws
   }
 }
 
@@ -1923,7 +2035,13 @@ async function listGuildOmikujiDraws (guildID) {
   if (!guildID || !(await ensureGuildExists(guildID))) {
     return { error: 'Guild not found', status: 404 }
   }
-  const items = await omikujiStore.listDraws(guildID)
+  const rawItems = await omikujiStore.listDraws(guildID)
+  const items = await discordUsers.enrichRowsWithUsers(rawItems, {
+    guildIdField: 'guild_id',
+    guildIdValue: guildID,
+    userIdField: 'user_id',
+    prefix: ''
+  })
   return { items }
 }
 
@@ -1951,7 +2069,13 @@ async function resetGuildOmikujiDraw (guildID, userID, { operator = 'web-console
       meta: { action: 'omikuji_reset_user', userId: cleanUserID, operator: operator || 'web-console' }
     })
   }
-  const items = await omikujiStore.listDraws(guildID)
+  const rawItems = await omikujiStore.listDraws(guildID)
+  const items = await discordUsers.enrichRowsWithUsers(rawItems, {
+    guildIdField: 'guild_id',
+    guildIdValue: guildID,
+    userIdField: 'user_id',
+    prefix: ''
+  })
   return { deleted, items }
 }
 

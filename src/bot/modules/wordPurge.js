@@ -216,6 +216,29 @@ function summarizeTargets (items, now = Date.now()) {
   return { channelBreakdown, guildBreakdown, bulkEligibleCount, oldMessageCount }
 }
 
+function liveAuthorAvatarUrl (msg, guildID = null) {
+  const uid = String(msg?.author?.id || '').trim()
+  if (!SNOWFLAKE_RE.test(uid)) return null
+  const mHash = String(msg?.member?.avatar || '').trim()
+  const gid = String(guildID || '').trim()
+  if (gid && SNOWFLAKE_RE.test(gid) && /^[a-zA-Z0-9_]+$/.test(mHash)) {
+    return `https://cdn.discordapp.com/guilds/${gid}/users/${uid}/avatars/${mHash}.${mHash.startsWith('a_') ? 'gif' : 'png'}?size=128`
+  }
+  const uHash = String(msg?.author?.avatar || '').trim()
+  if (/^[a-zA-Z0-9_]+$/.test(uHash)) {
+    return `https://cdn.discordapp.com/avatars/${uid}/${uHash}.${uHash.startsWith('a_') ? 'gif' : 'png'}?size=128`
+  }
+  if (typeof msg?.author?.avatarURL === 'string' && /^https:\/\/cdn\.discordapp\.com\//.test(msg.author.avatarURL)) {
+    return msg.author.avatarURL
+  }
+  try {
+    const idx = Number((BigInt(uid) >> 22n) % 6n)
+    return `https://cdn.discordapp.com/embed/avatars/${idx}.png`
+  } catch (_) {
+    return null
+  }
+}
+
 // Scans recent messages directly from a Discord channel via Eris `channel.getMessages` so
 // messages in unlogged / ignored channels (or guilds without message logging) can still be purged.
 async function scanLiveChannel (channel, {
@@ -258,14 +281,18 @@ async function scanLiveChannel (channel, {
       const msgAuthorId = String(msg.author?.id || '')
       if (authorID && msgAuthorId !== String(authorID)) continue
       if (word && !matchesWord(msg.content, word, matchMode)) continue
+      const effGuildId = String(guildID || channel.guild?.id || '')
       matches.push({
         id: String(msg.id),
-        guild_id: String(guildID || channel.guild?.id || ''),
+        guild_id: effGuildId,
         channel_id: String(channel.id),
         channel_name: channel.name || null,
         author_id: msgAuthorId || null,
         author_username: msg.author?.username || null,
         author_global_name: msg.author?.globalName || msg.author?.global_name || null,
+        author_nick: msg.member?.nick || null,
+        author_avatar_url: liveAuthorAvatarUrl(msg, effGuildId),
+        author_bot: Boolean(msg.author?.bot),
         content: String(msg.content || ''),
         ts: msgMs ? new Date(msgMs).toISOString() : null,
         from_live_scan: true
@@ -351,6 +378,9 @@ async function scanLiveChannelRest ({
         author_id: msgAuthorId || null,
         author_username: msg.author?.username || null,
         author_global_name: msg.author?.global_name || msg.author?.globalName || null,
+        author_nick: msg.member?.nick || null,
+        author_avatar_url: liveAuthorAvatarUrl(msg, guildID),
+        author_bot: Boolean(msg.author?.bot),
         content: String(msg.content || ''),
         attachment_urls: attachmentUrls,
         ts: msgMs ? new Date(msgMs).toISOString() : null,
@@ -446,6 +476,7 @@ async function searchMatchingMessages ({
     )
     SELECT m.id, m.guild_id, g.name AS guild_name, m.channel_id, c.name AS channel_name,
            m.author_id, p.username AS author_username, p.global_name AS author_global_name,
+           p.nick AS author_nick, p.avatar_url AS author_avatar_url,
            m.content, m.ts
     FROM matched m
     LEFT JOIN guilds g ON g.id = m.guild_id

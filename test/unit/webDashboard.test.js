@@ -869,6 +869,22 @@ describe('webDashboard Zenoh SSE & realtime endpoints', () => {
 
     // Omikuji reset UI assertions
     assert.ok(appJs.includes('id="omikuji-panel"') && appJs.includes('data-reset-omikuji-user=') && appJs.includes('omikuji-reset-all-btn') && appJs.includes('/omikuji'), 'app.js must expose omikuji list and reset controls in settings')
+
+    // Discord-style speaker & message UI assertions
+    assert.ok(
+      appJs.includes('function discordAuthorHtml') &&
+      appJs.includes('function discordMessageCardHtml') &&
+      appJs.includes('function initAvatarFallbackHandler') &&
+      appJs.includes('discordDefaultAvatarUrl'),
+      'app.js must implement Discord-style speaker cells, message cards, and CSP-safe avatar fallback'
+    )
+    assert.ok(
+      css.includes('.discord-author') &&
+      css.includes('.discord-msg-card') &&
+      css.includes('.discord-preview-row') &&
+      css.includes('.avatar-lg'),
+      'styles.css must style Discord-style speaker cells, message cards, and avatar sizes'
+    )
   })
 
   test('returns HTTP 504 with actionable message when a DB query hits statement_timeout (57014)', async () => {

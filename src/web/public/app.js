@@ -186,21 +186,171 @@
     return badge(label, cls)
   }
 
-  function avatarHtml (url, name) {
-    const safe = safeUrl(url)
-    if (safe && /^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\//i.test(safe)) {
-      return `<img class="avatar" src="${escapeHtml(safe)}" alt="" loading="lazy">`
+  function discordDefaultAvatarUrl (userId) {
+    const uid = String(userId || '').trim()
+    if (!/^\d{15,25}$/.test(uid)) return null
+    try {
+      const idx = Number((window.BigInt(uid) >> 22n) % 6n)
+      return `https://cdn.discordapp.com/embed/avatars/${idx}.png`
+    } catch (_) {
+      return 'https://cdn.discordapp.com/embed/avatars/0.png'
     }
+  }
+
+  function avatarHtml (url, name, { userId = '', size = 'md' } = {}) {
+    const sizeCls = size === 'sm' ? ' avatar-sm' : (size === 'lg' ? ' avatar-lg' : ' avatar-md')
+    const raw = String(url || '').trim()
+    const safe = raw === '/favicon.svg' ? '/favicon.svg' : safeUrl(raw)
+    const allowedRemote = safe && /^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\//i.test(safe)
+    const fallbackCdn = discordDefaultAvatarUrl(userId)
+    const src = (safe === '/favicon.svg' || allowedRemote) ? safe : fallbackCdn
     const ch = String(name || '?').trim().charAt(0).toUpperCase() || '?'
-    return `<span class="avatar-fallback">${escapeHtml(ch)}</span>`
+    if (src) {
+      const nextFallback = (fallbackCdn && src !== fallbackCdn) ? fallbackCdn : ''
+      return `<img class="avatar${sizeCls}" src="${escapeHtml(src)}" alt="" loading="lazy" data-avatar-size="${escapeHtml(size)}" data-fallback-src="${escapeHtml(nextFallback)}" data-fallback-initial="${escapeHtml(ch)}">`
+    }
+    return `<span class="avatar-fallback${sizeCls}" aria-hidden="true">${escapeHtml(ch)}</span>`
+  }
+
+  function initAvatarFallbackHandler () {
+    document.addEventListener('error', e => {
+      const el = e.target
+      if (!el || el.tagName !== 'IMG' || !el.classList.contains('avatar')) return
+      const fallbackSrc = el.dataset.fallbackSrc
+      if (fallbackSrc && el.src !== fallbackSrc) {
+        el.dataset.fallbackSrc = ''
+        el.src = fallbackSrc
+        return
+      }
+      const span = document.createElement('span')
+      const size = el.dataset.avatarSize || 'md'
+      const sizeCls = size === 'sm' ? ' avatar-sm' : (size === 'lg' ? ' avatar-lg' : ' avatar-md')
+      span.className = `avatar-fallback${sizeCls}`
+      span.setAttribute('aria-hidden', 'true')
+      span.textContent = el.dataset.fallbackInitial || '?'
+      el.replaceWith(span)
+    }, true)
+  }
+
+  function readableRoleColor (hex) {
+    const raw = String(hex || '').trim()
+    if (!/^#[0-9a-f]{6}$/i.test(raw)) return null
+    const r = parseInt(raw.slice(1, 3), 16)
+    const g = parseInt(raw.slice(3, 5), 16)
+    const b = parseInt(raw.slice(5, 7), 16)
+    const luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255
+    const isLight = document.documentElement.dataset.theme === 'light'
+    if (isLight && luma > 0.72) return null
+    if (!isLight && luma < 0.22) return null
+    return raw
   }
 
   function userDisplayName (row, prefix = '') {
-    const globalName = row[`${prefix}global_name`] || row.global_name
-    const username = row[`${prefix}username`] || row.username
-    const nick = row[`${prefix}nick`] || row.nick
-    const id = row[`${prefix}user_id`] || row.user_id || row.author_id || ''
-    return nick || globalName || username || id || '不明'
+    if (!row || typeof row !== 'object') return '不明'
+    const nick = row[`${prefix}nick`] || (!prefix ? row.nick : null)
+    const globalName = row[`${prefix}global_name`] || row[`${prefix}globalName`] || (!prefix ? (row.global_name || row.globalName) : null)
+    const username = row[`${prefix}username`] || (!prefix ? row.username : null)
+    const fallbackName = row[`${prefix}name`] || (!prefix ? (row.user_name || row.userName) : null)
+    const id = row[`${prefix}user_id`] || row[`${prefix}id`] || row.user_id || row.author_id || row.userId || ''
+    return nick || globalName || username || fallbackName || id || '不明'
+  }
+
+  function discordAuthorInfo (row, prefix = '') {
+    const r = row && typeof row === 'object' ? row : {}
+    const userId = String(
+      r[`${prefix}user_id`] ||
+      (prefix === 'author_' ? r.author_id : '') ||
+      r[`${prefix}id`] ||
+      (!prefix ? (r.user_id || r.author_id || r.userId || '') : '')
+    ).trim()
+    const nick = r[`${prefix}nick`] || (!prefix ? r.nick : null) || null
+    const globalName = r[`${prefix}global_name`] || r[`${prefix}globalName`] || (!prefix ? (r.global_name || r.globalName) : null) || null
+    const username = r[`${prefix}username`] || (!prefix ? r.username : null) || null
+    const fallbackName = r[`${prefix}name`] || (!prefix ? (r.user_name || r.userName) : null) || null
+    const avatarUrl = r[`${prefix}avatar_url`] || r[`${prefix}avatarUrl`] || (!prefix ? (r.avatar_url || r.avatarUrl) : null) || null
+    const bot = Boolean(r[`${prefix}bot`] || (!prefix ? r.bot : false))
+    const roleColor = readableRoleColor(r[`${prefix}role_color`] || r[`${prefix}roleColor`] || (!prefix ? (r.role_color || r.roleColor) : null))
+    const displayName = String(nick || globalName || username || fallbackName || userId || '不明')
+    return { userId, nick, globalName, username, fallbackName, avatarUrl, bot, roleColor, displayName }
+  }
+
+  function discordAuthorHtml (row, { prefix = '', size = 'md', sublineHtml = '', showId = true, showHandle = true, compact = false, titlePrefix = '' } = {}) {
+    const info = discordAuthorInfo(row, prefix)
+    const colorStyle = info.roleColor ? ` style="color:${escapeHtml(info.roleColor)}"` : ''
+    const hasDistinctHandle = Boolean(showHandle && info.username)
+    const showIdToken = Boolean(showId && info.userId && info.displayName !== info.userId)
+    const tooltipParts = [info.displayName]
+    if (info.username) tooltipParts.push(`@${info.username}`)
+    if (info.userId) tooltipParts.push(`ID: ${info.userId}`)
+    const tooltip = tooltipParts.join(' · ')
+    const subParts = []
+    if (hasDistinctHandle) subParts.push(`<span class="discord-author-handle">@${escapeHtml(info.username)}</span>`)
+    if (showIdToken) subParts.push(`<span class="discord-author-id">${escapeHtml(info.userId)}</span>`)
+    if (sublineHtml) subParts.push(sublineHtml)
+    return `
+      <div class="discord-author${compact ? ' compact' : ''}" title="${escapeHtml(tooltip)}">
+        ${avatarHtml(info.avatarUrl, info.displayName, { userId: info.userId, size })}
+        <div class="discord-author-meta">
+          ${titlePrefix ? `<span class="small muted">${escapeHtml(titlePrefix)}</span>` : ''}
+          <div class="discord-author-line">
+            <span class="discord-author-name truncate"${colorStyle}>${escapeHtml(info.displayName)}</span>
+            ${info.bot ? '<span class="discord-bot-tag">APP</span>' : ''}
+          </div>
+          ${subParts.length ? `<div class="discord-author-sub">${subParts.join('')}</div>` : ''}
+        </div>
+      </div>`
+  }
+
+  function botAuthorObject () {
+    return {
+      user_id: state.meta?.botId || '',
+      global_name: state.meta?.botName || 'RoboPolice',
+      username: state.meta?.botUsername || null,
+      avatar_url: state.meta?.botAvatarUrl || '/favicon.svg',
+      bot: true
+    }
+  }
+
+  function discordMessageCardHtml ({
+    author = null,
+    prefix = '',
+    timestamp = '',
+    channelLabel = '',
+    guildLabel = '',
+    badgesHtml = '',
+    actionsHtml = '',
+    bodyHtml = '',
+    extraHtml = '',
+    attrs = '',
+    avatarSize = 'md'
+  } = {}) {
+    const info = discordAuthorInfo(author, prefix)
+    const colorStyle = info.roleColor ? ` style="color:${escapeHtml(info.roleColor)}"` : ''
+    const handleHtml = info.username && info.username.toLowerCase() !== info.displayName.toLowerCase()
+      ? `<span class="discord-author-handle small">@${escapeHtml(info.username)}</span>`
+      : ''
+    const placeLabel = channelLabel
+      ? (guildLabel ? `${guildLabel} · ${channelLabel}` : channelLabel)
+      : guildLabel
+    return `
+      <div class="discord-msg-card${attrs ? ' clickable' : ''}"${attrs ? ` ${attrs}` : ''}>
+        <div class="discord-msg-avatar">${avatarHtml(info.avatarUrl, info.displayName, { userId: info.userId, size: avatarSize })}</div>
+        <div class="discord-msg-main">
+          <div class="discord-msg-head">
+            <div class="discord-msg-head-left">
+              <span class="discord-author-name"${colorStyle}>${escapeHtml(info.displayName)}</span>
+              ${info.bot ? '<span class="discord-bot-tag">APP</span>' : ''}
+              ${handleHtml}
+              ${badgesHtml}
+              ${timestamp ? `<span class="discord-msg-timestamp">${escapeHtml(timestamp)}</span>` : ''}
+              ${placeLabel ? `<span class="discord-channel-pill">${escapeHtml(placeLabel)}</span>` : ''}
+            </div>
+            ${actionsHtml ? `<div class="row-actions">${actionsHtml}</div>` : ''}
+          </div>
+          ${bodyHtml ? `<div class="discord-msg-body">${bodyHtml}</div>` : ''}
+          ${extraHtml}
+        </div>
+      </div>`
   }
 
   function toast (message, kind = 'info') {
@@ -461,14 +611,13 @@
         ${oldCount > 0 ? `<div style="margin-top:6px">※ うち <strong>${fmtNum(oldCount)}件</strong> は14日以上前のため、1件ずつ削除されます。</div>` : ''}
       </div>
       <div class="modal-preview-list">
-        ${previewItems.map(m => `
-          <div class="msg-item">
-            <div class="msg-head">
-              <span><strong>${escapeHtml(m.author_global_name || m.author_username || m.author_id || '発言者')}</strong> · #${escapeHtml(m.channel_name || m.channel_id || '不明')}</span>
-              <span class="mono">${fmtDate(m.ts)}</span>
-            </div>
-            <div class="msg-text">${highlightSnippet(m.content || '（本文なし）', highlightQuery, matchMode, 180)}</div>
-          </div>`).join('')}
+        ${previewItems.map(m => discordMessageCardHtml({
+          author: m,
+          prefix: 'author_',
+          timestamp: fmtDate(m.ts),
+          channelLabel: `#${m.channel_name || m.channel_id || '不明'}`,
+          bodyHtml: highlightSnippet(m.content || '（本文なし）', highlightQuery, matchMode, 180)
+        })).join('')}
         ${items.length > previewItems.length ? `<div class="small muted">…ほか ${fmtNum(items.length - previewItems.length)} 件</div>` : ''}
       </div>
       <div class="field-group">
@@ -632,8 +781,8 @@
           <tbody>
             ${data.recentAlerts.map(a => `
               <tr class="clickable" data-open-alert="${a.id}">
-                <td><div class="user-cell">${avatarHtml(a.suspect_avatar_url, a.suspect_username)}<div class="user-meta"><span class="user-name truncate">${escapeHtml(a.suspect_global_name || a.suspect_username || a.suspect_user_id)}</span><span class="user-id">${escapeHtml(a.suspect_user_id)}</span></div></div></td>
-                <td><div class="user-meta"><span class="user-name truncate">${escapeHtml(a.candidate_global_name || a.candidate_username || a.candidate_user_id)}</span><span class="user-id">${statusBadge(a.candidate_status)}</span></div></td>
+                <td>${discordAuthorHtml(a, { prefix: 'suspect_', size: 'sm', compact: true })}</td>
+                <td>${discordAuthorHtml(a, { prefix: 'candidate_', size: 'sm', compact: true, showId: false, sublineHtml: statusBadge(a.candidate_status) })}</td>
                 <td>${verdictBadge(a.verdict)} <span class="mono small muted">${a.ai_confidence ?? a.heuristic_score}%</span></td>
                 <td>${reviewBadge(a.review_status)}</td>
                 <td class="mono small muted">${fmtDate(a.created_at)}</td>
@@ -648,7 +797,7 @@
           <tbody>
             ${data.recentIssues.map(m => `
               <tr class="clickable" data-open-mention="${m.id}">
-                <td><div class="user-meta"><span class="user-name">${escapeHtml(m.user_name || m.user_id)}</span><span class="user-id">${fmtDate(m.created_at)}</span></div></td>
+                <td>${discordAuthorHtml(m, { size: 'sm', compact: true, showId: false, sublineHtml: `<span class="mono">${fmtDate(m.created_at)}</span>` })}</td>
                 <td>${badge(m.kind === 'refused' ? '拒否' : m.status, m.kind === 'refused' ? 'badge-warn' : 'badge-danger')}</td>
                 <td class="small"><span class="mono">${escapeHtml(m.model || '—')}</span>${m.block_reason ? `<div class="muted">${escapeHtml(m.block_reason)}</div>` : ''}</td>
                 <td class="small truncate" style="max-width:240px">${escapeHtml((m.request || '').slice(0, 80))}</td>
@@ -740,24 +889,8 @@
         return `
           <tr class="clickable" data-open-alert="${a.id}">
             <td class="mono small muted">#${a.id}</td>
-            <td>
-              <div class="user-cell">
-                ${avatarHtml(a.suspect_avatar_url, a.suspect_username)}
-                <div class="user-meta">
-                  <span class="user-name truncate">${escapeHtml(a.suspect_global_name || a.suspect_username || a.suspect_user_id)}</span>
-                  <span class="user-id">${escapeHtml(a.suspect_user_id)}${a.suspect_other_bans > 0 ? ` ${badge(`他鯖BAN ${a.suspect_other_bans}`, 'badge-danger')}` : ''}</span>
-                </div>
-              </div>
-            </td>
-            <td>
-              <div class="user-cell">
-                ${avatarHtml(a.candidate_avatar_url, a.candidate_username)}
-                <div class="user-meta">
-                  <span class="user-name truncate">${escapeHtml(a.candidate_global_name || a.candidate_username || a.candidate_user_id)}</span>
-                  <span class="user-id">${statusBadge(a.candidate_status)}${a.candidate_other_bans > 0 ? ` ${badge(`他鯖BAN ${a.candidate_other_bans}`, 'badge-danger')}` : ''}</span>
-                </div>
-              </div>
-            </td>
+            <td>${discordAuthorHtml(a, { prefix: 'suspect_', size: 'md', sublineHtml: a.suspect_other_bans > 0 ? badge(`他鯖BAN ${a.suspect_other_bans}`, 'badge-danger') : '' })}</td>
+            <td>${discordAuthorHtml(a, { prefix: 'candidate_', size: 'md', showId: false, sublineHtml: `${statusBadge(a.candidate_status)}${a.candidate_other_bans > 0 ? ` ${badge(`他鯖BAN ${a.candidate_other_bans}`, 'badge-danger')}` : ''}` })}</td>
             <td>
               <div class="score-pair">
                 <div class="score-row"><span>R:${a.heuristic_score}</span><div class="score-track"><div class="score-fill ${scoreClass}" style="width:${a.heuristic_score}%"></div></div></div>
@@ -847,13 +980,8 @@
 
       const profileCard = (title, userId, p, history) => `
         <div class="compare-box">
-          <div class="user-cell" style="margin-bottom:8px">
-            ${avatarHtml(p.avatar_url, p.username)}
-            <div class="user-meta">
-              <span class="small muted">${escapeHtml(title)}</span>
-              <span class="user-name">${escapeHtml(p.global_name || p.username || userId)}</span>
-              <span class="user-id">${escapeHtml(userId)}</span>
-            </div>
+          <div style="margin-bottom:10px">
+            ${discordAuthorHtml({ ...p, user_id: userId }, { size: 'lg', titlePrefix: title })}
           </div>
           <div class="kv-list">
             <span class="kv-key">状態</span><span class="kv-val">${statusBadge(p.status || 'unknown')}</span>
@@ -867,20 +995,41 @@
           ${history.length ? `<div style="margin-top:10px"><div class="small muted" style="margin-bottom:4px">処罰履歴（全サーバー）</div>${history.map(h => `<div class="small" style="margin-bottom:3px">${statusBadge(h.status)} <strong>${escapeHtml(h.guild_name || h.guild_id)}</strong> ${escapeHtml(h.moderation_reason || '')} <span class="muted mono">${fmtDate(h.status_at)}</span></div>`).join('')}</div>` : ''}
         </div>`
 
-      const renderSnapshots = (list, label) => list.length
+      const renderSnapshots = (list, label, userId, profileObj) => list.length
         ? `<div class="drawer-section"><h3 class="drawer-section-title">${escapeHtml(label)} (${list.length})</h3><div class="msg-list">${list.map(s => {
             const [dLabel, dCls] = DELETED_BY_LABEL[s.deleted_by] || DELETED_BY_LABEL.unknown
-            return `<div class="msg-item"><div class="msg-head"><span>${badge(s.event_type === 'edited' ? '編集前原文' : dLabel, s.event_type === 'edited' ? 'badge-info' : dCls)} #${escapeHtml(s.channel_name || s.channel_id || '不明')}</span><span class="mono">${fmtDate(s.event_ts)}</span></div><div class="msg-text">${escapeHtml(s.content)}</div></div>`
+            return discordMessageCardHtml({
+              author: { ...profileObj, user_id: s.author_id || userId },
+              timestamp: fmtDate(s.event_ts),
+              channelLabel: `#${s.channel_name || s.channel_id || '不明'}`,
+              badgesHtml: badge(s.event_type === 'edited' ? '編集前原文' : dLabel, s.event_type === 'edited' ? 'badge-info' : dCls),
+              bodyHtml: escapeHtml(s.content || '（本文なし）')
+            })
           }).join('')}</div></div>`
         : ''
 
       const drawerMsgMap = new Map()
-      const renderMessages = (list, label, fallbackGuildId, authorId) => list.length
+      const renderMessages = (list, label, fallbackGuildId, authorId, profileObj) => list.length
         ? `<div class="drawer-section"><h3 class="drawer-section-title">${escapeHtml(label)} (${list.length})</h3><div class="msg-list">${list.slice(0, 12).map(m => {
-            const norm = { ...m, guild_id: m.guild_id || fallbackGuildId, author_id: m.author_id || authorId }
+            const norm = {
+              ...m,
+              guild_id: m.guild_id || fallbackGuildId,
+              author_id: m.author_id || authorId,
+              author_username: profileObj?.username || m.author_username || null,
+              author_global_name: profileObj?.global_name || m.author_global_name || null,
+              author_nick: profileObj?.nick || m.author_nick || null,
+              author_avatar_url: profileObj?.avatar_url || m.author_avatar_url || null
+            }
             if (m.id) drawerMsgMap.set(String(m.id), norm)
-            return `
-            <div class="msg-item"><div class="msg-head"><span>#${escapeHtml(m.channel_name || m.channel_id || '不明')}${m.guild_name ? ` (${escapeHtml(m.guild_name)})` : ''}</span><span class="row-actions"><span class="mono">${fmtDate(m.ts)}</span>${m.id && m.channel_id ? `<button class="danger-btn btn-sm" type="button" data-drawer-delete-msg="${escapeHtml(m.id)}">削除</button>` : ''}</span></div><div class="msg-text">${escapeHtml(m.content || '（添付のみ）')}</div></div>`
+            return discordMessageCardHtml({
+              author: norm,
+              prefix: 'author_',
+              timestamp: fmtDate(m.ts),
+              channelLabel: `#${m.channel_name || m.channel_id || '不明'}`,
+              guildLabel: m.guild_name || '',
+              actionsHtml: m.id && m.channel_id ? `<button class="danger-btn btn-sm" type="button" data-drawer-delete-msg="${escapeHtml(m.id)}">削除</button>` : '',
+              bodyHtml: escapeHtml(m.content || '（添付のみ）')
+            })
           }).join('')}</div></div>`
         : ''
 
@@ -937,10 +1086,10 @@
           </div>
         </div>
 
-        ${renderSnapshots(detail.suspect.snapshots, '被疑者の削除・編集前スナップショット')}
-        ${renderSnapshots(detail.candidate.snapshots, '一致候補の削除・編集前スナップショット')}
-        ${renderMessages(detail.suspect.messages, '被疑者の最近の発言', a.guild_id, detail.suspect.userId)}
-        ${renderMessages(detail.candidate.messages, '一致候補の最近の発言', a.guild_id, detail.candidate.userId)}
+        ${renderSnapshots(detail.suspect.snapshots, '被疑者の削除・編集前スナップショット', detail.suspect.userId, sp)}
+        ${renderSnapshots(detail.candidate.snapshots, '一致候補の削除・編集前スナップショット', detail.candidate.userId, cp)}
+        ${renderMessages(detail.suspect.messages, '被疑者の最近の発言', a.guild_id, detail.suspect.userId, sp)}
+        ${renderMessages(detail.candidate.messages, '一致候補の最近の発言', a.guild_id, detail.candidate.userId, cp)}
       `
 
       openDrawer(`アラート #${a.id} · ${a.guild_name || a.guild_id}`, `検知日時: ${fmtDate(a.created_at)}`, html)
@@ -1084,12 +1233,7 @@
           const actorIdPrefix = m.deleted_by === 'bot' ? 'Bot' : ((m.deleted_by === 'purge' || m.deleted_by === 'bulk') ? '実行' : 'Mod')
           return `
             <tr class="clickable" data-open-profile-guild="${escapeHtml(m.guild_id || '')}" data-open-profile-user="${escapeHtml(m.author_id || '')}">
-              <td>
-                <div class="user-meta">
-                  <span class="user-name">${escapeHtml(m.author_global_name || m.author_username || m.author_id)}</span>
-                  <span class="user-id">${escapeHtml(m.author_id)}</span>
-                </div>
-              </td>
+              <td>${discordAuthorHtml(m, { prefix: 'author_', size: 'md' })}</td>
               <td class="small">
                 <div>${escapeHtml(m.guild_name || m.guild_id || '—')}</div>
                 <div class="muted">#${escapeHtml(m.channel_name || m.channel_id || '不明')}</div>
@@ -1112,10 +1256,7 @@
               <input type="checkbox" class="msg-checkbox" data-msg-select="${escapeHtml(m.id)}" ${canDelete ? '' : 'disabled title="チャンネルID不明のため削除不可"'}>
             </td>
             <td class="clickable" data-open-profile-guild="${escapeHtml(m.guild_id || '')}" data-open-profile-user="${escapeHtml(m.author_id || '')}">
-              <div class="user-meta">
-                <span class="user-name">${escapeHtml(m.author_global_name || m.author_username || m.author_id)}</span>
-                <span class="user-id">${escapeHtml(m.author_id)}</span>
-              </div>
+              ${discordAuthorHtml(m, { prefix: 'author_', size: 'md' })}
             </td>
             <td class="small">
               <div>${escapeHtml(m.guild_name || m.guild_id || '—')}</div>
@@ -1431,14 +1572,13 @@
             <div>
               <div class="small muted" style="margin-bottom:6px">削除対象プレビュー（最新 ${Math.min((preview.preview || []).length, 10)} 件）</div>
               <div class="modal-preview-list">
-                ${(preview.preview || []).map(m => `
-                  <div class="msg-item">
-                    <div class="msg-head">
-                      <span><strong>${escapeHtml(m.author_global_name || m.author_username || m.author_id)}</strong> · #${escapeHtml(m.channel_name || m.channel_id || '不明')}</span>
-                      <span class="mono">${fmtDate(m.ts)}</span>
-                    </div>
-                    <div class="msg-text">${highlightSnippet(m.content || '（本文なし）', preview.word, preview.matchMode, 160)}</div>
-                  </div>`).join('')}
+                ${(preview.preview || []).map(m => discordMessageCardHtml({
+                  author: m,
+                  prefix: 'author_',
+                  timestamp: fmtDate(m.ts),
+                  channelLabel: `#${m.channel_name || m.channel_id || '不明'}`,
+                  bodyHtml: highlightSnippet(m.content || '（本文なし）', preview.word, preview.matchMode, 160)
+                })).join('')}
               </div>
             </div>
             <div class="field-group">
@@ -1823,7 +1963,9 @@
       if (f.suppressNotifications) flagBadges.push(badge('サイレント送信', 'badge-neutral'))
       if (f.suppressEmbeds) flagBadges.push(badge(hasEmbed ? 'Embed展開OFF（添付Embedも非表示）' : 'URL展開OFF', hasEmbed ? 'badge-warn' : 'badge-neutral'))
 
-      const botName = state.meta?.botName || 'RoboPolice'
+      const botAuthor = botAuthorObject()
+      const botName = botAuthor.global_name || 'RoboPolice'
+      const nowTime = new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })
       const embedPreviewHtml = hasEmbed
         ? `<div class="discord-embed-preview" style="border-left-color:${escapeHtml(hexColor)}">
             ${f.embedTitle.trim() ? `<div class="discord-embed-title">${validEmbedUrl ? `<a href="${escapeHtml(validEmbedUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(f.embedTitle.trim())}</a>` : escapeHtml(f.embedTitle.trim())}</div>` : ''}
@@ -1835,15 +1977,21 @@
       $('send-preview-box').innerHTML = `
         <div class="discord-preview-card">
           ${parsedReply.messageId ? `<div class="discord-reply-banner">↩ 返信先メッセージ: <span class="mono">${escapeHtml(parsedReply.messageId)}</span></div>` : ''}
-          <div class="discord-preview-head">
-            <strong>${escapeHtml(botName)}</strong>
-            <span class="discord-bot-tag">APP</span>
-            <span class="small muted">${escapeHtml(chLabel)}</span>
+          <div class="discord-preview-row">
+            <div class="discord-msg-avatar">${avatarHtml(botAuthor.avatar_url, botName, { userId: botAuthor.user_id, size: 'lg' })}</div>
+            <div class="discord-preview-main">
+              <div class="discord-preview-head">
+                <strong class="discord-author-name">${escapeHtml(botName)}</strong>
+                <span class="discord-bot-tag">APP</span>
+                <span class="discord-msg-timestamp">今日 ${escapeHtml(nowTime)}</span>
+                <span class="discord-channel-pill">${escapeHtml(chLabel)}</span>
+              </div>
+              ${hasContent
+                ? `<div class="discord-preview-body">${escapeHtml(f.content)}</div>`
+                : (!hasEmbed ? '<div class="small muted">本文または Embed を入力するとここにプレビューが表示されます。</div>' : '')}
+              ${embedPreviewHtml}
+            </div>
           </div>
-          ${hasContent
-            ? `<div class="discord-preview-body">${escapeHtml(f.content)}</div>`
-            : (!hasEmbed ? '<div class="small muted">本文または Embed を入力するとここにプレビューが表示されます。</div>' : '')}
-          ${embedPreviewHtml}
           <div class="send-preview-flags">${flagBadges.join('')}</div>
         </div>`
     }
@@ -1856,22 +2004,27 @@
         box.innerHTML = '<div class="empty-state" style="padding:20px 10px">まだ送信履歴がありません</div>'
         return
       }
+      const botAuthor = botAuthorObject()
       box.innerHTML = `
         <div class="msg-list">
-          ${state.sendHistory.map((item, idx) => `
-            <div class="msg-item">
-              <div class="msg-head">
-                <span><strong>${escapeHtml(item.guild_name || item.guild_id)}</strong> · #${escapeHtml(item.channel_name || item.channel_id)}</span>
-                <span class="mono">${fmtDate(item.ts)}</span>
-              </div>
-              <div class="msg-text">${escapeHtml(item.content || '（Embedのみ）')}</div>
+          ${state.sendHistory.map((item, idx) => discordMessageCardHtml({
+            author: {
+              ...botAuthor,
+              username: item.author_username || botAuthor.username,
+              avatar_url: item.author_avatar_url || botAuthor.avatar_url
+            },
+            timestamp: fmtDate(item.ts),
+            guildLabel: item.guild_name || item.guild_id,
+            channelLabel: `#${item.channel_name || item.channel_id}`,
+            bodyHtml: escapeHtml(item.content || '（Embedのみ）'),
+            extraHtml: `
               ${item.embeds?.length ? `<div style="margin-top:4px">${badge(`Embed: ${item.embeds[0].title || '埋め込みあり'}`, 'badge-info')}</div>` : ''}
-              <div class="row-actions" style="margin-top:8px">
+              <div class="row-actions" style="margin-top:6px">
                 ${safeUrl(item.jumpUrl) ? `<a class="ghost-btn btn-sm" href="${escapeHtml(safeUrl(item.jumpUrl))}" target="_blank" rel="noopener noreferrer">Discordで開く</a>` : ''}
                 <button class="secondary-btn btn-sm" type="button" data-send-reuse="${idx}">再入力</button>
                 <button class="danger-btn btn-sm" type="button" data-send-delete="${idx}">削除</button>
-              </div>
-            </div>`).join('')}
+              </div>`
+          })).join('')}
         </div>`
 
       box.querySelectorAll('[data-send-reuse]').forEach(btn => {
@@ -1920,13 +2073,18 @@
       try {
         const sent = await api('/api/messages/send', { method: 'POST', body: payload })
         const gObj = activeGuildObj()
+        const botAuthor = botAuthorObject()
         state.sendHistory.unshift({
           id: sent.id,
           guild_id: sent.guildId,
           guild_name: gObj?.name || sent.guildId,
           channel_id: sent.channelId,
           channel_name: sent.channelName || resolvedChannelObj()?.name || sent.channelId,
-          author_username: state.meta?.botName || 'RoboPolice',
+          author_id: botAuthor.user_id || null,
+          author_username: botAuthor.username || botAuthor.global_name || 'RoboPolice',
+          author_global_name: botAuthor.global_name || 'RoboPolice',
+          author_avatar_url: botAuthor.avatar_url || null,
+          author_bot: true,
           content: sent.content,
           embeds: sent.embeds || [],
           jumpUrl: sent.jumpUrl,
@@ -2211,15 +2369,7 @@
     const rowsHtml = data.items.length
       ? data.items.map(p => `
         <tr class="clickable" data-open-profile-guild="${escapeHtml(p.guild_id)}" data-open-profile-user="${escapeHtml(p.user_id)}">
-          <td>
-            <div class="user-cell">
-              ${avatarHtml(p.avatar_url, p.username)}
-              <div class="user-meta">
-                <span class="user-name truncate">${escapeHtml(userDisplayName(p))}</span>
-                <span class="user-id">${escapeHtml(p.user_id)}${p.username ? ` (@${escapeHtml(p.username)})` : ''}</span>
-              </div>
-            </div>
-          </td>
+          <td>${discordAuthorHtml(p, { size: 'md' })}</td>
           <td class="small">${escapeHtml(p.guild_name || p.guild_id)}</td>
           <td>
             <div style="display:flex;flex-wrap:wrap;gap:4px">
@@ -2268,18 +2418,27 @@
     try {
       const detail = await api(`/api/profiles/${encodeURIComponent(guildId)}/${encodeURIComponent(userId)}`)
       const p = detail.profile || detail.guildMemberships[0] || {}
+      const profileAuthor = { ...p, user_id: userId }
       const profileMsgMap = new Map()
       for (const m of detail.messages) {
-        if (m.id) profileMsgMap.set(String(m.id), { ...m, guild_id: m.guild_id || guildId, author_id: userId, author_global_name: p.global_name, author_username: p.username })
+        if (m.id) {
+          profileMsgMap.set(String(m.id), {
+            ...m,
+            guild_id: m.guild_id || guildId,
+            author_id: userId,
+            author_global_name: p.global_name,
+            author_username: p.username,
+            author_nick: p.nick,
+            author_avatar_url: p.avatar_url,
+            author_bot: Boolean(p.bot),
+            author_role_color: p.role_color || null
+          })
+        }
       }
       const html = `
         <div class="drawer-section">
-          <div class="user-cell" style="margin-bottom:12px">
-            ${avatarHtml(p.avatar_url, p.username)}
-            <div class="user-meta">
-              <span class="user-name" style="font-size:15px">${escapeHtml(userDisplayName(p))}</span>
-              <span class="user-id">${escapeHtml(userId)}${p.username ? ` · @${escapeHtml(p.username)}` : ''}</span>
-            </div>
+          <div style="margin-bottom:12px">
+            ${discordAuthorHtml(profileAuthor, { size: 'lg' })}
           </div>
           <div class="kv-list">
             <span class="kv-key">アカウント作成</span><span class="kv-val mono">${fmtDate(p.account_created_at)}</span>
@@ -2335,7 +2494,13 @@
           <div class="msg-list">
             ${detail.snapshots.map(s => {
               const [dLbl, dCls] = DELETED_BY_LABEL[s.deleted_by] || DELETED_BY_LABEL.unknown
-              return `<div class="msg-item"><div class="msg-head"><span>${badge(s.event_type === 'edited' ? '編集前' : dLbl, s.event_type === 'edited' ? 'badge-info' : dCls)} #${escapeHtml(s.channel_name || s.channel_id || '不明')}</span><span class="mono">${fmtDate(s.event_ts)}</span></div><div class="msg-text">${escapeHtml(s.content)}</div></div>`
+              return discordMessageCardHtml({
+                author: profileAuthor,
+                timestamp: fmtDate(s.event_ts),
+                channelLabel: `#${s.channel_name || s.channel_id || '不明'}`,
+                badgesHtml: badge(s.event_type === 'edited' ? '編集前' : dLbl, s.event_type === 'edited' ? 'badge-info' : dCls),
+                bodyHtml: escapeHtml(s.content || '（本文なし）')
+              })
             }).join('')}
           </div>
         </div>`
@@ -2347,8 +2512,13 @@
             <button id="profile-search-messages-btn" class="secondary-btn btn-sm" type="button">このユーザーの発言を検索・削除</button>
           </div>
           <div class="msg-list">
-            ${detail.messages.slice(0, 20).map(m => `
-              <div class="msg-item"><div class="msg-head"><span>#${escapeHtml(m.channel_name || m.channel_id || '不明')}</span><span class="row-actions"><span class="mono">${fmtDate(m.ts)}</span>${m.id && m.channel_id ? `<button class="danger-btn btn-sm" type="button" data-profile-delete-msg="${escapeHtml(m.id)}">削除</button>` : ''}</span></div><div class="msg-text">${escapeHtml(m.content || '（添付のみ）')}</div></div>`).join('') || '<div class="small muted">保存メッセージなし</div>'}
+            ${detail.messages.slice(0, 20).map(m => discordMessageCardHtml({
+              author: profileAuthor,
+              timestamp: fmtDate(m.ts),
+              channelLabel: `#${m.channel_name || m.channel_id || '不明'}`,
+              actionsHtml: m.id && m.channel_id ? `<button class="danger-btn btn-sm" type="button" data-profile-delete-msg="${escapeHtml(m.id)}">削除</button>` : '',
+              bodyHtml: escapeHtml(m.content || '（添付のみ）')
+            })).join('') || '<div class="small muted">保存メッセージなし</div>'}
           </div>
         </div>
       `
@@ -2402,12 +2572,11 @@
         return `
           <tr class="clickable" data-open-mention="${m.id}">
             <td class="mono small muted">#${m.id}</td>
-            <td>
-              <div class="user-meta">
-                <span class="user-name truncate">${escapeHtml(m.user_name || m.user_id)}</span>
-                <span class="user-id">${escapeHtml(m.guild_name || m.guild_id)} ${m.channel_name ? `#${escapeHtml(m.channel_name)}` : ''}</span>
-              </div>
-            </td>
+            <td>${discordAuthorHtml(m, {
+              size: 'md',
+              showId: false,
+              sublineHtml: `<span class="discord-channel-pill">${escapeHtml(m.guild_name || m.guild_id)}${m.channel_name ? ` #${escapeHtml(m.channel_name)}` : ''}</span>`
+            })}</td>
             <td>
               <div style="display:flex;gap:4px;flex-wrap:wrap">
                 ${badge(m.status, stCls)}
@@ -2477,7 +2646,7 @@
               <table class="data-table">
                 <thead><tr><th>ユーザー</th><th>回数</th><th>総トークン</th><th>推定コスト</th></tr></thead>
                 <tbody>
-                  ${stats.topUsers.map(u => `<tr><td><div class="user-meta"><span class="user-name">${escapeHtml(u.userName)}</span><span class="user-id">${escapeHtml(u.userId)}</span></div></td><td class="mono">${fmtNum(u.count)}</td><td class="mono small">${fmtNum(u.tokens)}</td><td class="mono">${fmtUsd(u.usd)}</td></tr>`).join('') || '<tr><td colspan="4"><div class="empty-state">データなし</div></td></tr>'}
+                  ${stats.topUsers.map(u => `<tr><td>${discordAuthorHtml(u, { size: 'sm', compact: true })}</td><td class="mono">${fmtNum(u.count)}</td><td class="mono small">${fmtNum(u.tokens)}</td><td class="mono">${fmtUsd(u.usd)}</td></tr>`).join('') || '<tr><td colspan="4"><div class="empty-state">データなし</div></td></tr>'}
                 </tbody>
               </table>
             </div>
@@ -2548,6 +2717,7 @@
 
         let content = ''
         if (activeTab === 'summary') {
+          const chLbl = `#${l.channel_name || l.channel_id || '不明'}`
           content = `
             <div class="drawer-section">
               <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px">
@@ -2559,8 +2729,8 @@
               </div>
               <div class="kv-list" style="margin-bottom:14px">
                 <span class="kv-key">サーバー</span><span class="kv-val">${escapeHtml(l.guild_name || l.guild_id)}</span>
-                <span class="kv-key">チャンネル</span><span class="kv-val">#${escapeHtml(l.channel_name || l.channel_id)}</span>
-                <span class="kv-key">依頼者</span><span class="kv-val">${escapeHtml(l.user_name || l.user_id)} <span class="mono muted">(${escapeHtml(l.user_id)})</span></span>
+                <span class="kv-key">チャンネル</span><span class="kv-val">${escapeHtml(chLbl)}</span>
+                <span class="kv-key">依頼者</span><span class="kv-val">${discordAuthorHtml(l, { size: 'sm', compact: true })}</span>
                 <span class="kv-key">トークン内訳</span><span class="kv-val mono">入力 ${fmtNum(l.prompt_tokens)} (キャッシュ ${fmtNum(l.cached_tokens)}) / 出力 ${fmtNum(l.output_tokens)} / 思考 ${fmtNum(l.thinking_tokens)} / API呼出 ${fmtNum(l.gemini_calls)}回</span>
                 ${l.fallbacks ? `<span class="kv-key">フォールバック</span><span class="kv-val">${escapeHtml(l.fallbacks)}</span>` : ''}
                 ${l.block_reason ? `<span class="kv-key">ブロック理由</span><span class="kv-val">${badge(l.block_reason, 'badge-danger')}</span>` : ''}
@@ -2568,11 +2738,23 @@
             </div>
             <div class="drawer-section">
               <h3 class="drawer-section-title">ユーザーの依頼</h3>
-              <pre class="code-block">${escapeHtml(l.request || '（本文なし）')}</pre>
+              ${discordMessageCardHtml({
+                author: l,
+                avatarSize: 'lg',
+                timestamp: fmtDate(l.created_at),
+                channelLabel: chLbl,
+                bodyHtml: escapeHtml(l.request || '（本文なし）')
+              })}
             </div>
             <div class="drawer-section">
               <h3 class="drawer-section-title">Botの返答</h3>
-              <pre class="code-block">${escapeHtml(l.response || '（返答なし）')}</pre>
+              ${discordMessageCardHtml({
+                author: botAuthorObject(),
+                avatarSize: 'lg',
+                timestamp: fmtDate(l.finished_at || l.created_at),
+                channelLabel: chLbl,
+                bodyHtml: escapeHtml(l.response || '（返答なし）')
+              })}
             </div>`
         } else if (activeTab === 'calls') {
           content = detail.aiCalls.length
@@ -2618,7 +2800,13 @@
             <div class="drawer-section">
               <h3 class="drawer-section-title">会話スレッド (${detail.thread.length})</h3>
               <div class="msg-list">
-                ${detail.thread.map(th => `<div class="msg-item clickable" data-open-mention="${th.mention_log_id}" style="cursor:pointer"><div class="msg-head"><span>#${th.mention_log_id} (depth ${th.depth}) · ${escapeHtml(th.user_name || '')}</span><span class="mono">${fmtDate(th.created_at)}</span></div><div class="small">${escapeHtml((th.request || '').slice(0, 140))}</div></div>`).join('')}
+                ${detail.thread.map(th => discordMessageCardHtml({
+                  author: th,
+                  timestamp: fmtDate(th.created_at),
+                  badgesHtml: badge(`#${th.mention_log_id} · depth ${th.depth}`, 'badge-neutral'),
+                  attrs: `data-open-mention="${escapeHtml(th.mention_log_id)}"`,
+                  bodyHtml: escapeHtml((th.request || '').slice(0, 140) || '（本文なし）')
+                })).join('')}
               </div>
             </div>`
 : ''}`
@@ -3648,15 +3836,7 @@
         const cleanResult = String(d.result || '').replace(/\*\*/g, '').trim()
         return `
           <tr>
-            <td>
-              <div class="user-cell">
-                ${avatarHtml(d.avatar_url, d.username || d.user_id)}
-                <div class="user-meta">
-                  <span class="user-name truncate">${escapeHtml(name)}</span>
-                  <span class="user-id">${escapeHtml(d.user_id)}</span>
-                </div>
-              </div>
-            </td>
+            <td>${discordAuthorHtml(d, { size: 'md' })}</td>
             <td style="max-width:440px"><div class="msg-text small">${escapeHtml(cleanResult || '—')}</div></td>
             <td class="mono small muted">${fmtDate(d.drawn_at)}</td>
             <td>
@@ -4104,6 +4284,7 @@
 
   async function boot () {
     initTheme()
+    initAvatarFallbackHandler()
     document.querySelectorAll('.nav-item').forEach(btn => {
       btn.addEventListener('click', () => navigate(btn.dataset.route))
     })
