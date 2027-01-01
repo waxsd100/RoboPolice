@@ -1,6 +1,7 @@
 // JSON API router for the RoboPolice Web console.
 // Authentication is intentionally delegated to Cloudflare Access in front of the host.
 const defaultQueries = require('./queries')
+const discordUsers = require('./discordUsers')
 const workerListener = require('../miscellaneous/workerlistener')
 const zenoh = require('../miscellaneous/zenoh')
 
@@ -142,7 +143,19 @@ function createApiHandler ({ queries = defaultQueries, broadcast = msg => worker
       // GET /api/meta
       if (pathname === '/api/meta') {
         if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' })
-        return sendJson(res, 200, queries.getMeta())
+        const meta = queries.getMeta()
+        const botProfile = process.env.BOT_TOKEN
+          ? await discordUsers.getBotProfile().catch(() => null)
+          : null
+        return sendJson(res, 200, botProfile
+          ? {
+              ...meta,
+              botName: botProfile.globalName || botProfile.username || meta.botName,
+              botUsername: botProfile.username || null,
+              botId: botProfile.id || null,
+              botAvatarUrl: botProfile.avatarUrl || null
+            }
+          : meta)
       }
 
       // GET /api/overview
